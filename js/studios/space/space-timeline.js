@@ -129,8 +129,8 @@ export function createSpaceTimeline(canvas, { requestRender }) {
     const ax = axis(canvas.clientWidth, doc);
     const dSec = ((pos(e).x - drag.x) / ax.pw) * ax.len;
     const id = drag.row.id;
-    if (drag.type === 'block') editRow(id, (s) => { s.start = roundTo(clamp(drag.start + dSec, 0, 300), 2); }, 'space-tl-start');
-    else if (drag.type === 'end') editRow(id, (s) => { s.duration = roundTo(clamp(drag.dur + dSec, 0.1, 300), 2); }, 'space-tl-dur');
+    if (drag.type === 'block') editRow(id, (s) => { s.start = roundTo(clamp(drag.start + dSec, 0, 600), 2); }, 'space-tl-start');
+    else if (drag.type === 'end') editRow(id, (s) => { s.duration = roundTo(clamp(drag.dur + dSec, 0.1, 600), 2); }, 'space-tl-dur');
     else if (drag.type === 'pin') {
       const pinId = drag.pin.id;
       editRow(id, (s) => {

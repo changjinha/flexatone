@@ -355,7 +355,7 @@ function renderHeaderBits() {
 // ==========================================================================
 
 function niceViewLen(c) {
-  const steps = [2, 4, 5, 8, 10, 12, 15, 20, 30, 40, 60, 90, 120, 180, 240, 300];
+  const steps = [2, 4, 5, 8, 10, 12, 15, 20, 30, 40, 60, 90, 120, 180, 240, 300, 420, 480, 600];
   const want = c * 1.06;
   return steps.find((s) => s >= want) || Math.ceil(want / 60) * 60;
 }
@@ -692,7 +692,7 @@ function syncSpaceMaster() {
   const C = mixer.cycleLength();
   const len = C > 0 && Number.isFinite(C) ? C : 30;
   const next = syncMasterSources(m.doc, listInstances().map((i) => ({ id: i.id, name: i.name, color: i.color })), len);
-  if (next) editSpaceMaster((d) => { d.doc.sources = next; if (!next.some((x) => x.id === d.doc.activeSourceId)) d.doc.activeSourceId = next[0]?.id || ''; d.doc.length = Math.max(d.doc.length, Math.min(300, len)); }, { history: false });
+  if (next) editSpaceMaster((d) => { d.doc.sources = next; if (!next.some((x) => x.id === d.doc.activeSourceId)) d.doc.activeSourceId = next[0]?.id || ''; d.doc.length = Math.max(d.doc.length, Math.min(600, len)); }, { history: false });
 }
 
 function timelineMarkup(C) {

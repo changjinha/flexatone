@@ -213,7 +213,7 @@ export function normalizeListener(raw) {
   if (!mv.path) model.path.type = 'spline';
   if (!SPEED_MODES.includes(model.speed.mode) || model.speed.mode === 'rankine' || model.speed.mode === 'track') model.speed.mode = 'const';
   if (model.speed.mode === 'env' && model.speed.env.domain === 'distance') model.speed.env.domain = 'path'; // no "distance to itself" / 자기 자신과의 거리는 없음
-  L.move = { on: !!mv.on, path: model.path, speed: { ...model.speed, value: num(mv.speed?.value, 6) }, timeMode: model.timeMode, start: clamp(num(mv.start, 0), 0, 300), duration: clamp(num(mv.duration, 15), 0.1, 300) };
+  L.move = { on: !!mv.on, path: model.path, speed: { ...model.speed, value: num(mv.speed?.value, 6) }, timeMode: model.timeMode, start: clamp(num(mv.start, 0), 0, 600), duration: clamp(num(mv.duration, 15), 0.1, 600) };
   const or = src.orient && typeof src.orient === 'object' ? src.orient : {};
   const ang = (k, lo, hi) => {
     const l = normalizeLane('gain', { ...createLane('gain', { domain: 'time', min: lo, max: hi }), ...(or[k] || {}), domain: 'time', scale: 'lin' });
@@ -461,7 +461,7 @@ export function normalizeSpaceDoc(raw) {
   d.cScale = clamp(d.cScale, 0.05, 1);
   d.airDist = clamp(d.airDist, 1, 1000);
   d.refDist = clamp(d.refDist, 0.1, 50);
-  d.length = clamp(d.length, 1, 300);
+  d.length = clamp(d.length, 1, 600);
   d.bakeRate = BAKE_RATES.includes(d.bakeRate) ? d.bakeRate : 200;
   d.listener = normalizeListener(src.listener);
   d.panMode = PAN_MODES.includes(src.panMode) ? src.panMode : 'equalPower';
@@ -491,8 +491,8 @@ export function normalizeSpaceDoc(raw) {
     n.speed.gamma = clamp(num(n.speed.gamma, 3500), 0, 50000);
     n.speed.core = clamp(num(n.speed.core, 14), 0.5, 400);
     if (!PITCH_MODES.includes(n.f.mode)) n.f.mode = 'const';
-    n.duration = clamp(num(n.duration, 15), 0.1, 300);
-    n.start = clamp(num(n.start, 0), 0, 300);
+    n.duration = clamp(num(n.duration, 15), 0.1, 600);
+    n.start = clamp(num(n.start, 0), 0, 600);
     if (!Array.isArray(n.path.points)) n.path.points = [];
     return n;
   });
@@ -751,7 +751,7 @@ export function pinnedProfile(geo, nodes, dur, vMax) {
   }
   const T = total;
   return {
-    dur: clamp(T, 0.05, 300), lapSec: T, rawMax, scale: 1, pins: xs,
+    dur: clamp(T, 0.05, 600), lapSec: T, rawMax, scale: 1, pins: xs,
     distAt: (tau) => clamp(sOf(clamp(tau, 0, T)), 0, geo.len),
     speedAt: (tau) => (tau >= T ? 0 : speedOf(sOf, clamp(tau, 0, T), T)),
   };
@@ -880,7 +880,7 @@ function baseKinematics(src, doc) {
           // measured to where the listener is at the moment of EMISSION.
           // 움직이는 청취자: 거리가 시간에도 의존 → ds/dτ를 전진 적분해 시간 도메인 프로파일로 넘김 (방출 시점의 청취자 위치 기준).
           const hStep = 1 / 200;
-          const limit = geo.type === 'spline' && end === 'stop' ? 300 : dur;
+          const limit = geo.type === 'spline' && end === 'stop' ? 600 : dur;
           const rNow = (S, tau) => { const q = pointAt(posOf(S)); const z = q.z === undefined ? h : q.z; const Lt = lmot.at(start + tau); return Math.sqrt((q.x - Lt.x) ** 2 + (q.y - Lt.y) ** 2 + (z - Lt.z) ** 2); };
           const vs = [];
           let S = 0;

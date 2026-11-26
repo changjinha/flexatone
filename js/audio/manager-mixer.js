@@ -859,7 +859,7 @@ export async function measureClipLevels(sampleRate = EXPORT_SAMPLE_RATE) {
     const L = clipLength(inst);
     if (L < 0.02) continue;
     let buf = null;
-    try { buf = await renderHeard(inst, getInstanceDoc(inst), sampleRate, Math.min(L, 180)); } catch (err) { console.error('[Flexatone] level measure failed:', err); }
+    try { buf = await renderHeard(inst, getInstanceDoc(inst), sampleRate, Math.min(L, 600)); } catch (err) { console.error('[Flexatone] level measure failed:', err); }
     if (!buf) continue;
     const win = Math.max(1, Math.round(0.1 * sampleRate));
     const pw = [];

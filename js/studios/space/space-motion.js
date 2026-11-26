@@ -23,7 +23,7 @@ import { clamp } from '../../core/math-utils.js';
 
 export const MOTION_N = 2048; // table resolution / 표 해상도
 export const V_FLOOR = 0.05; // m/s floor of position-domain profiles (no division by zero) / 속도 하한
-export const MAX_SOURCE_SEC = 300;
+export const MAX_SOURCE_SEC = 600;
 
 /**
  * @param {{ len: number, period: number, posOf: (S: number) => number }} path  period = len, or 2·len for ping-pong

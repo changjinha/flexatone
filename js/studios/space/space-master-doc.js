@@ -97,7 +97,7 @@ export function syncMasterSources(doc, tracks, length = 30) {
     const p = arcPlace(fresh === tracks.length ? i : have.size + k, Math.max(tracks.length, have.size + fresh));
     k++;
     next.push(createSource(i, {
-      id: `trk_${trk.id}`, name: trk.name, color: trk.color, path: { type: 'static', x: p.x, y: p.y, h: 0 }, start: 0, duration: clamp(length, 0.1, 300),
+      id: `trk_${trk.id}`, name: trk.name, color: trk.color, path: { type: 'static', x: p.x, y: p.y, h: 0 }, start: 0, duration: clamp(length, 0.1, 600),
       baseGain: 1, airAbsorb: false, input: { kind: 'track', target: trk.id, content: 'heard' },
     }));
   });

@@ -118,6 +118,15 @@
         "8028"
       ],
       "port": 8028
+    },
+    {
+      "name": "flexatone-islands",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        ".claude/devserver.py",
+        "8110"
+      ],
+      "port": 8110
     }
   ]
 }

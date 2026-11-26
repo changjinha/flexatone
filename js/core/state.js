@@ -102,7 +102,7 @@ export function isValidStudioId(id) {
 export const TIMBRE_WAVES = Object.freeze(['sine', 'tri', 'saw', 'sqr', 'rich']);
 
 export const MIN_DURATION = 0.05;
-export const MAX_TIME = 300;
+export const MAX_TIME = 600;
 export const HISTORY_LIMIT = 100;
 export const UI_ZOOM_MIN = 40;
 export const UI_ZOOM_MAX = 200;

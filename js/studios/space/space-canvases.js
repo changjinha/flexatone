@@ -452,7 +452,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
           s.path.points = pts;
           const len = pathLength(s, d.listener);
           const v = s.speed.mode === 'curve' ? 0.5 * (s.speed.from + s.speed.to) : s.speed.value;
-          if (v > 0.1 && len > 0) s.duration = roundTo(clamp(len / v, 0.5, 300), 2); // traverse once / 한 번 주행
+          if (v > 0.1 && len > 0) s.duration = roundTo(clamp(len / v, 0.5, 600), 2); // traverse once / 한 번 주행
         });
         endHistoryGesture();
       }
@@ -603,7 +603,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
           s.start = r3(clamp(w.snapTime(o.start + w.dSec), 0, end - 0.1));
           s.duration = r3(end - s.start);
         } else {
-          s.duration = r3(clamp(w.snapTime(o.start + o.duration + w.dSec) - o.start, 0.1, 300));
+          s.duration = r3(clamp(w.snapTime(o.start + o.duration + w.dSec) - o.start, 0.1, 600));
         }
       }, { coalesceKey: `space-locate-${kind}` });
     },

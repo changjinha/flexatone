@@ -8,7 +8,7 @@
 import { uid, clamp } from './math-utils.js';
 import { t, I18N } from './i18n.js';
 
-const MAX_TIME = 300; // = state.js MAX_TIME (no import: state.js imports this file) / state.js와 같은 값
+const MAX_TIME = 600; // = state.js MAX_TIME (no import: state.js imports this file) / state.js와 같은 값
 
 export const SCENE_QUANT = Object.freeze(['now', 'end']);
 export const SCENE_FOLLOW = Object.freeze(['off', 'once', 'loop']);

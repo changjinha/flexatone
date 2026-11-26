@@ -151,7 +151,7 @@ function envOf(inst) {
 }
 
 async function renderEnv(inst, key) {
-  const L = Math.min(180, deps.clipLength(inst));
+  const L = Math.min(600, deps.clipLength(inst));
   let db = new Float32Array(0);
   if (L >= 0.02) {
     let buf = null;

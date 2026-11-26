@@ -109,7 +109,7 @@ function setClip(v, u0, u1, ext) {
  * @param {number} sec     where that end should be (document seconds)
  * @param {{ minDur?: number, maxTime?: number }} [lim]
  */
-export function trimLineEdge(v, orig, side, sec, { minDur = 0.05, maxTime = 300 } = {}) {
+export function trimLineEdge(v, orig, side, sec, { minDur = 0.05, maxTime = 600 } = {}) {
   const f = clipFullSpan(orig);
   const minU = minDur / f.dur;
   let { u0, u1 } = f;

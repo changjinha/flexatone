@@ -47,7 +47,7 @@ export const CURVE_RANGES = Object.freeze({
 });
 export const MAX_EVENTS_LIMIT = 20000;
 export const MAX_POLY_LIMIT = 256;
-export const MAX_LENGTH_SEC = 300;
+export const MAX_LENGTH_SEC = 600;
 /** Silent gap kept between consecutive events of one baked lane (pitch jumps happen here). */
 export const LANE_GAP_SEC = 0.02;
 export const MAX_BAKE_VOICES = 64;

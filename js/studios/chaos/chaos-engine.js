@@ -578,7 +578,7 @@ export function resolveRun(doc) {
     dt: clamp(num(doc.dt, 0.005), 1e-4, 0.1),
     transient: clamp(num(doc.transient, 20), 0, 5000),
     simTime: clamp(num(doc.simTime, 60), 1, 5000),
-    duration: clamp(num(doc.duration, 30), 1, 300),
+    duration: clamp(num(doc.duration, 30), 1, 600),
     rate: clamp(num(doc.discrete?.rate, 8), 0.5, 32),
   };
 }

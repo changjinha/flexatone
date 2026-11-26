@@ -409,7 +409,7 @@ export function applyCurveLink(src, res) {
   if (res.same) return false;
   src.path.type = 'spline';
   src.path.spline = { ...(src.path.spline || {}), dims: res.dims, closed: false, end: src.path.spline?.end === 'pingpong' ? 'pingpong' : 'stop', nodes: res.nodes };
-  if (res.pinned) { src.timeMode = 'pinned'; src.duration = clamp(r3(res.dur), 0.1, 300); }
+  if (res.pinned) { src.timeMode = 'pinned'; src.duration = clamp(r3(res.dur), 0.1, 600); }
   else if (src.timeMode === 'pinned') src.timeMode = 'speed'; // the pins are gone / 핀이 없어졌으므로
   src.path.link = { ...link, name: res.name || link.name, sig: res.sig, err: r3(res.err), n: res.n, status: 'ok' };
   return true;

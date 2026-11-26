@@ -105,7 +105,7 @@ function sceneRow(sc, k, n, insts, state) {
     on: { click: () => toggleSceneTrack(sc.id, inst.id) },
   })));
   const len = el('input', {
-    type: 'number', min: '0', max: '300', step: '0.5', value: String(sc.lenSec || 0), class: 'mgr-scenes-len', title: t('scenes.len'),
+    type: 'number', min: '0', max: '600', step: '0.5', value: String(sc.lenSec || 0), class: 'mgr-scenes-len', title: t('scenes.len'),
     on: { change: (e) => setScene(sc.id, { lenSec: Math.max(0, Number(e.target.value) || 0) }), keydown: (e) => e.stopPropagation() },
   });
   return el('div', { class: `mgr-scenes-row ${playing ? 'playing' : ''}` }, [

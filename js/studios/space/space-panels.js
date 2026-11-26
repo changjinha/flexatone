@@ -148,7 +148,7 @@ export function mountSpaceWorkspace(root, hooks) {
     if (!p.sources.some((s) => s.speed.mode === 'track')) return false;
     const ctx = trackContext();
     if (!ctx?.sec) return false;
-    const want = (s) => roundTo(clamp(ctx.sec - num(s.start), 0.1, 300), 3);
+    const want = (s) => roundTo(clamp(ctx.sec - num(s.start), 0.1, 600), 3);
     if (p.sources.every((s) => s.speed.mode !== 'track' || Math.abs(num(s.duration) - want(s)) < 1e-3)) return false;
     editSpace((d) => { for (const s of d.sources) if (s.speed.mode === 'track') s.duration = want(s); }, { history: false });
     return true;
@@ -438,7 +438,7 @@ export function mountSpaceWorkspace(root, hooks) {
     const aspect = 420 / Math.max(300, root.querySelector('canvas')?.clientWidth || 700);
     const span = clamp(Math.max(x1 - x0, (y1 - y0) / aspect) * 1.12, 10, 3000);
     const end = getSpaceBake(p).endSec;
-    setView((d) => { d.view = { cx: roundTo(0.5 * (x0 + x1), 2), cy: roundTo(0.5 * (y0 + y1), 2), span: roundTo(span, 2) }; d.length = roundTo(clamp(end + 0.5, 1, 300), 1); delete d.view3d.cz; });
+    setView((d) => { d.view = { cx: roundTo(0.5 * (x0 + x1), 2), cy: roundTo(0.5 * (y0 + y1), 2), span: roundTo(span, 2) }; d.length = roundTo(clamp(end + 0.5, 1, 600), 1); delete d.view3d.cz; });
   }
 
   // ------------------------------------------------------------------ racks
@@ -1167,7 +1167,7 @@ export function mountSpaceWorkspace(root, hooks) {
     const self = selfSpaceTarget();
     const targets = listInstanceTargets().filter((x) => x.target !== self);
     /** Path duration = length of the sound (time mode Fit). / 경로 지속시간 = 소리 길이 */
-    const fit = (len) => { if (len > 0.05) editActive((s) => { s.timeMode = 'fit'; s.duration = roundTo(clamp(len, 0.1, 300), 3); }); };
+    const fit = (len) => { if (len > 0.05) editActive((s) => { s.timeMode = 'fit'; s.duration = roundTo(clamp(len, 0.1, 600), 3); }); };
     const pick = select('space.sound', [['', t('space.importPick')], ...targets.map((x) => [x.target, x.editor ? t('space.importEditor', x.name) : `${x.name} · ${t(`mgr.short.${x.studio}`)}`])], () => baseTarget(getActiveSource()?.input.target || ''), (v) => {
       editActive((s) => { s.input.target = v; s.input.frozen = null; });
       const st = v ? importState(getActiveSource()) : null;
