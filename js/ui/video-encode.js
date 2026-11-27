@@ -191,6 +191,48 @@ function sowtEntry(sr, ch) {
   return box('sowt', zeros(6), u16(1), zeros(8), u16(ch), u16(16), u16(0), u16(0), u32(Math.min(65535, sr) * 65536));
 }
 
+/** Bytes of a BufferSource (ArrayBuffer, typed array or DataView). / BufferSource 바이트 */
+function bytesOf(src) {
+  if (!src) return null;
+  if (src instanceof ArrayBuffer) return new Uint8Array(src.slice(0));
+  if (ArrayBuffer.isView(src)) return new Uint8Array(src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength));
+  return null;
+}
+
+/**
+ * The raw AudioSpecificConfig from an encoder's AAC description. Chrome gives the ASC itself (2+ bytes, first
+ * byte 0x10–0x17 for AAC-LC); Safari gives a whole MPEG-4 ES_Descriptor (the 'esds' payload: tag 3 → tag 4 →
+ * tag 5 = ASC). Wrapping that descriptor again as the ASC made the sound track undecodable (object type 0).
+ * 인코더의 AAC description에서 ASC만 꺼냄 — Safari는 ES_Descriptor 전체를 줌 (그대로 넣으면 소리가 디코딩 안 됨)
+ */
+function rawAsc(src) {
+  const b = bytesOf(src);
+  if (!b || !b.length) return null;
+  if (b[0] !== 0x03 && b[0] !== 0x04 && b[0] !== 0x05) return b; // already an ASC / 이미 ASC
+  const find = (from, to) => {
+    let p = from;
+    while (p + 2 <= to) {
+      const tag = b[p++];
+      let len = 0;
+      for (let k = 0; k < 4 && p < to; k++) { const v = b[p++]; len = (len << 7) | (v & 127); if (!(v & 128)) break; }
+      const end = Math.min(to, p + len);
+      if (tag === 0x05) return b.slice(p, end);
+      if (tag === 0x03) { // ES_ID(2) + flags(1) [+ dependsOn(2)] [+ URL] [+ OCR_ES_Id(2)]
+        const flags = b[p + 2];
+        let q = p + 3;
+        if (flags & 0x80) q += 2;
+        if (flags & 0x40) q += 1 + b[q];
+        if (flags & 0x20) q += 2;
+        const r = find(q, end); if (r) return r;
+      } else if (tag === 0x04) { const r = find(p + 13, end); if (r) return r; } // objectType … avgBitrate = 13 bytes
+      p = end;
+    }
+    return null;
+  };
+  const asc = find(0, b.length);
+  return asc && asc.length >= 2 ? asc : null;
+}
+
 /** AudioSpecificConfig for AAC-LC when the encoder gives none. / AAC-LC ASC */
 function ascFor(sr, ch) {
   const idx = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000].indexOf(sr);
@@ -233,7 +275,7 @@ export async function renderVideoOffline({ W, H, fps, duration, canvas, draw, au
 
   const venc = new VideoEncoder({
     output: (chunk, meta) => {
-      if (meta?.decoderConfig?.description && !video.entry) video.entry = avc1Entry(W, H, new Uint8Array(meta.decoderConfig.description));
+      if (meta?.decoderConfig?.description && !video.entry) video.entry = avc1Entry(W, H, bytesOf(meta.decoderConfig.description));
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       const o = put(data);
@@ -268,7 +310,7 @@ export async function renderVideoOffline({ W, H, fps, duration, canvas, draw, au
       let asc = null;
       const aenc = new AudioEncoder({
         output: (chunk, meta) => {
-          if (meta?.decoderConfig?.description && !asc) asc = new Uint8Array(meta.decoderConfig.description);
+          if (meta?.decoderConfig?.description && !asc) asc = rawAsc(meta.decoderConfig.description);
           const data = new Uint8Array(chunk.byteLength);
           chunk.copyTo(data);
           const o = put(data);

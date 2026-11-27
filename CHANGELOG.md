@@ -30,6 +30,13 @@ Leave out the lines that do not apply. Write what is true now, including failing
 
 ---
 
+## [0.60.1] — 2026-11-27 — Video export: sound missing in videos rendered on iPad / Safari / 동영상 내보내기: 아이패드·사파리 렌더 영상의 소리 누락
+- **Fixed / 수정:** videos rendered in Safari (iPad, iPhone, Mac Safari 26+) had a sound track no player could decode — silent in Photos / QuickTime, "Audio object type 0, 0 channels" in ffprobe. Safari's `AudioEncoder` gives its AAC configuration as a whole MPEG-4 ES_Descriptor (the `esds` payload) instead of the bare 2-byte AudioSpecificConfig Chrome gives; the MP4 writer wrapped that descriptor again as if it were the ASC. It now takes the ASC out of the descriptor (`rawAsc`), and reads encoder descriptions through `bytesOf` (ArrayBuffer, typed array or DataView). The encoded audio itself was always intact. Affects the Studio video and Manager video exports (both use `ui/video-encode.js`).
+  사파리의 AudioEncoder가 AAC 설정을 ES_Descriptor 전체로 넘겨, MP4 작성기가 그것을 ASC 자리에 그대로 넣어 소리 트랙이 디코딩되지 않던 문제. 이제 디스크립터에서 ASC만 꺼냄. 인코딩된 소리 데이터 자체는 정상이었음.
+- **Files / 파일:** `js/ui/video-encode.js`.
+- **Data / 데이터:** none.
+- **Checks / 점검:** the iPad render `islands_5_SpaceMaster_1920x1080_2026-11-27-05-32.mp4` showed the double-wrapped descriptor (ASC inside = `11 90`, AAC-LC 48 kHz stereo); with only its `esds` rewritten it decodes in ffmpeg / afinfo — 180 s, mean −19.1 dB, peak −0.5 dB. In Chrome, a 2 s render with the real encoder and with an encoder wrapped to hand out Safari-style descriptors both write `05 02 11 90` and the `<video>` decodes the audio. Not run on an iPad itself.
+
 ## [0.60.0] — 2026-11-25 — Timeline up to 600 s; presets Islands 10–12 (7:30–8:00) / 타임라인 600초까지; 프리셋 Islands 10–12 (7분 30초–8분)
 - **Changed / 변경:** the longest timeline / cycle is now **600 s** (was 300 s): `MAX_TIME` (state, scenes), Space documents (length, source start / duration, moving listener, motion tables `MAX_SOURCE_SEC`, stopping splines), Space Master source duration, Cloud length, Chaos duration, Modulation envelopes of source tracks (were cut at 180 s), clip level measure (180 → 600 s), line trim limit, Scenes length input, Manager ruler steps (+420 / 480 / 600 s). Risset offline renders stay capped at 180 s.
   타임라인·사이클 최대 길이 300 → **600초** (스페이스 문서·음원·움직이는 청취자·모션 표, 스페이스 마스터 음원, 클라우드·카오스 길이, 모듈레이션 엔벨로프 180초 제한, 레벨 측정, 선 트림, 씬 길이, 눈금). 리세 오프라인 렌더는 180초 그대로.
