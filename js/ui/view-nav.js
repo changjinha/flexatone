@@ -30,6 +30,103 @@ HELP_DB['gliss.zoom'] = HELP_DB['app.viewNav'];
 
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
+// --------------------------------------------------------------------------
+// Follow the playhead (Settings window) / 플레이헤드 따라가기 (설정 창)
+// --------------------------------------------------------------------------
+// When the time axis is zoomed in and the playhead leaves the visible window, the main window of every studio
+// can move with it: 'page' jumps one window ahead (the playhead starts again near the left edge), 'scroll'
+// keeps the playhead at a set place in the window (anchor 0…1, default the centre), 'off' leaves the view where it is. A view preference of this browser.
+// 시간축을 확대한 채 재생할 때 플레이헤드가 창을 벗어나면: 'page' = 한 화면씩 넘김, 'scroll' = 플레이헤드를 가운데 고정,
+// 'off' = 그대로 둠. 이 브라우저의 보기 설정.
+const FOLLOW_KEY = 'flexatone.followPlayhead.v1';
+export const FOLLOW_MODES = Object.freeze(['page', 'scroll', 'off']);
+let followMode = (() => {
+  try { const v = globalThis.localStorage?.getItem(FOLLOW_KEY); return FOLLOW_MODES.includes(v) ? v : 'page'; } catch { return 'page'; }
+})();
+
+// Scroll: where the playhead stays, as a fraction of the window width (0 = left edge, 1 = right edge).
+// 스크롤: 플레이헤드가 머무는 위치 (창 폭의 비율, 0 = 왼쪽 끝, 1 = 오른쪽 끝)
+const ANCHOR_KEY = 'flexatone.followAnchor.v1';
+let followAnchor = (() => {
+  try { const v = Number(globalThis.localStorage?.getItem(ANCHOR_KEY)); return globalThis.localStorage?.getItem(ANCHOR_KEY) != null && Number.isFinite(v) ? clamp(v, 0, 1) : 0.5; } catch { return 0.5; }
+})();
+
+/** Scroll anchor 0…1 (default 0.5). / 스크롤 고정 위치 0…1 */
+export function getFollowAnchor() { return followAnchor; }
+
+export function setFollowAnchor(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return followAnchor;
+  followAnchor = clamp(n, 0, 1);
+  try { globalThis.localStorage?.setItem(ANCHOR_KEY, String(followAnchor)); } catch { /* session only */ }
+  return followAnchor;
+}
+
+/** Current follow mode: 'page' (default) | 'scroll' | 'off'. / 현재 따라가기 방식 */
+export function getFollowMode() { return followMode; }
+
+export function setFollowMode(mode) {
+  if (!FOLLOW_MODES.includes(mode)) return followMode;
+  followMode = mode;
+  try { globalThis.localStorage?.setItem(FOLLOW_KEY, mode); } catch { /* session only */ }
+  return followMode;
+}
+
+/**
+ * Where a time window [lo, hi] should move so the playhead `sec` stays in view, or null when it stays.
+ * `sec` = null / negative when nothing plays. The span is kept; the window stays inside [floor, ceil].
+ * 플레이헤드 `sec`가 보이도록 시간 창 [lo, hi]를 옮길 위치 (그대로면 null). 폭은 유지.
+ */
+export function followTimeWindow(lo, hi, sec, { mode = followMode, floor = 0, ceil = Infinity, anchor = followAnchor } = {}) {
+  if (mode === 'off' || !Number.isFinite(sec) || sec < 0 || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  const span = hi - lo;
+  if (!(span > 0)) return null;
+  let next;
+  if (mode === 'scroll') {
+    next = Math.max(floor, sec - span * anchor);
+    if (Math.abs(next - lo) < span * 1e-4) return null;
+  } else {
+    if (sec >= lo && sec <= hi) return null;
+    next = Math.max(floor, sec - span * 0.02); // a little room on the left / 왼쪽에 약간 여유
+  }
+  if (next + span > ceil) next = Math.max(floor, ceil - span); // not past the end / 끝을 넘지 않음
+  if (Math.abs(next - lo) < span * 1e-4) return null;
+  return [next, next + span];
+}
+
+/**
+ * Same, for a `{ tMin, tMax }` view: moves it in place and returns true when it moved. Callers that keep the
+ * view in a document should call it outside their render (e.g. queueMicrotask) through their own edit function.
+ * `{ tMin, tMax }` 뷰를 직접 옮김 (옮겼으면 true).
+ */
+export function followView(vw, sec, opts) {
+  if (!vw) return false;
+  const f = followTimeWindow(vw.tMin, vw.tMax, sec, opts);
+  if (!f) return false;
+  [vw.tMin, vw.tMax] = f;
+  followCount++;
+  return true;
+}
+
+/**
+ * Run `apply` once after the current render when the window [lo, hi] has to move for `sec`. One pending call
+ * per key, so a render loop never stacks them. / 렌더 뒤에 한 번 적용 (키마다 하나만 대기)
+ */
+const followPending = new Set();
+let followCount = 0;
+/** Grows each time a view follows the playhead (the video render draws a frame again then). / 따라가기 횟수 */
+export function followEpoch() { return followCount; }
+
+export function scheduleFollow(key, lo, hi, sec, apply, opts) {
+  if (followPending.has(key) || !followTimeWindow(lo, hi, sec, opts)) return;
+  followPending.add(key);
+  queueMicrotask(() => {
+    followPending.delete(key);
+    followCount++;
+    apply();
+  });
+}
+
 export const DEFAULT_VIEW_LIMITS = Object.freeze({
   tLo: 0, // earliest visible time / 가장 이른 시각
   tHi: Infinity, // latest visible time / 가장 늦은 시각
@@ -118,7 +215,7 @@ const SQ = 'w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold leading-no
  * The zoom toolbar (same look and order as the Glissando editor): Pitch − +, Time − +, X+Y − +, Fit All.
  * Handlers get a factor (1.25 = out, 0.8 = in). Leave `onPitch` out for a canvas without a pitch axis.
  * 줌 툴바 (글리산도 에디터와 같은 모양·순서). 핸들러는 배율을 받음 (1.25 = 축소, 0.8 = 확대).
- * @param {{ onPitch?: (f:number)=>void, onTime?: (f:number)=>void, onBoth?: (f:number)=>void, onFit?: ()=>void }} h
+ * @param {{ onPitch?: (f:number)=>void, onTime?: (f:number)=>void, onBoth?: (f:number)=>void, onFit?: ()=>void, onReset?: ()=>void, resetTip?: ()=>string }} h
  */
 export function createZoomBar(h) {
   const group = (labelKey, color, fn) => el('div', { class: BOX, dataset: { help: 'app.viewNav' } }, [
@@ -131,5 +228,7 @@ export function createZoomBar(h) {
     h.onTime ? group('zoom.time', 'text-emerald-400', h.onTime) : null,
     h.onBoth ? group('zoom.both', 'text-violet-400', h.onBoth) : null,
     h.onFit ? el('button', { class: 'px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 border border-sky-500/30 font-semibold transition', text: t('zoom.fit'), title: 'F', dataset: { help: 'app.viewNav' }, on: { click: () => h.onFit() } }) : null,
+    // optional Reset next to Fit All: the whole view of this monitor back to its start / 전체 맞춤 옆 리셋 (선택)
+    h.onReset ? el('button', { class: 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold transition', text: t('zoom.reset'), title: h.resetTip ? h.resetTip() : t('zoom.reset'), dataset: { help: 'app.viewNav' }, on: { click: () => h.onReset() } }) : null,
   ]);
 }

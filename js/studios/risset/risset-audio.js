@@ -18,29 +18,47 @@
  * frame while the workspace is mounted — also when silent, so the canvases animate.
  */
 
-import { clamp } from '../../core/math-utils.js';
+import { focusedPitchHook } from '../../modules/discretize.js';
+import { clamp, deepClone } from '../../core/math-utils.js';
 import { freqToMidi } from '../../core/units.js';
 import { t } from '../../core/i18n.js';
-import { setTransport, registerSelfCheck } from '../../core/state.js';
+import { appState, setTransport, registerSelfCheck } from '../../core/state.js';
+import { getFocusedInstance } from '../../core/manager-state.js';
 import { getOutputBus, createOfflineOutput } from '../../audio/output-bus.js';
 import { ensureAudioCtx, getAudioCtx, encodeWav, triggerDownload, TRANSPORT_FADE_SEC } from '../../audio/audio-engine.js';
-import { getRissetParams } from '../risset-studio.js';
+import { getRissetParams, RISSET_ID } from '../risset-studio.js';
 import { runtimeStepScale } from '../../modules/tempo-manager.js';
-import { createRissetRuntime, stepRuntime, phaseToFreq, outputScale, createDefaultRissetParams, sanitizeRissetParams, cloneRuntime, buildControlFrame, weightOf, createBakedRuntime, MAX_SLOTS, tremoloNodeCfg, eqNodesFor } from './risset-core.js';
+import { createRissetRuntime, stepRuntime, phaseToFreq, outputScale, createDefaultRissetParams, sanitizeRissetParams, cloneRuntime, buildControlFrame, weightOf, createBakedRuntime, MAX_SLOTS, tremoloNodeCfg, eqNodesFor, rissetDuration, RISSET_DURATION } from './risset-core.js';
 import { RissetVoiceBank, buildRissetWorkletSource, RISSET_PROCESSOR, RISSET_KERNELS } from './risset-voicebank.js';
 import { composeKernelSource, isSelfContained } from '../../modules/sources/kernel-source.js';
 import { sanitizeEqNode } from './peq-envelope.js';
 import { createTremoloNode } from '../../audio/tremolo-node.js';
 import { claimMirror } from '../../audio/time-mirror.js';
+import { seededUniform } from './dynamics.js';
+import { AUTOMATION_KEY, lanesWriter } from '../../core/automation.js';
+
+/**
+ * Timeline automation for the offline renders (WAV / video): this studio's lanes that write a document
+ * path, read along the render's own time (live playback writes them from ui/automation.js instead).
+ * 오프라인 렌더(WAV·동영상)용 타임라인 오토메이션: 문서 경로가 있는 레인을 렌더 시간에 따라 읽음.
+ */
+export const rissetAutomation = () => lanesWriter(appState.studioParams?.[AUTOMATION_KEY]?.[RISSET_ID]?.lanes);
+/** A render's own copy of the document, at the lanes' t = 0. / 렌더용 문서 복사본 (t = 0 값) */
+const automatedCopy = (params, auto) => (auto ? auto.apply(deepClone(params), 0) : params);
 
 const runtimeBox = { rt: null, scrubbing: false };
+let video = null; // video render clock (see beginRissetVideo) / 동영상 렌더 시계
 let live = null; // { master, eq: BiquadFilterNode[], out, voices: [{ osc, gain }] }
 let loopId = null;
 let lastTs = 0;
 let frameListener = null;
+let liveHeadAt = 0; // audio-clock time of the last playhead step (frames may be throttled; the audio clock is not) / 마지막 갱신의 오디오 시계
+let liveHead = -1; // Timeline playhead of the own Play (s, from the cue, × the tempo rate) — read by Timeline automation / 자체 재생의 타임라인 재생 헤드
+let liveClock = 0; // real seconds since the studio's own Play started (Discretize time units count from it) / 자체 재생 시작 후 실제 초
 
 /** Shared runtime (created lazily). / 공유 런타임 */
 export function getRissetRuntime() {
+  if (video) return video.rt;
   if (!runtimeBox.rt) runtimeBox.rt = createRissetRuntime(getRissetParams());
   return runtimeBox.rt;
 }
@@ -76,15 +94,121 @@ export function setRissetTimeScaleSource(fn) {
 function frame(now) {
   const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
   lastTs = now;
+  if (video) { loopId = requestAnimationFrame(frame); return; } // the video render steps the field / 동영상 렌더가 진행
   const params = getRissetParams();
   const rt = getRissetRuntime();
   let ts = 1;
   try { ts = timeScaleSource ? Number(timeScaleSource()) || 1 : 1; } catch { ts = 1; }
   rt.timeScale = ts; // the bank's ω follows the clock (as in the Manager) / 뱅크 ω도 시계를 따름
-  stepRuntime(params, rt, dt * ts, { running: !!live, scrubbing: runtimeBox.scrubbing });
-  if (live) updateLive(params, rt, live);
+  // Discretize of the track on screen (own Play): time axis = the field is stepped by held time; pitch axis = slot shift
+  // 화면 트랙의 이산화 (자체 재생): 시간 축 = 붙잡은 시간만큼 진행, 음고 축 = 슬롯 이동
+  const hook = live ? focusedPitchHook('risset') : null;
+  let hr = 1;
+  if (hook?.time && dt > 0) hr = Math.max(0, hook.time(liveClock + dt) - hook.time(liveClock)) / dt;
+  liveClock = live ? liveClock + dt : 0;
+  // an endless field has no end: the playhead runs from the cue for as long as it plays, so Timeline
+  // automation lanes (ui/automation.js) are read along it / 끝없는 음장: 큐부터 재생 내내 진행 (타임라인 오토메이션이 읽음)
+  if (live && liveHead >= 0) {
+    const tNow = getAudioCtx()?.currentTime ?? liveHeadAt;
+    liveHead += Math.max(0, tNow - liveHeadAt) * ts;
+    liveHeadAt = tNow;
+    // the studio's playing time: at the end stop, or with Loop start the timeline over (the field keeps sounding)
+    // 재생 시간: 끝에서 정지, Loop면 타임라인을 처음부터 (음장은 계속 울림)
+    const end = rissetPlayLength(params);
+    if (liveHead >= end) {
+      if (appState.transport?.loop) liveHead = liveHead % end;
+      else { stopRissetAudio(); loopId = requestAnimationFrame(frame); return; }
+    }
+    setTransport({ playheadSec: liveHead });
+  }
+  rt.holdRatio = hr;
+  stepRuntime(params, rt, dt * ts * hr, { running: !!live, scrubbing: runtimeBox.scrubbing });
+  if (live) updatePass(params, rt, live, null, hook ? (hz) => hook(liveClock, hz) : null);
   frameListener?.(rt);
   loopId = requestAnimationFrame(frame);
+}
+
+/**
+ * The studio's whole playing time (s): the clip length of its instance (the Manager track the studio tab edits)
+ * when one is set, else the document's durationSec. One number for the Timeline, own Play, WAV and video.
+ * 스튜디오 전체 재생 시간: 인스턴스(스튜디오 탭이 편집하는 Manager 트랙)의 클립 길이, 없으면 문서의 durationSec.
+ */
+export function rissetPlayLength(params = getRissetParams()) {
+  const L = Number(getFocusedInstance(RISSET_ID)?.length);
+  return L > 0 ? clamp(L, RISSET_DURATION.min, RISSET_DURATION.max) : rissetDuration(params);
+}
+
+/** Tempo Manager rate of the studio's own transport (1 when none). / 자체 트랜스포트 템포 배율 */
+export function rissetTimeScale() {
+  try { return timeScaleSource ? Number(timeScaleSource()) || 1 : 1; } catch { return 1; }
+}
+
+// ---- Video render (ui/studio-video.js): the sound and the pictures run on one clock. Both start from the
+// same reproducible state (baked dynamics, or a fresh field from a fixed seed) and step the field the same way
+// (every 64 samples at 48 kHz, same random stream), so frame T shows what is heard at T — however long a frame
+// takes to draw. While it runs the animation loop does not step the field.
+// 동영상 렌더: 소리와 그림이 한 시계 — 같은 시작 상태(사전 적분 / 고정 시드)에서 같은 방식(48 kHz 64샘플마다, 같은
+// 난수열)으로 진행하므로 프레임 T = 시각 T에 들리는 소리. 그동안 애니메이션 루프는 음장을 진행하지 않음.
+const VIDEO_SR = 48000;
+const VIDEO_BLOCK = 64;
+const VIDEO_SEED = 7919;
+export const RISSET_VIDEO_MAX_SEC = 600;
+
+function videoStartRuntime(params, seconds, ts, auto = null) {
+  const rt = createBakedRuntime(params, (seconds + 0.1) * ts, auto) || createRissetRuntime(params, seededUniform(VIDEO_SEED));
+  return rt;
+}
+
+/** The video's sound: `seconds` from the reproducible start, with the output stage. / 동영상 소리 */
+export function renderRissetVideoSound(seconds) {
+  const auto = rissetAutomation();
+  const params = automatedCopy(getRissetParams(), auto);
+  const ts = rissetTimeScale();
+  const sec = clamp(Number(seconds) || rissetPlayLength(params), 1, RISSET_VIDEO_MAX_SEC);
+  return renderRissetBuffer({ seconds: sec, params, runtime: videoStartRuntime(params, sec, ts, auto), automation: auto, timeScale: ts, rng: seededUniform(VIDEO_SEED + 1), maxSec: RISSET_VIDEO_MAX_SEC, sampleRate: VIDEO_SR });
+}
+
+function resetVideo() {
+  const v = video;
+  if (v.auto) v.auto.apply(v.params, 0);
+  v.rt = videoStartRuntime(v.params, v.seconds, v.ts, v.auto);
+  v.rt.timeScale = v.ts;
+  v.rt.holdRatio = 1;
+  v.rt.videoSec = 0;
+  v.rng = seededUniform(VIDEO_SEED + 1);
+  v.s0 = 0;
+}
+
+/** Take the field over for a video of `seconds`. / 동영상 렌더 시작 */
+export function beginRissetVideo(seconds) {
+  const auto = rissetAutomation();
+  const params = automatedCopy(getRissetParams(), auto);
+  video = { params, auto, ts: rissetTimeScale(), seconds: clamp(Number(seconds) || rissetPlayLength(params), 1, RISSET_VIDEO_MAX_SEC), rt: null, rng: null, s0: 0 };
+  resetVideo();
+}
+
+/** Step the field to T seconds of the video and redraw the canvases. / T초로 진행하고 다시 그림 */
+export function seekRissetVideo(T) {
+  const v = video;
+  if (!v) return;
+  const target = Math.max(0, Math.round(T * VIDEO_SR));
+  if (target < v.s0 - VIDEO_BLOCK) resetVideo();
+  const dtBlock = runtimeStepScale(VIDEO_BLOCK / VIDEO_SR, v.ts);
+  while (v.s0 <= target) { // same steps as renderBankInto / renderBankInto와 같은 진행
+    if (v.auto) v.auto.apply(v.params, (v.s0 / VIDEO_SR) * v.ts); // Timeline lanes, as renderBankInto / 타임라인 레인
+    stepRuntime(v.params, v.rt, v.s0 === 0 ? 0 : dtBlock, { running: true, rng: v.rng });
+    v.s0 += VIDEO_BLOCK;
+  }
+  v.rt.videoSec = T;
+  frameListener?.(v.rt);
+}
+
+/** Back to the live field. / 실시간 음장으로 복귀 */
+export function endRissetVideo() {
+  if (!video) return;
+  video = null;
+  lastTs = performance.now();
+  frameListener?.(getRissetRuntime());
 }
 
 /** Run the runtime clock while the workspace is mounted. / 작업 공간이 열려 있는 동안 런타임 실행 */
@@ -288,7 +412,10 @@ export async function startRissetAudio() {
   if (params.engineMode !== 'oscillators') await ensureRissetWorklet(ctx);
   if (live) return true;
   live = createPass(ctx, params, getRissetRuntime(), getOutputBus(ctx));
-  setTransport({ playing: true });
+  liveHead = Math.max(0, Number(appState.transport?.cueSec) || 0);
+  if (liveHead >= rissetPlayLength(params) - 0.05) liveHead = 0; // a cue at / past the end starts from the top / 끝의 큐는 처음부터
+  liveHeadAt = ctx.currentTime;
+  setTransport({ playing: true, playheadSec: liveHead });
   return true;
 }
 
@@ -297,6 +424,7 @@ export function stopRissetAudio() {
   const ctx = getAudioCtx();
   const pass = live;
   live = null;
+  liveHead = -1;
   releaseLive(ctx, pass);
   setTransport({ playing: false, playheadSec: -1 });
 }
@@ -349,10 +477,11 @@ export function createRissetEngine({ getParams, getMask = null, getExtraTremolo 
       pass = createPass(ctx, params, rt, dest, getExtraTremolo);
     },
     /** @param {number} dt real seconds @param {number} [timeScale] Tempo Manager rate (runtime clock = dt · rate) */
-    step(dt, timeScale = 1) {
+    step(dt, timeScale = 1, holdRatio = 1) {
       const params = getParams();
       rt.timeScale = timeScale;
-      stepRuntime(params, rt, runtimeStepScale(dt, timeScale), { running: !!pass });
+      rt.holdRatio = holdRatio; // Discretize time axis (Manager): share of this step the field moves / 이산화 시간 축
+      stepRuntime(params, rt, runtimeStepScale(dt, timeScale) * holdRatio, { running: !!pass });
       // getMask() → (hz) → gain, or null (Manager shape regions) / 음고 마스크
       const mask = getMask ? getMask() : null;
       // getWarp() → (hz) → warped hz, or null (Manager Warp) / 매니저 곡률
@@ -377,19 +506,22 @@ export async function toggleRissetAudio() {
  * worklet (control frame every 64 samples: automation, shaping, local particles, regions), then
  * through the PEQ chain. / 워클릿과 같은 보이스 뱅크로 오프라인 렌더 (64샘플마다 제어 프레임).
  */
-export async function renderRissetBuffer({ seconds, sampleRate = 48000, params: paramsIn = null, runtime = null, outputStage = true, ampMask = null, pitchWarp = null, timeScale = 1, extraTremolo = null } = {}) {
-  const params = paramsIn || getRissetParams();
+export async function renderRissetBuffer({ seconds, sampleRate = 48000, params: paramsIn = null, runtime = null, outputStage = true, ampMask = null, pitchWarp = null, timeScale = 1, extraTremolo = null, rng = undefined, maxSec = 180, automation = null } = {}) {
+  // automation (rissetAutomation()): Timeline lanes read along the render — on a copy of the document
+  // 타임라인 레인을 렌더 시간에 따라 읽음 (문서 복사본)
+  const params = automation && !paramsIn ? automatedCopy(getRissetParams(), automation) : paramsIn || getRissetParams();
   const mir = claimMirror(); // settings retrograde: control frames played in reverse order / 설정 역행: 제어 프레임 역순
-  const dur = clamp(Number(seconds ?? params.exportSec) || 15, 1, 180);
+  const dur = clamp(Number(seconds ?? rissetDuration(params)) || RISSET_DURATION.def, 1, maxSec);
   const frames = Math.ceil(dur * sampleRate);
   const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
   const ctx = new Offline(1, frames, sampleRate);
   const buf = ctx.createBuffer(1, frames, sampleRate);
   // Dynamics on → reproducible render from the pre-integrated (cached) trajectories; else from now.
   // 동역학이 켜지면 사전 적분 배열로 재현 가능한 렌더, 아니면 현재 상태부터.
-  const baked = runtime ? null : createBakedRuntime(params, (dur + 0.1) * timeScale); // Tempo Manager: runtime time = real × rate
+  const baked = runtime ? null : createBakedRuntime(params, (dur + 0.1) * timeScale, automation); // Tempo Manager: runtime time = real × rate
   const live0 = baked || runtime || (paramsIn ? createRissetRuntime(params) : getRissetRuntime());
-  renderBankInto(params, baked || cloneRuntime(live0), buf.getChannelData(0), sampleRate, { ampMask, pitchWarp, timeScale, mirrorH: mir ? Math.min(dur, mir.H ?? dur) : null });
+  renderBankInto(params, baked || cloneRuntime(live0), buf.getChannelData(0), sampleRate, { ampMask, pitchWarp, timeScale, rng, automation, mirrorH: mir ? Math.min(dur, mir.H ?? dur) : null });
+  if (automation) automation.apply(params, 0); // the output stage below is built once (values at t = 0) / 출력 단은 한 번 구성 (t = 0 값)
   const src = ctx.createBufferSource();
   src.buffer = buf;
   // Same LFO graph as the live pass (studio tremolo, then the Manager channel's) / 실시간과 같은 LFO 그래프
@@ -406,14 +538,23 @@ export async function renderRissetBuffer({ seconds, sampleRate = 48000, params: 
  * every `block` samples. Shared by the offline render and the self-checks.
  * 런타임 → 보이스 뱅크 → 출력 배열 (오프라인·자가진단 공용).
  */
-export function renderBankInto(params, rt, out, sampleRate, { block = 64, ampMask = null, pitchWarp = null, step = true, timeScale = 1, mirrorH = null } = {}) {
+export function renderBankInto(params, rt, out, sampleRate, { block = 64, ampMask = null, pitchWarp = null, step = true, timeScale = 1, mirrorH = null, rng = undefined, automation = null } = {}) {
   if (mirrorH) block = 256; // fewer stored frames / 저장 프레임 수 줄임
   const bank = new RissetVoiceBank(sampleRate, MAX_SLOTS);
   const tmp = new Float32Array(block);
   const dtBlock = runtimeStepScale(block / sampleRate, timeScale); // runtime clock per block (Tempo Manager) / 블록당 런타임 시간
   rt.timeScale = timeScale;
+  // Discretize time axis: the field (places, bell, flicker) is stepped by HELD time — it stands while the
+  // time is held and moves on at each step. / 이산화 시간 축: 음장을 붙잡은 시간만큼만 진행
+  const hold = pitchWarp?.time || null;
+  const realBlock = block / sampleRate;
+  let heldPrev = 0;
   const frameAt = (s0) => {
-    if (step) stepRuntime(params, rt, s0 === 0 ? 0 : dtBlock, { running: true });
+    let dtB = dtBlock;
+    rt.holdRatio = 1;
+    if (hold) { const h = hold(s0 / sampleRate); const r = s0 > 0 ? Math.max(0, h - heldPrev) / realBlock : 0; heldPrev = h; rt.holdRatio = r; dtB = dtBlock * r; } // the last held value is kept, so every step is counted once / 직전 값을 보관해 단계가 한 번만 반영됨
+    if (automation) automation.apply(params, (s0 / sampleRate) * timeScale); // Timeline lanes at the render's time (= runtime clock) / 렌더 시각의 레인 값
+    if (step) stepRuntime(params, rt, s0 === 0 ? 0 : dtB, { running: true, rng });
     const frame = buildControlFrame(params, rt);
     if (pitchWarp) warpShiftFrame(params, frame, (hz) => pitchWarp(s0 / sampleRate, hz));
     if (ampMask) for (let j = 0; j < frame.n; j++) frame.slots[j * 4 + 2] *= ampMask(s0 / sampleRate, phaseToFreq(params, frame.slots[j * 4]) * (frame.shift ? Math.pow(2, frame.shift[j] / 12) : 1));
@@ -446,7 +587,7 @@ export function renderBankInto(params, rt, out, sampleRate, { block = 64, ampMas
 /** Render and download Risset_{N}v_T{sec}s.wav. / WAV 내보내기 */
 export async function exportRissetWav({ download = true } = {}) {
   const params = getRissetParams();
-  const buffer = await renderRissetBuffer();
+  const buffer = await renderRissetBuffer({ seconds: rissetPlayLength(params), maxSec: RISSET_DURATION.max, automation: rissetAutomation() }); // the studio's playing time / 재생 시간
   const wav = encodeWav(buffer);
   const filename = `Risset_${params.voiceCount}v_T${(buffer.length / buffer.sampleRate).toFixed(2)}s.wav`;
   if (download) triggerDownload(new Blob([wav], { type: 'audio/wav' }), filename);
@@ -653,3 +794,30 @@ registerSelfCheck('Risset voice bank: Manager Warp shift moves the slot pitch (s
   a.near(pitchOf([12]), 60, 0.05, '+12 st');
   a.near(pitchOf([-5]), 43, 0.05, '−5 st');
 }, { group: 'audio' });
+
+registerSelfCheck('Risset video: picture and sound on one clock, sound as long as the video', async (a) => {
+  const p = getRissetParams();
+  const same = (x, y) => x.masterPhase === y.masterPhase && x.slots.length === y.slots.length && x.slots.every((s, i) => s.s === y.slots[i].s);
+  // Frame by frame (30 fps) = one jump: the field does not depend on how often it is drawn / 그리는 횟수와 무관
+  beginRissetVideo(4);
+  for (let i = 0; i <= 120; i++) seekRissetVideo(i / 30);
+  const stepped = cloneRuntime(getRissetRuntime());
+  beginRissetVideo(4);
+  seekRissetVideo(4);
+  const jumped = cloneRuntime(getRissetRuntime());
+  a.ok(same(stepped, jumped), `30 fps steps = one jump (phase ${stepped.masterPhase.toFixed(4)} / ${jumped.masterPhase.toFixed(4)})`);
+  // The sound's own stepping (renderBankInto from the same start) ends where the picture is at that time
+  // 소리의 진행(같은 시작에서 renderBankInto)이 끝나는 곳 = 그 시각의 그림
+  const ts = rissetTimeScale();
+  const n = VIDEO_SR * 2;
+  const rtS = cloneRuntime(videoStartRuntime(p, 4, ts));
+  renderBankInto(p, rtS, new Float32Array(n), VIDEO_SR, { rng: seededUniform(VIDEO_SEED + 1), timeScale: ts });
+  beginRissetVideo(4);
+  seekRissetVideo((n - VIDEO_BLOCK) / VIDEO_SR);
+  a.ok(same(rtS, getRissetRuntime()), `sound clock = picture clock at 2 s (phase ${rtS.masterPhase.toFixed(4)} / ${getRissetRuntime().masterPhase.toFixed(4)})`);
+  endRissetVideo();
+  const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
+  if (!Offline) { a.ok(true, 'OfflineAudioContext unavailable — length skipped'); return; }
+  const buf = await renderRissetVideoSound(20);
+  a.near(buf.duration, 20, 0.01, 'a 20 s video gets 20 s of sound (not the 8 s clip length)');
+});

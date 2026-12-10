@@ -12,19 +12,24 @@
 
 import { createLineMixRack } from '../../ui/line-mix-rack.js';
 import { clamp, roundTo } from '../../core/math-utils.js';
-import { t, getLang } from '../../core/i18n.js';
+import { t, getLang, pickLocalized } from '../../core/i18n.js';
 import { endHistoryGesture, appState } from '../../core/state.js';
 import { StudioRegistry } from '../registry.js';
 import { el, num } from '../../ui/panels.js';
-import { createStudioControls, STUDIO_BTN as BTN, STUDIO_SELECT } from '../../ui/studio-controls.js';
+import { createStudioControls, STUDIO_BTN as BTN, STUDIO_SELECT, lvl } from '../../ui/studio-controls.js';
 import { createLocateButtons } from '../../ui/locate-tool.js';
 import { createTrajectoryImportButton } from '../../ui/trajectory-ui.js';
 import { createStudioTremoloRack } from '../../ui/studio-tremolo.js';
+import { createLegatoRack } from '../../ui/legato-rack.js'; // Legato Join toolbox (① Generate) / 레가토 연결 툴박스
 import { createZoomBar } from '../../ui/view-nav.js';
 import { createTimbreEditor } from '../../ui/timbre-editor.js';
+import { createEnvelopeWindow } from '../../ui/envelope-window.js';
+import { wideCheckbox, applySliderLimits } from '../../ui/wide-toggle.js';
+import { isWide, toggleWide } from '../../core/wide-range.js';
+import { normalizeEnvLane } from '../chaos/chaos-engine.js'; // the shared parameter-envelope lane / 공용 파라미터 엔벨로프 레인
 import { HELP_DB } from '../../ui/option-inspector.js';
 import { FRACTAL_HELP } from './fractal-i18n.js';
-import { FRACTAL_MODES, CURVE_MODES, QUANTIZE_MODES, SCALES, GAIN_SOURCES, FBM_METHODS, FIF_MAX_POINTS, maxLevelFor, getFractalBakeCount } from './fractal-engine.js';
+import { FRACTAL_MODES, CURVE_MODES, QUANTIZE_MODES, SCALES, GAIN_SOURCES, FBM_METHODS, SEED_WRAPS, FIF_BASES, FIF_MAX_POINTS, createDefaultFractalParams, maxLevelFor, getFractalBakeCount, getFractalGenerator, findFractalEnvDef, createFractalEnvLane, fractalMotion, fractalParamValue } from './fractal-engine.js';
 import { FRACTAL_ID, getFractalParams, editFractal, getFractalBake, getBakeLoss, PRESET_IDS, applyPresetTo, LSYS_PRESETS } from '../fractal-studio.js';
 import { createFractalCanvases } from './fractal-canvases.js';
 import { exportFractalJson, exportFractalWav, isFractalPlaying } from './fractal-audio.js';
@@ -80,6 +85,97 @@ export function mountFractalWorkspace(root, hooks) {
     inp.addEventListener('change', () => { set(inp.value); commit(); });
     syncers.push(() => { if (document.activeElement !== inp) inp.value = get(); });
     return inp;
+  }
+
+  // ------------------------------------------------------------------ parameter envelopes
+  const envWindows = []; // envelope windows of the parameters (destroyed on rebuild) / 파라미터 엔벨로프 창
+  const envOn = (id) => !!P().env?.[id]?.on;
+  const shownSec = () => { const tr = appState.transport; return tr.playing && tr.playheadSec >= 0 ? tr.playheadSec : num(tr.cueSec, 0); };
+  let motionMemo = { sig: null };
+  /** What moves now (compiled once per bake). / 지금 움직이는 것 (베이킹마다 한 번 컴파일) */
+  function motionNow() {
+    const p = P();
+    const b = getFractalBake(p);
+    if (motionMemo.sig !== b.sig) { const m = fractalMotion(p); motionMemo = { sig: b.sig, p, m, level: m.level(b.endSec) }; }
+    return motionMemo;
+  }
+  /** Value of a moving parameter at the shown time (cue / playhead); null when it does not move. / 보이는 시각의 값 */
+  function movingValue(def) {
+    if (!envOn(def.id)) return null;
+    const mm = motionNow();
+    if (!mm.m.ids.includes(def.id)) return null;
+    if (def.group === 'gain') return mm.level ? mm.level(shownSec()) : null;
+    return mm.m.at(def.id)(clamp(shownSec() / mm.p.length, 0, 1));
+  }
+  /**
+   * A parameter's slider with its "Envelope" checkbox and — when checked — the envelope window (x = seconds along
+   * the line, y = the parameter). While the parameter moves its slider is not a control: it shows the value at
+   * the cue / playhead. `wide`: the row takes both columns of a two-column grid when the window is open.
+   * 파라미터 슬라이더 + 엔벨로프 체크박스 + (체크하면) 엔벨로프 창. 움직이는 동안 슬라이더는 값만 보여 줌.
+   */
+  function envRow(id, labelText, sl, { wide = false } = {}) {
+    const def = findFractalEnvDef(P(), id);
+    if (!def) return sl;
+    sl.classList.add('flex-1', 'min-w-0');
+    const inputs = [...sl.querySelectorAll('input')];
+    const dNow = () => findFractalEnvDef(P(), id) || def; // ×15 range when ticked / 체크하면 ×15 범위
+    syncers.unshift(() => applySliderLimits(sl, [dNow().min, dNow().max])); // before the slider's own sync / 슬라이더 동기화보다 먼저
+    syncers.push(() => {
+      const mv = envOn(id);
+      for (const n of inputs) n.disabled = mv;
+      sl.classList.toggle('opacity-70', mv);
+      sl.title = mv ? t('fractal.paramMoving') : '';
+    });
+    const box = el('input', { type: 'checkbox', class: 'accent-fuchsia-500', dataset: { fractalEnv: id }, on: { change: () => {
+      editFractal((d) => {
+        const old = d.env[id];
+        d.env[id] = old ? { ...old, on: !old.on } : createFractalEnvLane(d, findFractalEnvDef(d, id) || def); // a new lane holds the slider's value / 새 레인은 슬라이더 값 유지
+        d.preset = '';
+      });
+      commit();
+    } } });
+    syncers.push(() => { box.checked = envOn(id); });
+    // in a two-column grid (`wide` rows) the checkbox sits under the slider, so the slider keeps its label / 2열 격자에서는 체크박스를 슬라이더 아래에 (라벨이 가려지지 않게)
+    const head = el('div', { class: wide ? 'flex flex-col gap-0.5 min-w-0' : 'flex items-end gap-2 min-w-0' }, [
+      sl,
+      el('div', { class: `flex items-center gap-2 shrink-0${wide ? ' self-end' : ''}` }, [
+        el('label', { class: 'flex items-center gap-1 pb-0.5 text-[10px] text-slate-400 cursor-pointer shrink-0', dataset: { help: 'fractal.env' } }, [box, el('span', { text: t('fractal.env') })]),
+        wideCheckbox({ get: () => isWide(P(), id), toggle: () => { editFractal((d) => { toggleWide(d, id); d.preset = ''; }); commit(); }, push: (fn) => syncers.push(fn), dataset: { fractalWide: id } }),
+      ]),
+    ]);
+    if (!envOn(id)) return head;
+    const w = createEnvelopeWindow({
+      title: `${labelText} — ${t('fractal.env')}`, color: '#e879f9', def: { unit: def.unit, lo: def.min, hi: def.max }, limits: () => [dNow().min, dNow().max], toggle: false, domains: null,
+      get: () => { const l = P().env?.[id]; return l?.on ? l : null; },
+      edit: (fn, ck) => editFractal((d) => { const l = normalizeEnvLane(findFractalEnvDef(d, id) || def, d.env[id]); fn(l); d.env[id] = l; d.preset = ''; }, { coalesceKey: ck }),
+      commit,
+      // shape and range lanes run along the line (0 … length), the level on the time of the piece / 모양·음역은 선을 따라, 레벨은 곡 시간
+      info: () => ({ range: [0, def.group === 'gain' ? Math.max(1, getFractalBake().endSec) : Math.max(1, num(P().length, 30))], marker: shownSec() }),
+      toast: (m) => hooks.showToast(m), id: `fractal-env-${id}`,
+    });
+    syncers.push(w.sync);
+    envWindows.push(w);
+    return el('div', { class: `flex flex-col gap-1.5 min-w-0${wide ? ' col-span-2' : ''}` }, [head, el('div', { class: 'rounded-lg border border-fuchsia-900/50 bg-slate-950/50 p-1.5', dataset: { help: 'fractal.env' } }, [w.root])]);
+  }
+  /** pathSlider of an envelope-capable parameter (id = its dotted path, or 'map.lo' / 'map.hi'). / 엔벨로프 가능한 파라미터의 슬라이더 */
+  function envSlider(labelKey, help, id, opts, rowOpts) {
+    const def = findFractalEnvDef(P(), id);
+    if (!def) return null;
+    const get = () => { const v = movingValue(def); return Number.isFinite(v) ? v : fractalParamValue(P(), def); };
+    const set = (val, ck) => editFractal((d) => { let o = d; for (let i = 0; i < def.path.length - 1; i++) o = o[def.path[i]]; o[def.path[def.path.length - 1]] = opts.integer ? Math.round(val) : val; }, { coalesceKey: ck });
+    return envRow(id, t(labelKey), slider(t(labelKey), help, get, set, opts), rowOpts);
+  }
+  /** FIF: the envelopes of the vertical factors follow their segment when a point is added / removed. / FIF 점 추가·삭제 시 엔벨로프도 따라감 */
+  function shiftFifEnv(d, k, dir) {
+    const out = {};
+    for (const [id, lane] of Object.entries(d.env)) {
+      const m = id.match(/^fif\.d\.(\d+)$/);
+      if (!m) { out[id] = lane; continue; }
+      const i = Number(m[1]);
+      if (dir > 0) out[`fif.d.${i >= k ? i + 1 : i}`] = lane;
+      else if (i !== k) out[`fif.d.${i > k ? i - 1 : i}`] = lane;
+    }
+    d.env = out;
   }
 
   // ------------------------------------------------------------------ header
@@ -187,8 +283,8 @@ export function mountFractalWorkspace(root, hooks) {
       const b = getFractalBake();
       const p = P();
       const f = (x, d = 3) => (Number.isFinite(x) ? x.toFixed(d) : t('fractal.na'));
-      const cells = [cell(t('fractal.dimEst'), f(b.analysis.D), 'fractal.analysis'), cell(t('fractal.dimTheory'), b.analysis.Dtheory == null ? t('fractal.na') : f(b.analysis.Dtheory), 'fractal.analysis')];
-      if (p.mode === 'fbm') cells.push(cell(t('fractal.hurstEst'), `${f(b.analysis.H, 2)} / H=${p.fbm.H}`, 'fractal.fbm.H'));
+      const cells = [cell(t('fractal.dimEst'), f(b.analysis.D), 'fractal.analysis'), cell(t('fractal.dimTheory'), b.analysis.DtheoryRange ? `${f(b.analysis.DtheoryRange[0])} … ${f(b.analysis.DtheoryRange[1])}` : b.analysis.Dtheory == null ? t('fractal.na') : f(b.analysis.Dtheory), 'fractal.analysis')]; // a moving parameter: lowest … highest along the line / 움직이는 파라미터: 선을 따른 최저 … 최고
+      if (p.mode === 'fbm') cells.push(cell(t('fractal.hurstEst'), `${f(b.analysis.H, 2)} / ${envOn('fbm.H') ? 'H(x)' : `H=${p.fbm.H}`}`, 'fractal.fbm.H'));
       if (CURVE_MODES.includes(p.mode)) cells.push(cell(t('fractal.levelsUsed'), `${b.info.levelsUsed} / ${b.info.maxLevel + 1}`, 'fractal.refine'));
       if (p.mode === 'lsystem') {
         cells.push(cell(t('fractal.strLen'), String(b.info.stringLength), 'fractal.lsys.iterations'));
@@ -206,17 +302,30 @@ export function mountFractalWorkspace(root, hooks) {
   }
 
   // ------------------------------------------------------------------ generator rack
+  /** A registered generator's name: its own `name` ({ en, ko }), else the fractal.mode.<id> text. / 등록된 생성기의 이름 */
+  const modeName = (id) => { const g = getFractalGenerator(id); return (g?.name && pickLocalized(g.name)) || t(`fractal.mode.${id}`); };
+  /** Rack of a generator without a rack of its own: one slider (+ envelope) per registered parameter. / 자체 랙이 없는 생성기: 등록된 파라미터마다 슬라이더 */
+  function genericRack(params) {
+    const g = getFractalGenerator(params.mode);
+    return (g?.params(params) || []).map((d) => {
+      const label = (d.label && pickLocalized(d.label)) || d.id;
+      const def = findFractalEnvDef(P(), d.id);
+      const get = () => { const v = movingValue(def); return Number.isFinite(v) ? v : fractalParamValue(P(), def); };
+      const set = (val, ck) => editFractal((dd) => { let o = dd; for (let i = 0; i < def.path.length - 1; i++) o = o[def.path[i]]; o[def.path[def.path.length - 1]] = val; }, { coalesceKey: ck });
+      return envRow(d.id, label, slider(label, `fractal.mode.${params.mode}`, get, set, { min: d.min, max: d.max, step: d.step || 0.01, ckey: `gen-${d.id}` }));
+    });
+  }
   function buildModeRack(params) {
     const tabs = el('div', { class: 'grid grid-cols-3 gap-1' }, FRACTAL_MODES.map((id) => {
       const on = params.mode === id;
       return el('button', {
         class: `px-1.5 py-1 rounded-md border text-[11px] truncate transition ${on ? 'bg-fuchsia-600 border-fuchsia-400 text-white font-semibold' : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'}`,
-        text: t(`fractal.mode.${id}`),
+        text: modeName(id),
         dataset: { help: `fractal.mode.${id}` },
         on: { click: () => { if (P().mode !== id) { editFractal((d) => { d.mode = id; }); commit(); canvases?.resetLens(); } } },
       });
     }));
-    const body = { fif: fifRack, fbm: fbmRack, weierstrass: weierRack, cantor: cantorRack, lsystem: lsysRack, canon: canonRack }[params.mode](params);
+    const body = ({ fif: fifRack, fbm: fbmRack, weierstrass: weierRack, cantor: cantorRack, seedSum: seedRack, lsystem: lsysRack, canon: canonRack }[params.mode] || genericRack)(params);
     return el('section', { class: SECTION }, [
       el('h3', { class: `${H3} text-fuchsia-300`, text: t('fractal.modeTitle'), dataset: { help: `fractal.mode.${params.mode}` } }),
       tabs,
@@ -226,7 +335,11 @@ export function mountFractalWorkspace(root, hooks) {
 
   function fifRack(params) {
     const rows = params.fif.points.map((q, i) => slider(t('fractal.fif.y', i), 'fractal.fif.points', () => num(P().fif.points[i]?.y), (val, ck) => editFractal((d) => { if (d.fif.points[i]) d.fif.points[i].y = val; }, { coalesceKey: ck }), { min: -0.25, max: 1.25, step: 0.01, ckey: `fif-y${i}` }));
-    const ds = params.fif.d.map((_, i) => slider(t('fractal.fif.d', i + 1), 'fractal.fif.d', () => num(P().fif.d[i]), (val, ck) => editFractal((d) => { d.fif.d[i] = val; }, { coalesceKey: ck }), { min: -0.95, max: 0.95, step: 0.01, accent: 'accent-fuchsia', ckey: `fif-d${i}` }));
+    const ds = params.fif.d.map((_, i) => {
+      const def = findFractalEnvDef(P(), `fif.d.${i}`);
+      const get = () => { const v = def ? movingValue(def) : null; return Number.isFinite(v) ? v : num(P().fif.d[i]); };
+      return envRow(`fif.d.${i}`, t('fractal.fif.d', i + 1), slider(t('fractal.fif.d', i + 1), 'fractal.fif.d', get, (val, ck) => editFractal((d) => { d.fif.d[i] = val; }, { coalesceKey: ck }), { min: -0.95, max: 0.95, step: 0.01, accent: 'accent-fuchsia', ckey: `fif-d${i}` }), { wide: true });
+    });
     const add = () => {
       editFractal((d) => {
         const pts = d.fif.points;
@@ -237,6 +350,7 @@ export function mountFractalWorkspace(root, hooks) {
         const b = pts[k];
         pts.splice(k, 0, { x: roundTo(0.5 * (a.x + b.x), 4), y: roundTo(0.5 * (a.y + b.y), 4) });
         d.fif.d.splice(k, 0, d.fif.d[k - 1] ?? 0.3);
+        shiftFifEnv(d, k, 1);
       });
       commit();
     };
@@ -247,18 +361,48 @@ export function mountFractalWorkspace(root, hooks) {
         const k = pts.length - 2;
         pts.splice(k, 1);
         d.fif.d.splice(k, 1);
+        shiftFifEnv(d, k, -1);
       });
       commit();
     };
+    const curveBase = params.fif.base === 'curve';
+    // Base line: the polyline through the points, or a curve (drawn, a Curve Engine function, a line of a studio)
+    // 기준선: 점들의 꺾은선, 또는 곡선 (그린 것 · 곡선 엔진 함수 · 스튜디오의 선)
+    const baseSeg = labelled(t('fractal.fif.base'), segmented('fractal.fif.base', FIF_BASES.map((m) => [m, `fractal.fif.base.${m}`]), () => P().fif.base, (v) => editFractal((d) => {
+      // first switch to Curve: the curve starts as the polyline through the points, so the line does not change yet
+      // 처음 곡선으로 바꿀 때: 곡선이 점들의 꺾은선에서 시작 — 선은 아직 그대로
+      if (v === 'curve' && JSON.stringify(d.fif.curve) === JSON.stringify(createDefaultFractalParams().fif.curve)) d.fif.curve = { engine: 'custom', reverse: false, inverse: false, customPoints: d.fif.points.map((q) => ({ x: q.x, y: clamp(q.y, 0, 1), handles: [] })) };
+      d.fif.base = v;
+      d.preset = '';
+    })), 'fractal.fif.base');
+    let curveWin = null;
+    if (curveBase) {
+      const w = createEnvelopeWindow({
+        title: t('fractal.fif.curve'), color: '#e879f9', def: { unit: '', lo: 0, hi: 1 }, toggle: false, domains: null,
+        get: () => ({ on: true, dom: null, min: 0, max: 1, scale: 'lin', curve: P().fif.curve }),
+        edit: (fn, ck) => editFractal((d) => { const l = { on: true, dom: null, min: 0, max: 1, scale: 'lin', curve: d.fif.curve }; fn(l); d.fif.curve = l.curve; d.preset = ''; }, { coalesceKey: ck }),
+        commit, info: () => ({ range: [0, Math.max(1, num(P().length, 30))], markers: P().fif.points.map((q) => q.x * P().length), marker: shownSec() }), toast: (m) => hooks.showToast(m), id: 'fractal-fif-curve',
+      });
+      syncers.push(w.sync);
+      envWindows.push(w);
+      curveWin = el('div', { class: 'rounded-lg border border-fuchsia-900/50 bg-slate-950/50 p-1.5', dataset: { help: 'fractal.fif.curve' } }, [w.root]);
+    }
+    // Curve: the points give the places where the line meets the curve — sliders move them in x / 곡선: 점은 선이 곡선과 만나는 자리 — 슬라이더로 x 이동
+    const xRows = params.fif.points.slice(1, -1).map((_, j) => {
+      const i = j + 1;
+      return slider(t('fractal.fif.x', i), 'fractal.fif.points', () => num(P().fif.points[i]?.x), (val, ck) => editFractal((d) => { const pts = d.fif.points; if (pts[i]) pts[i].x = roundTo(clamp(val, pts[i - 1].x + 0.01, pts[i + 1].x - 0.01), 4); }, { coalesceKey: ck }), { min: 0.01, max: 0.99, step: 0.01, ckey: `fif-x${i}` });
+    });
     return [
+      baseSeg,
+      curveWin,
       el('div', { class: 'flex items-center justify-between gap-2', dataset: { help: 'fractal.fif.points' } }, [
-        el('span', { class: 'text-[11px] text-slate-300', text: `${t('fractal.fif.points')} (${params.fif.points.length})` }),
+        el('span', { class: 'text-[11px] text-slate-300', text: `${t(curveBase ? 'fractal.fif.nodes' : 'fractal.fif.points')} (${params.fif.points.length})` }),
         el('div', { class: 'flex gap-1' }, [
           el('button', { class: BTN, text: t('fractal.fif.add'), dataset: { help: 'fractal.fif.points' }, on: { click: add } }),
           el('button', { class: BTN, text: t('fractal.fif.remove'), dataset: { help: 'fractal.fif.points' }, on: { click: remove } }),
         ]),
       ]),
-      el('div', { class: 'grid grid-cols-2 gap-x-3 gap-y-1' }, rows),
+      el('div', { class: 'grid grid-cols-2 gap-x-3 gap-y-1' }, curveBase ? xRows : rows),
       el('div', { class: 'grid grid-cols-2 gap-x-3 gap-y-1 border-t border-slate-800 pt-2' }, ds),
       pathSlider('fractal.fif.depth', 'fractal.fif.depth', 'fif.depth', { min: 0, max: 14, step: 1, integer: true }),
     ];
@@ -267,16 +411,16 @@ export function mountFractalWorkspace(root, hooks) {
   function fbmRack() {
     return [
       labelled(t('fractal.fbm.method'), segmented('fractal.fbm.method', FBM_METHODS.map((m) => [m, `fractal.fbm.${m}`]), () => P().fbm.method, (v) => editFractal((d) => { d.fbm.method = v; })), 'fractal.fbm.method'),
-      pathSlider('fractal.fbm.H', 'fractal.fbm.H', 'fbm.H', { min: 0.05, max: 0.95, step: 0.01 }),
+      envSlider('fractal.fbm.H', 'fractal.fbm.H', 'fbm.H', { min: 0.05, max: 0.95, step: 0.01 }),
       pathSlider('fractal.fbm.octaves', 'fractal.fbm.octaves', 'fbm.octaves', { min: 1, max: 12, step: 1, integer: true }),
     ];
   }
 
   function weierRack() {
     return [
-      toggle('fractal.weier.takagi', 'fractal.weier.takagi', () => P().weier.takagi, () => { editFractal((d) => { d.weier.takagi = !d.weier.takagi; }); commit(); }),
-      pathSlider('fractal.weier.a', 'fractal.weier.a', 'weier.a', { min: 0.05, max: 0.95, step: 0.01 }),
-      pathSlider('fractal.weier.b', 'fractal.weier.b', 'weier.b', { min: 1.1, max: 9, step: 0.1 }),
+      lvl(3, toggle('fractal.weier.takagi', 'fractal.weier.takagi', () => P().weier.takagi, () => { editFractal((d) => { d.weier.takagi = !d.weier.takagi; }); commit(); })),
+      envSlider('fractal.weier.a', 'fractal.weier.a', 'weier.a', { min: 0.05, max: 0.95, step: 0.01 }),
+      envSlider('fractal.weier.b', 'fractal.weier.b', 'weier.b', { min: 1.1, max: 9, step: 0.1 }),
       pathSlider('fractal.weier.terms', 'fractal.weier.terms', 'weier.terms', { min: 1, max: 24, step: 1, integer: true }),
     ];
   }
@@ -284,8 +428,28 @@ export function mountFractalWorkspace(root, hooks) {
   function cantorRack() {
     return [
       pathSlider('fractal.cantor.div', 'fractal.cantor.div', 'cantor.div', { min: 3, max: 9, step: 2, integer: true }),
-      pathSlider('fractal.cantor.gap', 'fractal.cantor.gap', 'cantor.gap', { min: 0.02, max: 0.9, step: 0.01 }),
+      envSlider('fractal.cantor.gap', 'fractal.cantor.gap', 'cantor.gap', { min: 0.02, max: 0.9, step: 0.01 }),
       pathSlider('fractal.cantor.depth', 'fractal.cantor.depth', 'cantor.depth', { min: 0, max: 12, step: 1, integer: true }),
+    ];
+  }
+
+  /** Seed sum: the seed g(u) drawn in the shared envelope window (Shape… = any Curve Engine function, or a line of a studio). / 씨앗 합 */
+  function seedRack() {
+    const view = () => ({ on: true, dom: null, min: 0, max: 1, scale: 'lin', curve: P().seedSum.curve });
+    const w = createEnvelopeWindow({
+      title: t('fractal.seedSum.curve'), color: '#e879f9', def: { unit: '', lo: 0, hi: 1 }, toggle: false, domains: null,
+      get: view,
+      edit: (fn, ck) => editFractal((d) => { const l = { on: true, dom: null, min: 0, max: 1, scale: 'lin', curve: d.seedSum.curve }; fn(l); d.seedSum.curve = l.curve; d.preset = ''; }, { coalesceKey: ck }),
+      commit, info: () => ({ range: [0, 1] }), toast: (m) => hooks.showToast(m), id: 'fractal-seed-curve',
+    });
+    syncers.push(w.sync);
+    envWindows.push(w);
+    return [
+      el('div', { class: 'rounded-lg border border-fuchsia-900/50 bg-slate-950/50 p-1.5', dataset: { help: 'fractal.seedSum.curve' } }, [w.root]),
+      labelled(t('fractal.seedSum.wrap'), segmented('fractal.seedSum.wrap', SEED_WRAPS.map((m) => [m, `fractal.seedSum.wrap.${m}`]), () => P().seedSum.wrap, (v) => editFractal((d) => { d.seedSum.wrap = v; d.preset = ''; })), 'fractal.seedSum.wrap'),
+      envSlider('fractal.seedSum.a', 'fractal.seedSum.a', 'seedSum.a', { min: 0.05, max: 0.95, step: 0.01 }),
+      envSlider('fractal.seedSum.b', 'fractal.seedSum.b', 'seedSum.b', { min: 1.1, max: 9, step: 0.1 }),
+      pathSlider('fractal.seedSum.terms', 'fractal.seedSum.terms', 'seedSum.terms', { min: 1, max: 24, step: 1, integer: true }),
     ];
   }
 
@@ -302,16 +466,16 @@ export function mountFractalWorkspace(root, hooks) {
         textInput('fractal.lsys.rules', () => rulesToText(P().lsys.rules), (v) => editFractal((d) => { d.lsys.rules = parseRules(v); }), { wide: true, area: true }),
       ]),
       pathSlider('fractal.lsys.iterations', 'fractal.lsys.iterations', 'lsys.iterations', { min: 0, max: 8, step: 1, integer: true }),
-      pathSlider('fractal.lsys.angle', 'fractal.lsys.angle', 'lsys.angleSemitones', { min: -12, max: 12, step: 0.5 }),
-      pathSlider('fractal.lsys.step', 'fractal.lsys.step', 'lsys.stepSec', { min: 0.02, max: 2, step: 0.01, unit: 's' }),
+      envSlider('fractal.lsys.angle', 'fractal.lsys.angle', 'lsys.angleSemitones', { min: -12, max: 12, step: 0.5 }),
+      envSlider('fractal.lsys.step', 'fractal.lsys.step', 'lsys.stepSec', { min: 0.02, max: 2, step: 0.01, unit: 's' }),
       pathSlider('fractal.lsys.start', 'fractal.lsys.start', 'lsys.startNote', { min: 24, max: 108, step: 1, integer: true }),
-      toggle('fractal.lsys.glide', 'fractal.lsys.glide', () => P().lsys.glide, () => { editFractal((d) => { d.lsys.glide = !d.lsys.glide; }); commit(); }),
+      lvl(2, toggle('fractal.lsys.glide', 'fractal.lsys.glide', () => P().lsys.glide, () => { editFractal((d) => { d.lsys.glide = !d.lsys.glide; }); commit(); })),
     ];
   }
 
   function canonRack(params) {
     const parts = [
-      labelled(t('fractal.canon.subject'), segmented('fractal.canon.subject', [['norgard', 'fractal.canon.norgard'], ['custom', 'fractal.canon.custom']], () => P().canon.subject, (v) => editFractal((d) => { d.canon.subject = v; })), 'fractal.canon.subject'),
+      labelled(t('fractal.canon.subject'), segmented('fractal.canon.subject', [['norgard', 'fractal.canon.norgard'], ['thueMorse', 'fractal.canon.thueMorse'], ['ruler', 'fractal.canon.ruler'], ['custom', 'fractal.canon.custom']], () => P().canon.subject, (v) => editFractal((d) => { d.canon.subject = v; })), 'fractal.canon.subject'),
     ];
     if (params.canon.subject === 'custom') {
       parts.push(el('div', { class: 'flex flex-col gap-1', dataset: { help: 'fractal.canon.subject' } }, [
@@ -321,11 +485,11 @@ export function mountFractalWorkspace(root, hooks) {
     }
     parts.push(
       pathSlider('fractal.canon.layers', 'fractal.canon.layers', 'canon.layers', { min: 1, max: 8, step: 1, integer: true }),
-      pathSlider('fractal.canon.ratio', 'fractal.canon.ratio', 'canon.ratio', { min: 0.2, max: 0.95, step: 0.01 }),
-      pathSlider('fractal.canon.baseNote', 'fractal.canon.baseNote', 'canon.baseNote', { min: 24, max: 100, step: 1, integer: true }),
-      pathSlider('fractal.canon.step', 'fractal.canon.step', 'canon.stepSemitones', { min: 0.1, max: 12, step: 0.1 }),
-      pathSlider('fractal.canon.noteSec', 'fractal.canon.noteSec', 'canon.noteSec', { min: 0.05, max: 8, step: 0.05, unit: 's' }),
-      pathSlider('fractal.canon.transpose', 'fractal.canon.transpose', 'canon.layerTranspose', { min: -24, max: 24, step: 1 }),
+      envSlider('fractal.canon.ratio', 'fractal.canon.ratio', 'canon.ratio', { min: 0.2, max: 0.95, step: 0.01 }),
+      envSlider('fractal.canon.baseNote', 'fractal.canon.baseNote', 'canon.baseNote', { min: 24, max: 100, step: 1, integer: true }),
+      envSlider('fractal.canon.step', 'fractal.canon.step', 'canon.stepSemitones', { min: 0.1, max: 12, step: 0.1 }),
+      envSlider('fractal.canon.noteSec', 'fractal.canon.noteSec', 'canon.noteSec', { min: 0.05, max: 8, step: 0.05, unit: 's' }),
+      envSlider('fractal.canon.transpose', 'fractal.canon.transpose', 'canon.layerTranspose', { min: -24, max: 24, step: 1 }),
     );
     return parts;
   }
@@ -336,15 +500,22 @@ export function mountFractalWorkspace(root, hooks) {
       el('h3', { class: `${H3} text-sky-300`, text: t('fractal.mapTitle'), dataset: { help: 'fractal.range' } }),
       pathSlider('fractal.length', 'fractal.length', 'length', { min: 1, max: 120, step: 0.5, unit: 's', accent: 'accent-sky' }),
       el('div', { class: 'grid grid-cols-2 gap-x-3 gap-y-1' }, [
-        pathSlider('fractal.lo', 'fractal.range', 'lo', { min: 12, max: 115, step: 1, integer: true, accent: 'accent-sky' }),
-        pathSlider('fractal.hi', 'fractal.range', 'hi', { min: 13, max: 120, step: 1, integer: true, accent: 'accent-sky' }),
+        // curve generators: the range can follow an envelope along the line / 곡선 생성기: 음역이 선을 따라 엔벨로프를 따를 수 있음
+        envSlider('fractal.lo', 'fractal.range', 'map.lo', { min: 12, max: 115, step: 1, integer: true, accent: 'accent-sky' }, { wide: true }) || pathSlider('fractal.lo', 'fractal.range', 'lo', { min: 12, max: 115, step: 1, integer: true, accent: 'accent-sky' }),
+        envSlider('fractal.hi', 'fractal.range', 'map.hi', { min: 13, max: 120, step: 1, integer: true, accent: 'accent-sky' }, { wide: true }) || pathSlider('fractal.hi', 'fractal.range', 'hi', { min: 13, max: 120, step: 1, integer: true, accent: 'accent-sky' }),
       ]),
       labelled(t('fractal.quantize'), segmented('fractal.quantize', QUANTIZE_MODES.map((q) => [q, `fractal.q.${q}`]), () => P().quantize, (v) => editFractal((d) => { d.quantize = v; }), 'sky'), 'fractal.quantize'),
     ];
+    if (params.quantize === 'edo') { // N-TET: steps per octave 1–72, from the root / N평균율
+      parts.push(el('div', { class: 'grid grid-cols-2 gap-2' }, [
+        pathSlider('fractal.edo', 'fractal.quantize', 'edo', { min: 1, max: 72, step: 1, integer: true, accent: 'accent-sky' }),
+        lvl(2, labelled(t('fractal.scaleRoot'), select('fractal.scale', NOTE_NAMES.map((n, i) => [String(i), n]), () => P().scaleRoot, (v) => editFractal((d) => { d.scaleRoot = Number(v); })), 'fractal.scale')),
+      ]));
+    }
     if (params.quantize === 'scale') {
       parts.push(el('div', { class: 'grid grid-cols-2 gap-2' }, [
-        labelled(t('fractal.scale'), select('fractal.scale', Object.keys(SCALES).map((s) => [s, t(`fractal.scale.${s}`)]), () => P().scale, (v) => editFractal((d) => { d.scale = v; })), 'fractal.scale'),
-        labelled(t('fractal.scaleRoot'), select('fractal.scale', NOTE_NAMES.map((n, i) => [String(i), n]), () => P().scaleRoot, (v) => editFractal((d) => { d.scaleRoot = Number(v); })), 'fractal.scale'),
+        lvl(2, labelled(t('fractal.scale'), select('fractal.scale', Object.keys(SCALES).map((s) => [s, t(`fractal.scale.${s}`)]), () => P().scale, (v) => editFractal((d) => { d.scale = v; })), 'fractal.scale')),
+        lvl(2, labelled(t('fractal.scaleRoot'), select('fractal.scale', NOTE_NAMES.map((n, i) => [String(i), n]), () => P().scaleRoot, (v) => editFractal((d) => { d.scaleRoot = Number(v); })), 'fractal.scale')),
       ]));
     }
     return el('section', { class: SECTION }, parts);
@@ -393,7 +564,7 @@ export function mountFractalWorkspace(root, hooks) {
     return el('section', { class: SECTION }, [
       el('h3', { class: `${H3} text-emerald-300`, text: t('fractal.soundTitle'), dataset: { help: 'fractal.gain.source' } }),
       labelled(t('fractal.gain.source'), segmented('fractal.gain.source', GAIN_SOURCES.map((g) => [g, `fractal.gain.${g}`]), () => P().gain.source, (v) => editFractal((d) => { d.gain.source = v; }), 'emerald'), 'fractal.gain.source'),
-      pathSlider('fractal.gain.level', 'fractal.gain.level', 'gain.level', { min: 0, max: 1.5, step: 0.01, accent: 'accent-emerald' }),
+      envSlider('fractal.gain.level', 'fractal.gain.level', 'gain.level', { min: 0, max: 1.5, step: 0.01, accent: 'accent-emerald' }),
       pathSlider('fractal.gain.slopeAmount', 'fractal.gain.source', 'gain.slopeAmount', { min: 0, max: 1, step: 0.02, accent: 'accent-emerald' }),
       timbre,
     ]);
@@ -433,20 +604,21 @@ export function mountFractalWorkspace(root, hooks) {
   function build() {
     const params = P();
     syncers = [];
+    envWindows.splice(0).forEach((w) => w.destroy());
     canvases?.destroy();
     lossKey = '';
     root.replaceChildren(
       buildHeader(),
       el('div', { class: 'grid grid-cols-1 lg:grid-cols-12 gap-3' }, [
         buildCanvasCol(),
-        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildModeRack(params), buildMapRack(params), buildRefineRack(params), buildSoundRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getFractalParams, edit: editFractal })), ((r) => { syncers.push(r.sync); return r.root; })(createLineMixRack({ studio: 'fractal', get: getFractalParams, edit: editFractal })), buildBakeRack()]),
+        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildModeRack(params), buildMapRack(params), buildRefineRack(params), buildSoundRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getFractalParams, edit: editFractal, studio: 'fractal' })), ((r) => { syncers.push(r.sync); return r.root; })(createLegatoRack({ get: getFractalParams, edit: editFractal, studio: 'fractal' })), ((r) => { syncers.push(r.sync); return r.root; })(createLineMixRack({ studio: 'fractal', get: getFractalParams, edit: editFractal })), buildBakeRack()]),
       ]),
     );
   }
 
   function structureKey() {
     const p = P();
-    return [getLang(), p.mode, p.fif.points.length, p.refine.enabled, p.canon.subject, p.quantize, maxLevelFor(p)].join('|');
+    return [getLang(), p.mode, p.fif.points.length, p.refine.enabled, p.canon.subject, p.quantize, p.fif.base, maxLevelFor(p), Object.keys(p.env).filter((id) => p.env[id].on).join()].join('|');
   }
 
   return {
@@ -462,6 +634,7 @@ export function mountFractalWorkspace(root, hooks) {
     destroy() {
       if (lossTimer) clearTimeout(lossTimer);
       lossTimer = null;
+      envWindows.splice(0).forEach((w) => w.destroy());
       canvases?.destroy();
       canvases = null;
       lossEl = null;

@@ -75,10 +75,10 @@ function envEditor({ get, set, accent }) {
     const g = cv.getContext('2d');
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, w, h);
-    g.strokeStyle = '#1e293b';
+    g.strokeStyle = '#1e232b';
     g.lineWidth = 1;
     for (let k = -Y; k <= Y; k++) { const y = h / 2 - (k / Y) * (h / 2 - 6); g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); }
-    g.strokeStyle = '#334155';
+    g.strokeStyle = '#2f3641';
     g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
     const pts = get();
     g.strokeStyle = accent;
@@ -88,7 +88,7 @@ function envEditor({ get, set, accent }) {
     g.stroke();
     g.fillStyle = accent;
     for (const p of pts) { const [x, y] = toPx(p, w, h); g.beginPath(); g.arc(x, y, 3.5, 0, 2 * Math.PI); g.fill(); }
-    g.fillStyle = '#64748b';
+    g.fillStyle = '#6b7482';
     g.font = '9px ui-monospace, monospace';
     g.fillText(`+${Y}`, 2, 9);
     g.fillText(`−${Y}`, 2, h - 2);

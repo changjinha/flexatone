@@ -16,15 +16,16 @@ import { appState, subscribe } from '../core/state.js';
 import {
   ensureManager, listInstances, getInstance, getInstanceDoc, isFocused, addInstance, removeInstance, focusInstance,
   setInstance, moveInstance, setManagerPref, arrangeCycle, isInstanceAudible, listRegions, addRegion, addShapeRegion,
-  setRegion, removeRegion, regionRule, setRegionRule, studioShortName, MANAGER_STUDIOS, BASE_MANAGER_STUDIOS, setManagerTempo, getMasterTempo, contentRate, channelRates,
-  setInstanceWarp, setInstanceTake,
-} from '../core/manager-state.js';
+  setRegion, removeRegion, regionRule, setRegionRule, studioShortName, MANAGER_STUDIOS, BASE_MANAGER_STUDIOS, setManagerTempo, getMasterTempo, contentRate, trackRates,
+  setInstanceWarp, setInstanceTake, warpChainLoops } from '../core/manager-state.js';
+import { addSend, evaluateSends, listSendSources, ALL_LINES } from '../studios/trajectory-link.js';
 import { mountModsCard } from './manager-mods.js';
+import { mountFlowCard } from './manager-flow.js';
 import { mountScenesCard } from './manager-scenes.js';
 import { EXTEND_METHODS, EXTEND_NEEDS_LEVELS, EXTEND_MIN_SEC, extendCycle, extendPreview, removeLastExtension, listExtensions, maxExtension } from '../core/manager-extend.js';
 import { INTERP_METHODS, INTERP_NEEDS_LINES, INTERP_MIN_GAP, interpolateRanges, interpGap, isInterpLog } from '../core/manager-interpolate.js';
 import { takeReversals, takeOffset } from '../core/take-config.js';
-import { WARP_MODES, WARP_PARAMS, WARP_SENS_MIN, WARP_SENS_MAX, WARP_TIME_MODES, WARP_TIME_CLOCKS } from '../core/warp-config.js';
+import { FILTER_SOURCES, FILTER_SHAPES, FILTER_ACTS, WARP_MODES, WARP_PARAMS, WARP_SENS_MIN, WARP_SENS_MAX, WARP_TIME_MODES, WARP_TIME_CLOCKS } from '../core/warp-config.js';
 import { buildTimeMap } from '../modules/time-warp.js';
 import { tempoRate, normalizeTempoConfig, tapeSemitones } from '../core/tempo.js';
 import { computeEnclosedLobes, bandWeight } from '../core/shape-select.js';
@@ -32,7 +33,7 @@ import { clamp } from '../core/math-utils.js';
 import { midiToNoteName } from '../core/units.js';
 import { evaluateVoiceGainAtNormT } from '../modules/gain-bus.js';
 import { StudioRegistry } from '../studios/registry.js';
-import { phaseToMidi, voiceAmplitude } from '../studios/risset/risset-core.js';
+import { phaseToMidi, voiceAmplitude, rissetDuration } from '../studios/risset/risset-core.js';
 import { resetRissetRuntime, resolveRissetDoc } from '../studios/risset/risset-audio.js';
 import * as mixer from '../audio/manager-mixer.js';
 import { isClipStudio, clipStudioScalesTime } from '../audio/studio-clips.js';
@@ -40,6 +41,9 @@ import { projectStudio, projectionKind, monotonePieces } from '../studios/projec
 import { getMasterTap } from '../audio/output-bus.js';
 import { getAudioCtx } from '../audio/audio-engine.js';
 import { drawCueLine, drawPlayheadLine } from './transport-lines.js';
+import { followTimeWindow } from './view-nav.js';
+import { playheadDots } from './playhead-dots.js';
+import { isLightColor, shadeColor } from './monitor-bg.js';
 import { openMasterVideoDialog } from './manager-video.js';
 import { openTrackExportDialog } from './track-export.js';
 import { stopAllAudio, remountWorkspace } from './studio-host.js';
@@ -61,6 +65,8 @@ const ui = {
   drag: null,
   deferred: false,
   viewLen: 10,
+  viewT0: 0, // time window of the timeline and the Master View: start (s) / 타임라인·마스터 뷰의 시간 창: 시작
+  viewSpan: null, // … and width (s); null = the whole view length / 폭 (null = 전체)
   hover: null, // { x, y } on the master canvas
   scrub: null, // cycle time while the Master View playhead is dragged / 플레이헤드 드래그 중 위치
   lines: null, // cached master-view geometry (invalidated on every state change)
@@ -98,6 +104,7 @@ export function initManagerPanel(h) {
   panel.addEventListener('change', onChange);
   panel.addEventListener('input', onInput);
   panel.addEventListener('pointerdown', onPointerDown);
+  panel.addEventListener('wheel', onWheel, { passive: false });
   panel.addEventListener('focusout', () => setTimeout(() => { if (ui.deferred && !isEditing()) { ui.deferred = false; renderPanel(); } }, 0));
   // A click on the studio behind the Manager (or a studio tab) closes it — not in Half mode, where the
   // studio is meant to be used beside it / 뒤의 스튜디오(또는 스튜디오 탭)를 클릭하면 닫힘 (절반 모드 제외)
@@ -105,6 +112,7 @@ export function initManagerPanel(h) {
     if (!isManagerOpen() || size.mode === 'half' || e.button !== 0) return;
     const tg = e.target;
     if (!(tg instanceof Element) || panel.contains(tg)) return;
+    if (tg.closest('#btnManager')) return; // its own click toggles / 자체 클릭이 토글
     if (tg.closest('#workspaceContainer, #studioTabs')) toggleManagerPanel(false);
   }, true);
   subscribe(() => {
@@ -112,6 +120,24 @@ export function initManagerPanel(h) {
     mixer.syncMixer();
   });
   mixer.onMixerChange(() => hooks.requestRender(['manager']));
+  // screen mode sits under the top bar and beside the rail: follow their size / 화면 모드는 상단 바·레일 크기를 따름
+  const head = document.getElementById('appHeader');
+  if (head && globalThis.ResizeObserver) new ResizeObserver(() => { if (isManagerOpen()) placeScreen(); }).observe(head);
+  globalThis.addEventListener('resize', () => { if (isManagerOpen()) placeScreen(); });
+}
+
+/** Offsets of the screen mode: bottom of the top bar, right edge of the rail (viewport px; the rail is a row when narrow). / 화면 모드 오프셋 */
+function placeScreen() {
+  const head = document.getElementById('appHeader')?.getBoundingClientRect();
+  const rail = document.getElementById('studioTabs')?.getBoundingClientRect();
+  let top = head ? Math.max(0, head.bottom) : 0;
+  let left = 0;
+  if (rail) {
+    if (rail.height > rail.width) left = Math.max(0, rail.right);
+    else top = Math.max(top, rail.bottom);
+  }
+  document.body.style.setProperty('--mgr-top', `${Math.round(top)}px`);
+  document.body.style.setProperty('--mgr-left', `${Math.round(left)}px`);
 }
 
 // ==========================================================================
@@ -121,13 +147,22 @@ export function initManagerPanel(h) {
 // ==========================================================================
 
 // Texts of the 0.14 Manager additions (kept here, next to the code that uses them) / 0.14 추가 항목 문구
+HELP_DB['mgr.zoom'] = {
+  en: { title: 'Time zoom', summary: 'Zoom the time axis of the timeline and the Master View together.', detail: '+ / − zoom in and out (+ centres on the playhead while playing), Fit shows the whole cycle again. On the timeline or the Master View: Ctrl/⌘ + wheel zooms at the pointer, Shift + wheel (or a sideways swipe) scrolls time. While zoomed in, the window follows the playhead as set in Settings → Follow playhead (Page / Scroll / Off). A view setting: nothing in the project changes.', formula: '' },
+  ko: { title: '시간 확대', summary: '타임라인과 마스터 뷰의 시간축을 함께 확대합니다.', detail: '+ / −로 확대·축소(+는 재생 중이면 플레이헤드 기준), 전체는 사이클 전체를 다시 보여 줍니다. 타임라인이나 마스터 뷰 위에서: Ctrl/⌘ + 휠 = 포인터 기준 확대, Shift + 휠(또는 가로 스와이프) = 시간 스크롤. 확대한 동안 창은 설정 → 플레이헤드 따라가기(페이지 / 스크롤 / 끔)대로 플레이헤드를 따라갑니다. 보기 설정이며 프로젝트는 바뀌지 않습니다.', formula: '' },
+};
+
 Object.assign(I18N.en, {
+  'mgr.zoomIn': 'Zoom in time (Ctrl/⌘ + wheel)',
+  'mgr.zoomOut': 'Zoom out time',
+  'mgr.zoomFit': 'Show the whole cycle',
+  'mgr.zoomFitShort': 'Fit',
   'mgr.output': 'Output',
   'mgr.gainUnit': 'Track fader',
   'mgr.addStudio': 'Add studio',
   'mgr.size.float': 'Window',
   'mgr.size.half': 'Half',
-  'mgr.size.full': 'Full',
+  'mgr.size.full': 'Screen',
   'mgr.size.drag': 'Drag to resize · double-click = default width',
   'mgr.chkTip': 'Select this track (used by Extend and other tools that act on the selection)',
   'mgr.chkAll': 'Select all / none',
@@ -138,7 +173,7 @@ Object.assign(I18N.en, {
   'mgrHelp.gainUnit.t': 'Track fader unit (dB / sone)',
   'mgrHelp.gainUnit.d': 'How the number box next to each track fader reads and accepts values. dB = gain in decibels. sone = loudness ratio to 0 dB (×2 per +10 dB, ½ per −10 dB): type 0.5 for half as loud. The fader itself is the same either way.',
   'mgrHelp.size.t': 'Manager window size',
-  'mgrHelp.size.d': 'Window = floating window. Half = docked on the right half; the studio moves aside and stays usable, for monitoring. Full = the whole window. Drag the left edge to set the width; double-click it for the default.',
+  'mgrHelp.size.d': 'Screen = the Manager takes the place of the studio, under the top bar and beside the studio list (the default). Half = docked on the right half; the studio moves aside and stays usable, for monitoring. Window = floating window. In Half and Window, drag a side edge to set the width; double-click it for the default.',
   'mgrHelp.check.t': 'Track checkbox (selection)',
   'mgrHelp.check.d': 'Checks a track. The selection is shared by the Manager tools: Extend uses only the checked tracks (nothing checked = all tracks). A checked Warp track keeps its bend in the extension; an unchecked one is left out. If only Warp tracks are checked, every sounding track is extended with just their bends. The box in the header checks all / none.',
   'mgr.interp': 'Interpolate',
@@ -193,12 +228,16 @@ Object.assign(I18N.en, {
   'mgrHelp.ipRemove.d': 'Removes the tracks and the mute range of the newest interpolation. Available while the interpolation is the newest step (extensions made after it are removed first, with Remove last extension).',
 });
 Object.assign(I18N.ko, {
+  'mgr.zoomIn': '시간 확대 (Ctrl/⌘ + 휠)',
+  'mgr.zoomOut': '시간 축소',
+  'mgr.zoomFit': '사이클 전체 보기',
+  'mgr.zoomFitShort': '전체',
   'mgr.output': '출력',
   'mgr.gainUnit': '트랙 페이더',
   'mgr.addStudio': '스튜디오 추가',
   'mgr.size.float': '창',
   'mgr.size.half': '절반',
-  'mgr.size.full': '전체',
+  'mgr.size.full': '화면',
   'mgr.size.drag': '끌어서 크기 조절 · 더블클릭 = 기본 폭',
   'mgr.chkTip': '이 트랙 선택 (연장 등 선택 대상에 작동하는 도구가 사용)',
   'mgr.chkAll': '전체 선택 / 해제',
@@ -209,7 +248,7 @@ Object.assign(I18N.ko, {
   'mgrHelp.gainUnit.t': '트랙 페이더 단위 (dB / sone)',
   'mgrHelp.gainUnit.d': '트랙 페이더 옆 숫자 상자를 읽고 입력하는 단위. dB = 데시벨 이득. sone = 0 dB 대비 라우드니스 비(+10 dB마다 ×2, −10 dB마다 ½): 절반 크기면 0.5 입력. 페이더 자체는 어느 쪽이든 같습니다.',
   'mgrHelp.size.t': '매니저 창 크기',
-  'mgrHelp.size.d': '창 = 떠 있는 창. 절반 = 오른쪽 절반에 고정되고 스튜디오는 옆으로 비켜 계속 사용 가능(모니터링용). 전체 = 화면 전체. 왼쪽 가장자리를 끌면 폭 조절, 더블클릭하면 기본 폭.',
+  'mgrHelp.size.d': '화면 = 매니저가 스튜디오 자리를 차지(상단 바 아래, 스튜디오 목록 옆, 기본값). 절반 = 오른쪽 절반에 고정되고 스튜디오는 옆으로 비켜 계속 사용 가능(모니터링용). 창 = 떠 있는 창. 절반·창에서는 옆 가장자리를 끌어 폭 조절, 더블클릭하면 기본 폭.',
   'mgrHelp.check.t': '트랙 체크박스 (선택)',
   'mgrHelp.check.d': '트랙을 체크합니다. 선택은 매니저 도구들이 함께 씁니다: 연장은 체크된 트랙에만 적용(체크 없음 = 전체). 체크된 곡률 트랙은 연장에서도 휨을 유지하고, 체크 안 된 곡률 트랙은 빠집니다. 곡률 트랙만 체크하면 소리 나는 트랙 전체가 그 곡률만으로 연장됩니다. 헤더의 상자 = 전체 선택/해제.',
   'mgr.interp': '보간',
@@ -314,7 +353,7 @@ export function renderManagerPanel(scopes) {
   panel.classList.toggle('mgr-hidden', !open);
   if (!open) {
     stopLoop();
-    if (stripHome || document.body.classList.contains('mgr-docked')) {
+    if (stripHome || document.body.classList.contains('mgr-docked') || document.body.classList.contains('mgr-open')) {
       restoreOutputStrip();
       applySize();
       globalThis.dispatchEvent(new Event('resize'));
@@ -332,7 +371,7 @@ function renderHeaderBits() {
   btn?.setAttribute('aria-pressed', isManagerOpen() ? 'true' : 'false');
   const badge = document.getElementById('mgrBadge');
   if (badge) {
-    const n = mixer.activeChannelCount();
+    const n = mixer.activeTrackCount();
     badge.textContent = n ? `▶ ${n}` : '';
     badge.classList.toggle('hidden', !n);
     badge.title = n ? t('mgr.playing', n) : '';
@@ -364,7 +403,80 @@ function tickStep(len) {
   return [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60].find((s) => len / s <= 12) || 60;
 }
 
-const pct = (sec) => `${clamp((sec / ui.viewLen) * 100, 0, 100)}%`;
+// The time window: the timeline keeps every position as a share of the whole view length and shows the window
+// through two CSS variables on #mgrTimeline (--tlo offset, --tlz zoom), so moving the window repaints nothing.
+// 시간 창: 타임라인 위치는 전체 길이의 비율이고, 창은 CSS 변수 두 개(--tlo 오프셋, --tlz 배율)로 보여 줌 → 창을 옮겨도 다시 그리지 않음.
+const MIN_SPAN = 0.25;
+const winSpan = () => (ui.viewSpan ? clamp(ui.viewSpan, Math.min(MIN_SPAN, ui.viewLen), ui.viewLen) : ui.viewLen);
+const winT0 = () => clamp(ui.viewT0, 0, Math.max(0, ui.viewLen - winSpan()));
+const pct = (sec) => `calc((${clamp((sec / ui.viewLen) * 100, 0, 100)}% - var(--tlo, 0%)) * var(--tlz, 1))`;
+
+function ticksMarkup() {
+  const t0 = winT0();
+  const span = winSpan();
+  const step = tickStep(span);
+  let out = '';
+  for (let k = Math.ceil(t0 / step - 1e-9); k * step <= Math.min(ui.viewLen, t0 + span) + 1e-9; k++) {
+    const sec = k * step;
+    out += `<span class="mgr-tick" style="left:${pct(sec)}">${+sec.toFixed(2)}s</span>`;
+  }
+  return out;
+}
+
+/** Show the current time window (no re-render). / 현재 시간 창 표시 (재렌더 없음) */
+function applyWindow() {
+  const tl = panel?.querySelector('#mgrTimeline');
+  if (tl) {
+    tl.style.setProperty('--tlo', `${(winT0() / ui.viewLen) * 100}%`);
+    tl.style.setProperty('--tlz', String(ui.viewLen / winSpan()));
+    const ticks = tl.querySelector('.mgr-ticks');
+    if (ticks) ticks.innerHTML = ticksMarkup();
+  }
+  const zl = panel?.querySelector('#mgrZoomLbl');
+  if (zl) zl.textContent = zoomLabel();
+}
+
+const zoomLabel = () => (ui.viewSpan ? `${fmt(winT0())}–${fmt(winT0() + winSpan())}s` : '');
+
+/** Set the time window [t0, t0 + span] (span null = whole). / 시간 창 설정 */
+function setWindow(t0, span) {
+  ui.viewSpan = span && span < ui.viewLen - 1e-9 ? Math.max(Math.min(MIN_SPAN, ui.viewLen), span) : null;
+  ui.viewT0 = ui.viewSpan ? clamp(t0, 0, ui.viewLen - ui.viewSpan) : 0;
+  applyWindow();
+  if (!mixer.isCyclePlaying()) drawMaster();
+}
+
+/** Zoom the window by `f` (< 1 = in) around `anchor` seconds. / 시간 창 줌 */
+function zoomWindow(f, anchor = winT0() + winSpan() / 2) {
+  const t0 = winT0();
+  const span = winSpan();
+  const next = clamp(span * f, Math.min(MIN_SPAN, ui.viewLen), ui.viewLen);
+  setWindow(anchor - (anchor - t0) * (next / span), next);
+}
+
+/** Follow the playhead (Settings → Follow playhead) / 플레이헤드 따라가기 */
+function followWindow(sec) {
+  if (!ui.viewSpan || ui.scrub !== null || ui.drag) return;
+  const f = followTimeWindow(winT0(), winT0() + winSpan(), sec, { ceil: ui.viewLen });
+  if (f) { ui.viewT0 = f[0]; applyWindow(); }
+}
+
+/** Wheel on the timeline / Master View: Ctrl/⌘ = zoom at the pointer, Shift or sideways = scroll time. / 휠 */
+function onWheel(e) {
+  const tl = e.target.closest?.('.mgr-tl-track');
+  const cv = e.target.closest?.('#mgrMaster');
+  if (!tl && !cv) return;
+  const zoom = e.ctrlKey || e.metaKey;
+  const side = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+  if (!zoom && !e.shiftKey && !side) return; // plain wheel scrolls the page / 일반 휠은 페이지 스크롤
+  e.preventDefault();
+  const at = tl ? trackSec(tl, e.clientX) : (() => { const v = viewMap(cv, geometry()); return clamp(v.invX(canvasPoint(e, cv).x), 0, ui.viewLen); })();
+  if (zoom) zoomWindow(Math.exp(e.deltaY * 0.0025), at);
+  else {
+    const d = side ? e.deltaX : e.deltaY;
+    setWindow(winT0() + (d / 600) * winSpan(), winSpan());
+  }
+}
 
 function renderPanel() {
   if (ui.drag) return;
@@ -372,6 +484,7 @@ function renderPanel() {
   const m = appState.manager;
   const C = mixer.cycleLength();
   ui.viewLen = niceViewLen(Math.max(C, mixer.totalLength()));
+  if (ui.viewSpan && ui.viewSpan >= ui.viewLen - 1e-9) ui.viewSpan = null; // the window grew to the whole / 창이 전체가 됨
   const playing = mixer.isCyclePlaying();
   if (ui.selRegion && !listRegions().some((r) => r.id === ui.selRegion)) ui.selRegion = null;
   // A re-render replaces the scroll box: keep where the user had scrolled to (track edits used to jump to the top)
@@ -384,30 +497,30 @@ function renderPanel() {
   restoreOutputStrip(); // the Loudness Manager strip is moved back before innerHTML drops it / innerHTML 전에 출력 스트립 회수
   panel.innerHTML = `
     <div class="mgr-bar">
-      <button type="button" class="mgr-title" data-act="close" data-help="mgr.close" title="${esc(t('mgr.titleClose'))}">⧉ ${esc(t('mgr.title'))}</button>
+      <button type="button" class="mgr-title" data-act="close" data-help="mgr.close" title="${esc(t('mgr.titleClose'))}">${esc(t('mgr.title'))}</button>
       <button class="mgr-btn play ${playing ? 'on' : ''}" data-act="cycle" data-help="mgr.cycle">${playing ? '■' : '▶'} ${esc(t(playing ? 'mgr.stopCycle' : 'mgr.playCycle'))}</button>
       <button class="mgr-btn" data-act="toStart" data-help="mgr.toStart" title="${esc(t('mgr.toStart'))}">⏮</button>
       <button class="mgr-btn ${m.cycleLoop ? 'on' : ''}" data-act="cycleLoop" data-help="mgr.cycleLoop">↻ ${esc(t('mgr.cycleLoop'))}</button>
       <button class="mgr-btn danger" data-act="stopAll" data-help="mgr.stopAll">■ ${esc(t('mgr.stopAll'))}</button>
       <span class="mgr-mono mgr-muted" id="mgrPos" data-help="mgr.pos">${esc(t('mgr.cyclePos', '0.00', fmt(C)))}</span>
-      <span class="mgr-sep"></span>
-      ${tempoControl('master', getMasterTempo(), 'tempoMaster', t('mgr.tempoManager'))}
-      <span class="mgr-sep"></span>
+      <span class="mgr-grp" data-lvl="2"><span class="mgr-sep"></span>
+      ${tempoControl('master', getMasterTempo(), 'tempoMaster', t('mgr.tempoManager'))}</span>
+      <span class="mgr-grp" data-lvl="2"><span class="mgr-sep"></span>
       <span class="mgr-muted">${esc(t('mgr.arrange'))}</span>
       <button class="mgr-btn" data-act="serial" data-help="mgr.serial">⇢ ${esc(t('mgr.serial'))}</button>
-      <button class="mgr-btn" data-act="parallel" data-help="mgr.parallel">⇉ ${esc(t('mgr.parallel'))}</button>
+      <button class="mgr-btn" data-act="parallel" data-help="mgr.parallel">⇉ ${esc(t('mgr.parallel'))}</button></span>
       <span class="mgr-sep"></span>
-      <button class="mgr-btn" data-act="export" data-help="mgr.export">⬇ ${esc(t('mgr.exportCycle'))}</button>
-      <button class="mgr-btn" data-act="exportVideo" data-help="mgr.exportVideo">🎬 ${esc(t('mgr.exportVideo'))}</button>
-      <button class="mgr-btn" data-act="exportTracks" data-help="app.trackExport" title="${esc(t('trx.menuTip'))}">🎚 ${esc(t('trx.title'))}</button>
+      <button class="mgr-btn" data-act="export" data-help="mgr.export">${esc(t('mgr.exportCycle'))}</button>
+      <button class="mgr-btn" data-act="exportVideo" data-help="mgr.exportVideo" data-lvl="2">${esc(t('mgr.exportVideo'))}</button>
+      <button class="mgr-btn" data-act="exportTracks" data-help="app.trackExport" data-lvl="2" title="${esc(t('trx.menuTip'))}">${esc(t('trx.title'))}</button>
       <span style="flex:1"></span>
-      <button class="mgr-btn" data-act="mgrLayout" data-help="mgr.layout" title="${esc(t('mgr.layoutTip'))}">⇄ ${esc(t(land ? 'mgr.layout.landscape' : 'mgr.layout.portrait'))}</button>
+      <button class="mgr-btn" data-act="mgrLayout" data-help="mgr.layout" data-lvl="3" title="${esc(t('mgr.layoutTip'))}">⇄ ${esc(t(land ? 'mgr.layout.landscape' : 'mgr.layout.portrait'))}</button>
       ${sizeMarkup()}
       <button class="mgr-btn" data-act="help" data-help="mgr.helpBtn" title="${esc(t('mgr.help'))} (H)">? ${esc(t('mgr.help'))}</button>
-      <button class="mgr-btn" data-act="close" data-help="mgr.close" title="${esc(t('mgr.close'))} (M)">✕</button>
+      <button class="mgr-btn mgr-x" data-act="close" data-help="mgr.close" title="${esc(t('mgr.close'))} (M)">✕</button>
     </div>
     <div class="mgr-out" data-help="mgr.output"><span class="mgr-out-label">${esc(t('mgr.output'))}</span><span class="mgr-out-host"></span>
-      <span class="mgr-field" data-help="mgr.gainUnit">${esc(t('mgr.gainUnit'))}${['db', 'sone'].map((u) => `<button class="mgr-btn tiny ${ui.gainUnit === u ? 'on' : ''}" data-act="gainUnit" data-unit="${u}">${u === 'db' ? 'dB' : 'sone'}</button>`).join('')}</span></div>
+      <span class="mgr-field" data-help="mgr.gainUnit" data-lvl="3">${esc(t('mgr.gainUnit'))}${['db', 'sone'].map((u) => `<button class="mgr-btn tiny ${ui.gainUnit === u ? 'on' : ''}" data-act="gainUnit" data-unit="${u}">${u === 'db' ? 'dB' : 'sone'}</button>`).join('')}</span></div>
     ${land ? `
     <div class="mgr-scroll mgr-split" style="--mgr-left:${mgrLayout.left}%">
       <div class="mgr-col mgr-col-l custom-scroll">
@@ -417,6 +530,7 @@ function renderPanel() {
       </div>
       <div class="mgr-split-bar" data-mgr-split title="${esc(t('mgr.splitDrag'))}"></div>
       <div class="mgr-col mgr-col-r custom-scroll">
+        <div class="mgr-flow-host"></div>
         ${extendMarkup(C)}
         ${interpMarkup()}
         <div class="mgr-mods-host"></div>
@@ -427,6 +541,7 @@ function renderPanel() {
     <div class="mgr-scroll custom-scroll">
       ${masterMarkup()}
       ${timelineMarkup(C)}
+      <div class="mgr-flow-host"></div>
       ${extendMarkup(C)}
       ${interpMarkup()}
       <div class="mgr-mods-host"></div>
@@ -439,6 +554,7 @@ function renderPanel() {
   if (land && ui.colScroll) panel.querySelectorAll('.mgr-col').forEach((c, k) => { c.scrollTop = ui.colScroll[k] || 0; });
   mountOutputStrip();
   mountModsCard(panel.querySelector('.mgr-mods-host'), { showToast: hooks.showToast }); // ⇆ Modulation (ui/manager-mods.js)
+  mountFlowCard(panel.querySelector('.mgr-flow-host'), { showToast: hooks.showToast, onEdit: editInstance, onWarp: openWarpOf }); // ⤞ Studio flow (ui/manager-flow.js)
   mountScenesCard(panel.querySelector('.mgr-scenes-host'), { showToast: hooks.showToast }); // ▶ Scenes (ui/manager-scenes.js)
   applySize();
   drawMaster();
@@ -499,8 +615,7 @@ function onSplitDown(e, bar) {
 }
 
 const SIZE_KEY = 'flexatone.mgrSize.v2'; // v2: full screen is the default (2026-11-23) / 기본 = 전체 화면
-const SIZES = ['float', 'half', 'full'];
-const SIZE_ICONS = { float: '▭', half: '◨', full: '⛶' };
+const SIZES = ['full', 'half', 'float'];
 
 function loadSize() {
   try {
@@ -514,7 +629,7 @@ function saveSize() {
 }
 
 function sizeMarkup() {
-  return `<span class="mgr-field" data-help="mgr.size">${SIZES.map((m) => `<button class="mgr-btn tiny ${size.mode === m ? 'on' : ''}" data-act="size" data-size="${m}" title="${esc(t(`mgr.size.${m}`))}">${SIZE_ICONS[m]} ${esc(t(`mgr.size.${m}`))}</button>`).join('')}</span>`;
+  return `<span class="mgr-field" data-help="mgr.size">${SIZES.map((m) => `<button class="mgr-btn tiny ${size.mode === m ? 'on' : ''}" data-act="size" data-size="${m}" title="${esc(t(`mgr.size.${m}`))}">${esc(t(`mgr.size.${m}`))}</button>`).join('')}</span>`;
 }
 
 /**
@@ -527,7 +642,11 @@ function applySize() {
   if (!panel) return;
   const open = isManagerOpen();
   panel.dataset.size = size.mode;
-  const w = size.width ? Math.min(size.width, globalThis.innerWidth - 40) : null;
+  document.body.classList.toggle('mgr-open', open);
+  document.body.classList.toggle('mgr-screen', open && size.mode === 'full');
+  placeScreen();
+  // the screen mode has no width of its own / 화면 모드는 자체 폭 없음
+  const w = size.width && size.mode !== 'full' ? Math.min(size.width, globalThis.innerWidth - 40) : null;
   panel.style.width = w ? `${w}px` : '';
   // anchored against the side opposite the dragged edge / 끈 가장자리 반대쪽에 고정
   const anchorLeft = w && size.anchor === 'left' && size.mode !== 'half';
@@ -661,7 +780,7 @@ function masterMarkup() {
         <span class="mgr-hint ${cls}" id="mgrMasterHint">${esc(hint)}</span>
       </div>
       <div class="mgr-canvas-wrap" data-help="mgr.master"><canvas id="mgrMaster" style="height:280px;cursor:${s || ui.tool === 'range' ? 'crosshair' : 'col-resize'}"></canvas><span class="mgr-readout mgr-mono" id="mgrReadout"></span></div>
-      <div class="mgr-canvas-wrap" style="border-top:1px solid #1e293b" data-help="mgr.spectrum"><canvas id="mgrSpectrum" style="height:84px"></canvas><span class="mgr-readout" style="top:4px">${esc(t('mgr.spectrum'))}</span></div>
+      <div class="mgr-canvas-wrap" style="border-top:1px solid #1e232b" data-help="mgr.spectrum"><canvas id="mgrSpectrum" style="height:84px"></canvas><span class="mgr-readout" style="top:4px">${esc(t('mgr.spectrum'))}</span></div>
     </section>${spaceMasterMarkup()}`;
 }
 
@@ -696,15 +815,13 @@ function syncSpaceMaster() {
 }
 
 function timelineMarkup(C) {
-  const step = tickStep(ui.viewLen);
-  let ticks = '';
-  for (let s = 0; s <= ui.viewLen + 1e-9; s += step) ticks += `<span class="mgr-tick" style="left:${pct(s)}">${+s.toFixed(2)}s</span>`;
+  const ticks = `<span class="mgr-ticks">${ticksMarkup()}</span>`;
   const regions = listRegions();
   const rulerTags = regions.map((r) => `<span class="mgr-band ${r.kind} ${r.id === ui.selRegion ? 'sel' : ''}" style="left:${pct(r.t0)};width:calc(${pct(r.t1)} - ${pct(r.t0)})"></span>`).join('');
   const fixed = mixer.fixedCycleLength() !== null;
   const total = mixer.totalLength();
-  const totalTag = fixed && Math.abs(total - C) > 1e-3 ? `<span class="mgr-tick" style="left:${pct(total)};border-left:1px dashed #64748b;color:#64748b">Σ ${fmt(total)}s</span>` : '';
-  const cycleEnd = `${totalTag}<span class="mgr-tick ${fixed ? 'mgr-cycle-end' : ''}" ${fixed ? 'data-cycle-end' : ''} style="left:${pct(C)};border-left:2px solid #6366f1;color:#a5b4fc">⟲ ${fmt(C)}s</span>`;
+  const totalTag = fixed && Math.abs(total - C) > 1e-3 ? `<span class="mgr-tick" style="left:${pct(total)};border-left:1px dashed #6b7482;color:#6b7482">Σ ${fmt(total)}s</span>` : '';
+  const cycleEnd = `${totalTag}<span class="mgr-tick ${fixed ? 'mgr-cycle-end' : ''}" ${fixed ? 'data-cycle-end' : ''} style="left:${pct(C)};border-left:2px solid #5b7ff0;color:#7c9dff">⟲ ${fmt(C)}s</span>`;
   let firstRule = true;
   const lanes = listInstances().map((inst, laneIdx) => {
     const L = mixer.clipLength(inst);
@@ -733,11 +850,12 @@ function timelineMarkup(C) {
         <h3>▤ ${esc(t('mgr.timeline'))}</h3>
         <button class="mgr-btn ${ui.tool === 'range' ? 'on' : ''}" data-act="rangeTool" data-help="mgr.rangeTool">⬚ ${esc(t('mgr.toolRange'))}</button>
         <span class="mgr-hint">${esc(ui.tool === 'range' ? t('mgr.rangeHint') : '')}</span>
+        <span class="mgr-zoom" data-help="mgr.zoom"><span class="mgr-muted mgr-mono" id="mgrZoomLbl">${esc(zoomLabel())}</span><button class="mgr-btn" data-act="tlZoomOut" title="${esc(t('mgr.zoomOut'))}">−</button><button class="mgr-btn" data-act="tlZoomIn" title="${esc(t('mgr.zoomIn'))}">+</button><button class="mgr-btn" data-act="tlZoomFit" title="${esc(t('mgr.zoomFit'))}">${esc(t('mgr.zoomFitShort'))}</button></span>
       </div>
-      <div class="mgr-tl ${ui.tool === 'range' ? 'tool-range' : ''}" id="mgrTimeline" data-help="mgr.timeline">
+      <div class="mgr-tl ${ui.tool === 'range' ? 'tool-range' : ''}" id="mgrTimeline" data-help="mgr.timeline" style="--tlo:${(winT0() / ui.viewLen) * 100}%;--tlz:${ui.viewLen / winSpan()}">
         <div class="mgr-tl-row mgr-tl-ruler"><div class="mgr-tl-label mgr-muted">s</div><div class="mgr-tl-track" data-lane="">${ticks}${cycleEnd}${rulerTags}</div></div>
         ${lanes}
-        <div class="mgr-tl-row" style="position:absolute;inset:0;pointer-events:none"><div></div><div style="position:relative"><span class="mgr-cue mgr-hidden" id="mgrCue"></span><span class="mgr-playhead mgr-hidden" id="mgrPlayhead"></span></div></div>
+        <div class="mgr-tl-row" style="position:absolute;inset:0;pointer-events:none"><div></div><div class="mgr-tl-over" style="position:relative"><span class="mgr-cue mgr-hidden" id="mgrCue"></span><span class="mgr-playhead mgr-hidden" id="mgrPlayhead"></span></div></div>
       </div>
     </section>`;
 }
@@ -895,7 +1013,8 @@ function warpRowMarkup(inst, instances) {
   const modes = WARP_MODES[inst.studio];
   const opt = (field, values, labelKey) => `<select data-warp-field="${field}" data-id="${id}">${values.map((v) => `<option value="${v}" ${w[field] === v ? 'selected' : ''}>${esc(t(`${labelKey}.${v}`))}</option>`).join('')}</select>`;
   const num = (field, label, attrs) => `<span class="mgr-field">${esc(label)} <input type="number" ${attrs} value="${fmt(w[field])}" data-warp-field="${field}" data-id="${id}" style="width:56px"></span>`;
-  const lines = !['cloud', 'wave'].includes(inst.studio) && !(inst.studio === 'field' && w.mode === 'field');
+  const gridSpace = inst.studio === 'grid' && w.mode === 'space';
+  const lines = !['cloud', 'wave'].includes(inst.studio) && !(inst.studio === 'field' && w.mode === 'field') && !gridSpace;
   const parts = [`<span class="mgr-muted" style="flex-basis:100%">⌇ ${esc(t(w.on ? 'mgr.warpSilent' : 'mgr.warpOffHint'))}</span>`];
   if (modes) parts.push(`<span class="mgr-field">${esc(t('mgr.warpMode'))} ${opt('mode', modes, 'mgr.warpMode')}</span>`);
   // What the bend drives, each with its own sensitivity (−5…5, default 1) / 적용 매개변수와 민감도
@@ -907,6 +1026,7 @@ function warpRowMarkup(inst, instances) {
     return `<span class="mgr-warp-drive">${chip}<input type="range" min="${WARP_SENS_MIN}" max="${WARP_SENS_MAX}" step="0.05" value="${v}" data-default="1" data-warp-sens="${k}" data-id="${id}" title="${esc(t('mgr.warpSens'))}"><input type="number" min="${WARP_SENS_MIN}" max="${WARP_SENS_MAX}" step="0.05" value="${v}" data-warp-sens="${k}" data-id="${id}" title="${esc(t('mgr.warpSens'))}" style="width:56px"></span>`;
   }).join('');
   parts.push(`<span class="mgr-field">${esc(t('mgr.warpParams'))} ${drives}</span>`);
+  parts.push(filterFieldMarkup(inst));
   if (w.params.time?.on) {
     // Time density: how (pitch kept / tape) and on which clock (track / per voice) / 시간 밀도: 방식과 시계
     parts.push(`<span class="mgr-field" title="${esc(t('mgr.warpTimeTip'))}">${esc(t('mgr.warpTimeMode'))} ${opt('timeMode', WARP_TIME_MODES, 'mgr.warpTimeMode')} ${esc(t('mgr.warpTimeClock'))} ${opt('timeClock', WARP_TIME_CLOCKS, 'mgr.warpTimeClock')}</span>`);
@@ -922,10 +1042,23 @@ function warpRowMarkup(inst, instances) {
     parts.push(num('smooth', t('mgr.warpSmooth'), 'step="0.05" min="0" max="5"'));
   }
   if (inst.studio === 'cloud') parts.push(num('sieve', t('mgr.warpSieve'), 'step="0.05" min="0" max="1"'));
+  if (inst.studio === 'grid') {
+    // Space itself: what is carried and what is not; the exact way = let the Grid re-draw the track
+    // 공간 자체: 옮겨지는 것과 아닌 것, 정확한 방법 = 그리드가 그 트랙을 다시 그리게 함
+    if (gridSpace) parts.push(`<span class="mgr-muted" style="flex-basis:100%">${esc(t(w.params.time?.on ? 'mgr.warpGridHintTime' : 'mgr.warpGridHint'))}</span>`);
+    parts.push(`<span class="mgr-field"><button class="mgr-btn tiny" data-act="warpRedraw" data-id="${id}" title="${esc(t('mgr.warpRedrawTip'))}">${esc(t('mgr.warpRedraw'))}</button></span>`);
+  }
   const others = instances.filter((o) => o.id !== id && !o.warp?.on);
   const all = !w.targets.length;
   const chips = others.map((o) => `<span class="mgr-chip ${all || w.targets.includes(o.id) ? 'warp' : ''}" data-act="warpTarget" data-id="${id}" data-target="${o.id}"><span class="mgr-dot" style="background:${esc(o.color)}"></span>${esc(o.name)}</span>`).join('');
   parts.push(`<span class="mgr-field">${esc(t('mgr.warpTargets'))} <span class="mgr-chip ${all ? 'warp' : ''}" data-act="warpAll" data-id="${id}">${esc(t('mgr.warpAll'))}</span>${chips}</span>`);
+  // Chain: the other Warp tracks this one bends (always named; "All tracks" never reaches a Warp track)
+  // 연쇄: 이 트랙이 휘는 다른 곡률 트랙 (항상 지정; "모든 트랙"은 곡률 트랙에 닿지 않음)
+  const warps = instances.filter((o) => o.id !== id && o.warp?.on);
+  if (warps.length) {
+    const cc = warps.map((o) => `<span class="mgr-chip ${(w.chain || []).includes(o.id) ? 'warp' : ''}" data-act="warpChain" data-id="${id}" data-target="${o.id}"><span class="mgr-dot" style="background:${esc(o.color)}"></span>${esc(o.name)}</span>`).join('');
+    parts.push(`<span class="mgr-field" title="${esc(t('mgr.warpChainTip'))}">${esc(t('mgr.warpChain'))} ${cc}</span>`);
+  }
   return `<div class="mgr-warp-row">${parts.join('')}</div>`;
 }
 
@@ -954,10 +1087,34 @@ function selClass(id) {
  * a ▾ that opens the options panel right under it. Turning Warp on opens the panel.
  * 곡률 버튼 + 옵션: 버튼(켜기·끄기, 켜진 적용 항목 표시)과 그 아래 옵션 패널을 여는 ▾.
  */
+/**
+ * The Filter drive of a source track (core/warp-config.js `filter`): its lines are cut out of the targets.
+ * 출처 트랙의 필터 구동: 선이 대상에서 지워짐.
+ */
+function filterFieldMarkup(inst) {
+  const f = inst.warp.filter;
+  const id = inst.id;
+  const chip = `<span class="mgr-chip ${f.on ? 'warp' : ''}" data-act="filterOn" data-id="${id}" title="${esc(t('mgr.filterTip'))}">${esc(t('mgr.filter'))}</span>`;
+  if (!f.on) return `<span class="mgr-field">${chip}</span>`;
+  const sel = (field, values, labelKey) => `<select data-filter-field="${field}" data-id="${id}">${values.map((v) => `<option value="${v}" ${f[field] === v ? 'selected' : ''}>${esc(t(`${labelKey}.${v}`))}</option>`).join('')}</select>`;
+  const num = (field, label, attrs) => `${esc(label)} <input type="number" ${attrs} value="${fmt(f[field])}" data-filter-field="${field}" data-id="${id}" style="width:56px">`;
+  const srcs = FILTER_SOURCES[inst.studio];
+  const map = inst.studio === 'wave' && f.source === 'field'; // a map has no width / harmonics / 지도는 폭·배음 없음
+  const bits = [chip, sel('shape', FILTER_SHAPES, 'mgr.filterShape'), `${esc(t('mgr.filterActs'))} ${sel('acts', FILTER_ACTS, 'mgr.filterActs')}`];
+  if (srcs) bits.push(`${esc(t('mgr.filterSource'))} ${sel('source', srcs, 'mgr.filterSource')}`);
+  bits.push(num('depth', t('mgr.filterDepth'), 'step="1" min="0" max="72"'));
+  if (!map) {
+    bits.push(num('width', t('mgr.filterWidth'), 'step="0.1" min="0.1" max="24"'));
+    bits.push(num('harmonics', t('mgr.filterHarm'), 'step="1" min="1" max="16"'));
+    bits.push(`<span class="mgr-chip ${f.follow ? 'warp' : ''}" data-act="filterFollow" data-id="${id}" title="${esc(t('mgr.filterFollowTip'))}">${esc(t('mgr.filterFollow'))}</span>`);
+  }
+  return `<span class="mgr-field" style="flex-basis:100%">${bits.join(' ')}</span><span class="mgr-muted" style="flex-basis:100%">${esc(t(f.acts === 'signal' ? 'mgr.filterHintSignal' : 'mgr.filterHint'))}</span>`;
+}
+
 function warpButtonMarkup(inst, instances, h) {
   const w = inst.warp;
   const open = ui.warpOpen === inst.id;
-  const tags = w?.on ? WARP_PARAMS.filter((k) => w.params[k]?.on).map((k) => `<span class="mgr-warp-tag">${esc(t(`mgr.warpParam.${k}`))}${w.params[k].sens !== 1 ? ` ${+w.params[k].sens.toFixed(2)}` : ''}</span>`).join('') : '';
+  const tags = w?.on ? WARP_PARAMS.filter((k) => w.params[k]?.on).map((k) => `<span class="mgr-warp-tag">${esc(t(`mgr.warpParam.${k}`))}${w.params[k].sens !== 1 ? ` ${+w.params[k].sens.toFixed(2)}` : ''}</span>`).join('') + (w.filter?.on ? `<span class="mgr-warp-tag">${esc(t('mgr.filter'))}</span>` : '') : '';
   return `<span class="mgr-warp-anchor">
     <button class="mgr-btn tiny warp ${w?.on ? 'on' : ''}" data-act="warp"${h('warp')} data-id="${inst.id}" title="${esc(t('mgrHelp.warp.t'))}">⌇ ${esc(t('mgr.warp'))}${tags}</button><button class="mgr-btn tiny warp-caret ${open ? 'on' : ''}" data-act="warpMenu" data-id="${inst.id}" title="${esc(t('mgr.warpOptions'))}">${open ? '▴' : '▾'}</button>
     ${open ? `<div class="mgr-warp-pop">${warpRowMarkup(inst, instances)}</div>` : ''}
@@ -1016,7 +1173,7 @@ function channelsMarkup() {
   const allOpen = instances.length && instances.every((i) => ui.open.has(i.id));
   const moreAll = `<button class="mgr-btn tiny" data-act="stripMoreAll" data-help="mgr.more" title="${esc(t('mgr.moreTip'))}">${allOpen ? '▾' : '▸'} ${esc(t(allOpen ? 'mgr.moreAllClose' : 'mgr.moreAllOpen'))}</button>`;
   // ＋ Add studio lives with the tracks it adds / 스튜디오 추가는 트랙 목록에
-  return `<section class="mgr-card" data-rack="mgr-channels"><div class="mgr-card-head">${selAll}<h3>☰ ${esc(t('mgr.channels'))}</h3>${addStudioMarkup()}${moreAll}${selInfo}</div>${strips}</section>`;
+  return `<section class="mgr-card" data-rack="mgr-channels"><div class="mgr-card-head">${selAll}<h3>☰ ${esc(t('mgr.tracks'))}</h3>${addStudioMarkup()}${moreAll}${selInfo}</div>${strips}</section>`;
 }
 
 /** Selected tracks (checkboxes) that still exist, in track order — shared by every tool that acts on "the selection". */
@@ -1100,18 +1257,52 @@ async function onClick(e) {
       case 'mute': case 'solo': case 'loop': case 'inCycle': if (inst) setInstance(id, { [act]: !inst[act] }); break;
       case 'trem': if (inst) setInstance(id, { tremolo: { on: !inst.tremolo?.on } }); break;
       case 'warp': if (inst) { const on = !inst.warp?.on; if (on) ui.warpOpen = id; setInstanceWarp(id, { on }); } break;
+      // Filter drive. Turning it on for a track that is not a source makes it a pure filter (silent, no bend);
+      // turning it off for a track that drives nothing else gives the track its sound back.
+      // 필터 구동: 출처가 아닌 트랙에서 켜면 순수 필터(무음, 휘지 않음), 다른 구동이 없는 트랙에서 끄면 다시 소리 남.
+      case 'filterOn': if (inst) {
+        const on = !inst.warp.filter?.on;
+        if (on && !inst.warp.on) setInstanceWarp(id, { on: true, filter: { on: true }, params: Object.fromEntries(WARP_PARAMS.map((k) => [k, { on: false }])) });
+        else if (!on && inst.warp.on && !WARP_PARAMS.some((k) => inst.warp.params[k]?.on)) setInstanceWarp(id, { on: false, filter: { on: false }, params: { pitch: { on: true } } });
+        else setInstanceWarp(id, { filter: { on } });
+      } break;
+      case 'filterFollow': if (inst) setInstanceWarp(id, { filter: { follow: !inst.warp.filter?.follow } }); break;
       case 'warpMenu': ui.warpOpen = ui.warpOpen === id ? null : id; renderPanel(); break;
       case 'selTrack': selectTrack(id, e.shiftKey); break;
       case 'selClear': ui.sel.clear(); renderPanel(); break;
       case 'warpGrid': ui.warpGrid = !ui.warpGrid; renderPanel(); break;
       case 'warpParam': if (inst) { const k = el.dataset.param; setInstanceWarp(id, { params: { [k]: { on: !inst.warp.params[k]?.on } } }); } break;
       case 'warpAll': if (inst) setInstanceWarp(id, { targets: [] }); break;
+      case 'warpRedraw': if (inst) {
+        // The exact way: the Grid takes the lines of one target track and plays them through its space
+        // (gates and copies included); the Warp is switched off and that track muted so it is not heard twice.
+        // 정확한 방법: 그리드가 대상 트랙 하나의 선을 받아 자기 공간으로 연주 (끊김·복제 포함). 곡률은 끄고 원래 트랙은 음소거.
+        const pool = listInstances().filter((o) => o.id !== id && !o.warp?.on && o.studio !== 'grid' && listSendSources().includes(o.studio));
+        const tgt = (inst.warp.targets.length ? pool.filter((o) => inst.warp.targets.includes(o.id)) : pool)[0];
+        if (!tgt) { hooks.showToast(t('mgr.warpRedrawNone'), 'error'); break; }
+        focusInstance(tgt.id); // the Grid reads the editor document of the source studio / 그리드는 출처 스튜디오의 에디터 문서를 읽음
+        focusInstance(id);
+        const res = addSend({ from: { studio: tgt.studio, line: ALL_LINES, name: tgt.name, inst: tgt.id }, to: 'grid' });
+        if (!res.ok) { hooks.showToast(t('mgr.warpRedrawFail', res.reason), 'error'); break; }
+        evaluateSends();
+        setInstanceWarp(id, { on: false });
+        setInstance(tgt.id, { mute: true });
+        hooks.showToast(t('mgr.warpRedrawDone', tgt.name));
+      } break;
       case 'warpTarget': if (inst) {
         // [] = all tracks; the first click picks one, later clicks toggle / [] = 전체, 첫 클릭은 하나만 선택
         const tid = el.dataset.target;
         const cur = inst.warp.targets;
         const next = !cur.length ? [tid] : cur.includes(tid) ? cur.filter((x) => x !== tid) : [...cur, tid];
         setInstanceWarp(id, { targets: next });
+        break;
+      }
+      case 'warpChain': if (inst) {
+        const tid = el.dataset.target;
+        const cur = inst.warp.chain || [];
+        if (cur.includes(tid)) { setInstanceWarp(id, { chain: cur.filter((x) => x !== tid) }); break; }
+        if (warpChainLoops(id, tid)) { hooks.showToast(t('mgr.warpChainLoop', getInstance(tid)?.name || ''), 'error'); break; }
+        setInstanceWarp(id, { chain: [...cur, tid] });
         break;
       }
       case 'extMethod': ui.ext.method = el.dataset.method; renderPanel(); break;
@@ -1161,6 +1352,9 @@ async function onClick(e) {
       case 'del': if (inst && !removeInstance(id)) hooks.showToast(t('mgr.cannotRemoveLast', studioShortName(inst.studio)), 'error'); break;
       case 'tempoMode': patchTempoOf(el.dataset.tempo, { mode: el.dataset.tempoMode }); break;
       case 'tempoReset': patchTempoOf(el.dataset.tempo, { mode: 'rate', rate: 1 }); break;
+      case 'tlZoomIn': zoomWindow(0.5, mixer.isCyclePlaying() && cyclePos() !== null ? cyclePos() : undefined); break;
+      case 'tlZoomOut': zoomWindow(2); break;
+      case 'tlZoomFit': setWindow(0, null); break;
       case 'rangeTool': ui.tool = ui.tool === 'range' ? null : 'range'; renderPanel(); break;
       case 'rule': e.stopPropagation(); setRegionRule(el.dataset.region, id); ui.selRegion = el.dataset.region; break;
       case 'selRegion': if (e.target.closest('input,button,[data-act="rule"]') === null) { ui.selRegion = el.dataset.region; renderPanel(); } break;
@@ -1265,6 +1459,13 @@ function onChange(e) {
     hooks.requestRender(['manager']);
     return;
   }
+  if (el.dataset.filterField) {
+    const k = el.dataset.filterField;
+    const v = ['shape', 'source', 'acts'].includes(k) ? el.value : Number(el.value);
+    if (typeof v === 'string' || Number.isFinite(v)) setInstanceWarp(el.dataset.id, { filter: { [k]: v } }, { coalesce: `filter:${k}` });
+    hooks.requestRender(['manager']);
+    return;
+  }
   if (el.dataset.warpField) {
     const k = el.dataset.warpField;
     const v = ['mode', 'rest', 'after', 'timeMode', 'timeClock'].includes(k) ? el.value : Number(el.value);
@@ -1282,11 +1483,18 @@ function onChange(e) {
   if (f === 'name') setInstance(id, { name: el.value });
   else if (f === 'tremRate') { const v = Number(el.value); if (Number.isFinite(v)) setInstance(id, { tremolo: { rate: v, rateEnd: v } }); }
   else if (f === 'tremDepth') { const v = Number(el.value); if (Number.isFinite(v)) setInstance(id, { tremolo: { depth: v } }); }
-  else if (f === 'length') setInstance(id, { length: el.value === '' ? (getInstance(id)?.studio === 'risset' && mixer.fixedCycleLength() === null ? mixer.DEFAULT_RISSET_CLIP : null) : Number(el.value) });
+  else if (f === 'length') setInstance(id, { length: el.value === '' ? (getInstance(id)?.studio === 'risset' && mixer.fixedCycleLength() === null ? rissetDuration(getInstanceDoc(getInstance(id))) : null) : Number(el.value) });
   else setInstance(id, { [f]: Number(el.value) });
 }
 
 /** Show an instance in its editor (swap documents, switch tab). / 인스턴스를 에디터로 */
+/** Studio flow → a Warp arrow: open that track's Warp options and bring its strip into view. / 곡률 옵션 열기 */
+function openWarpOf(id) {
+  ui.warpOpen = id;
+  renderPanel();
+  panel.querySelector(`.mgr-warp-anchor [data-act="warpMenu"][data-id="${id}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
 function editInstance(inst) {
   stopAllAudio(); // editor preview only; the Manager keeps playing / 에디터 미리듣기만 정지
   const sameTab = StudioRegistry.resolveStudioId() === inst.studio;
@@ -1305,7 +1513,7 @@ function editInstance(inst) {
 
 function trackSec(track, clientX) {
   const r = track.getBoundingClientRect();
-  return clamp(((clientX - r.left) / Math.max(1, r.width)) * ui.viewLen, 0, ui.viewLen);
+  return clamp(winT0() + ((clientX - r.left) / Math.max(1, r.width)) * winSpan(), 0, ui.viewLen);
 }
 
 const snap = (sec, fine) => (fine ? Math.round(sec * 100) / 100 : Math.round(sec * 10) / 10);
@@ -1384,7 +1592,7 @@ function startDrag() {
       return;
     }
     const r = d.track.getBoundingClientRect();
-    const dt = ((ev.clientX - d.x0) / Math.max(1, r.width)) * ui.viewLen;
+    const dt = ((ev.clientX - d.x0) / Math.max(1, r.width)) * winSpan();
     if (d.kind === 'cycleEnd') {
       d.len = Math.max(0.1, snap(d.len0 + dt, ev.shiftKey));
       d.el.style.left = pct(d.len);
@@ -1484,7 +1692,7 @@ function clipGeometry(inst, L, depth = 0) {
   const start = Number(inst.start) || 0;
   if (inst.studio === 'risset') {
     const p = resolveDocParams(inst);
-    const sh = tapeSemitones(channelRates(inst).tape); // tape mode moves the pitch / 테이프 모드 음고 이동
+    const sh = tapeSemitones(trackRates(inst).tape); // tape mode moves the pitch / 테이프 모드 음고 이동
     out.band = { lo: p.baseMidi + sh, hi: p.baseMidi + p.spanSemitones + sh };
     return out;
   }
@@ -1499,7 +1707,7 @@ function clipGeometry(inst, L, depth = 0) {
   const reps = inst.loop ? Math.min(40, Math.ceil(L / nat)) : 1;
   // Varispeed clip studios shift pitch by the whole rate (as the mixer plays them) / varispeed 스튜디오는 전체 배속만큼 음고 이동
   const vari = isClipStudio(inst.studio) && !clipStudioScalesTime(inst.studio);
-  const semis = tapeSemitones(vari ? channelRates(inst).rate : channelRates(inst).tape);
+  const semis = tapeSemitones(vari ? trackRates(inst).rate : trackRates(inst).tape);
   const rate = contentRate(inst); // Tempo Manager: document time → real time / 문서 시간 → 실제 시간
   const base = [];
   // Each path is cut into its monotone pieces (single-valued m(t)); a reversal / S¹ wrap / gap makes more pieces.
@@ -1511,7 +1719,9 @@ function clipGeometry(inst, L, depth = 0) {
   // Warp: a Warp track shows its own (unbent) lines; a target shows what it sounds like — a looping
   // clip is rendered pass by pass, so every repeat is bent at its own cycle time
   // 곡률: 곡률 트랙은 자기 선(휘지 않음), 대상은 들리는 대로 — 반복 클립도 회차마다 자기 시각의 곡률
-  const wf = out.warpSrc ? null : mixer.getTrackWarp(inst.warpOnly ? inst : inst.id);
+  // … unless another Warp track bends it (a chain): then its lines are drawn where that one puts them
+  // … 다른 곡률 트랙이 이 트랙을 휘면(연쇄) 그쪽이 옮긴 자리에 그림
+  const wf = out.warpSrc ? mixer.getTrackChain(inst.id) : mixer.getTrackWarp(inst.warpOnly ? inst : inst.id);
   // Warp time density: content time → heard time on the track clock (voice clock: each line on its
   // own first pitch); tape also moves the pitch by 12·log2 r / 곡률 시간 밀도: 내용 시간 → 들리는 시간
   const tt = out.warpSrc ? null : mixer.getTrackTime(inst.id);
@@ -1555,7 +1765,7 @@ function buildGeometry() {
     const g = clipGeometry(inst, L);
     if (g.band) {
       // band in written pitch; wf bends it to what is heard (takes are already heard) / 쓰인 음고 대역, wf = 들리는 음고로
-      bands.push({ inst, t0: start, t1: end, lo: g.band.lo, hi: g.band.hi, wf: inst.take?.on || inst.warp?.on ? null : mixer.getTrackWarp(inst.id) });
+      bands.push({ inst, t0: start, t1: end, lo: g.band.lo, hi: g.band.hi, wf: inst.take?.on ? null : inst.warp?.on ? mixer.getTrackChain(inst.id) : mixer.getTrackWarp(inst.id) });
       lo = Math.min(lo, g.band.lo);
       hi = Math.max(hi, g.band.hi);
       continue;
@@ -1610,28 +1820,36 @@ function fitCanvas(c) {
 const PAD_L = 38;
 function viewMap(c, g) {
   const { w, h, dpr } = fitCanvas(c);
-  return viewMapDims(w, h, dpr, g);
+  return viewMapDims(w, h, dpr, g, { t0: winT0(), viewLen: winSpan() }); // the timeline's time window / 타임라인의 시간 창
 }
 
 /**
  * Pixel mapping for a w × h surface. `axes: false` drops the label margins (full-bleed video).
  * w × h 표면의 좌표 변환. axes=false면 라벨 여백 없음.
  */
-export function viewMapDims(w, h, dpr, g, { axes = true, viewLen = ui.viewLen, lineScale = 1 } = {}) {
+export function viewMapDims(w, h, dpr, g, { axes = true, viewLen = ui.viewLen, t0 = 0, lineScale = 1 } = {}) {
   const padL = axes ? PAD_L * dpr : 0;
   const padB = axes ? 14 * dpr : 0;
   const padR = axes ? 6 * dpr : 0;
   const padT = 6 * dpr;
-  const X = (sec) => padL + (sec / viewLen) * (w - padL - padR);
+  const X = (sec) => padL + ((sec - t0) / viewLen) * (w - padL - padR); // viewLen = visible span from t0 / t0부터 보이는 폭
   const Y = (m) => (h - padB) - ((m - g.lo) / (g.hi - g.lo)) * (h - padB - padT);
-  const invX = (px) => ((px - padL) / (w - padL - padR)) * viewLen;
+  const invX = (px) => t0 + ((px - padL) / (w - padL - padR)) * viewLen;
   const invY = (py) => g.lo + (((h - padB) - py) / (h - padB - padT)) * (g.hi - g.lo);
-  return { w, h, dpr, X, Y, invX, invY, padL, padB, viewLen, lineScale };
+  return { w, h, dpr, X, Y, invX, invY, padL, padB, viewLen, t0, lineScale };
 }
 
 /** Is the Master View in its curved view (Curved grid on)? Default for the video export. / 곡률 보기 여부 */
 export function masterCurvedView() {
   return !!ui.warpGrid;
+}
+
+/**
+ * The Master View's time window as set while working: { t0, span, viewLen, zoomed }. The video export uses it
+ * (zoomed in → the same span, following the playhead as set in Settings). / 작업 중 시간 창 (동영상이 그대로 사용)
+ */
+export function masterWindow() {
+  return { t0: winT0(), span: winSpan(), viewLen: ui.viewLen, zoomed: !!ui.viewSpan };
 }
 
 /** Master View geometry (cached) for the video export. / 동영상 내보내기용 기하 */
@@ -1662,10 +1880,20 @@ function freeTime(inst) {
 
 // Colors per background (live view = dark; the video may use black or white) / 배경별 색
 const SCENE_THEMES = {
-  dark: { bg: '#060b18', grid: '#1e293b', gridT: '#111c30', axis: '#64748b', axisT: '#475569', cycle: '#6366f1', dim: 'rgba(2,6,23,0.6)', text: '#f8fafc', playhead: '#f8fafc' },
-  black: { bg: '#000000', grid: '#1a1a1a', gridT: '#111111', axis: '#737373', axisT: '#525252', cycle: '#6366f1', dim: 'rgba(0,0,0,0.6)', text: '#fafafa', playhead: '#ffffff' },
-  white: { bg: '#ffffff', grid: '#e2e8f0', gridT: '#f1f5f9', axis: '#475569', axisT: '#64748b', cycle: '#6366f1', dim: 'rgba(241,245,249,0.75)', text: '#0f172a', playhead: '#0f172a' },
+  dark: { bg: '#0b0d11', grid: '#1e232b', gridT: '#12151b', axis: '#6b7482', axisT: '#4a5361', cycle: '#5b7ff0', dim: 'rgba(11,13,17,0.6)', text: '#f5f6f8', playhead: '#f5f6f8' },
+  black: { bg: '#000000', grid: '#1a1a1a', gridT: '#111111', axis: '#737373', axisT: '#525252', cycle: '#5b7ff0', dim: 'rgba(0,0,0,0.6)', text: '#fafafa', playhead: '#ffffff' },
+  white: { bg: '#ffffff', grid: '#d6dae1', gridT: '#e9ecf0', axis: '#4a5361', axisT: '#6b7482', cycle: '#5b7ff0', dim: 'rgba(241,245,249,0.75)', text: '#12151b', playhead: '#12151b' },
 };
+
+/** Scene colours for one chosen background colour (video export). / 지정한 배경색의 장면 색 */
+export function customSceneTheme(bg) {
+  const light = isLightColor(bg);
+  const s = (k) => shadeColor(bg, light ? -k : k);
+  return {
+    bg, grid: s(0.12), gridT: s(0.06), axis: light ? '#4a5361' : '#939ba8', axisT: light ? '#6b7482' : '#6b7482', cycle: '#5b7ff0',
+    dim: light ? 'rgba(241,245,249,0.75)' : 'rgba(0,0,0,0.55)', text: light ? '#12151b' : '#f5f6f8', playhead: light ? '#12151b' : '#f5f6f8',
+  };
+}
 
 // A few slots each, so the live view and a video frame (other size and view length) don't evict
 // each other every frame / 실시간 뷰와 동영상 프레임이 서로 밀어내지 않도록 몇 칸씩
@@ -1689,8 +1917,8 @@ function cachePut(list, e) {
  * W(t, m) = h (nearest solution when W folds; h itself outside the table). Cached per warp + view.
  * 마스터 뷰 곡률의 역함수 inv(t, h): W(t, m) = h인 쓰인 음고 m (접히면 h에 가장 가까운 해).
  */
-function warpInverse(fn, g, viewLen) {
-  const key = `${g.lo}|${g.hi}|${viewLen}`;
+function warpInverse(fn, g, viewLen, t0 = 0) {
+  const key = `${g.lo}|${g.hi}|${viewLen}|${t0}`;
   const hit = cacheGet(warpInvCache, fn, key);
   if (hit) return hit.inv;
   const NX = 360;
@@ -1699,7 +1927,7 @@ function warpInverse(fn, g, viewLen) {
   const NM = Math.ceil((Math.ceil(g.hi) + 36 - mLo) / STEP);
   const cols = [];
   for (let k = 0; k <= NX; k++) {
-    const t = (k / NX) * viewLen;
+    const t = t0 + (k / NX) * viewLen;
     const ws = new Float64Array(NM + 1);
     for (let j = 0; j <= NM; j++) ws[j] = fn(t, mLo + j * STEP);
     cols.push(ws);
@@ -1718,7 +1946,7 @@ function warpInverse(fn, g, viewLen) {
     return h;
   };
   const inv = (t, h) => {
-    const u = clamp((t / viewLen) * NX, 0, NX);
+    const u = clamp(((t - t0) / viewLen) * NX, 0, NX);
     const k = Math.min(NX - 1, Math.floor(u));
     const f = u - k;
     const m1 = invCol(cols[k], h);
@@ -1749,7 +1977,8 @@ const timeGridCache = [];
  */
 function timeGridImage(v, g, rate, viewLen, curved) {
   const { w, h, dpr, X, Y, padL, padB } = v;
-  const key = `${w}x${h}|${g.lo}|${g.hi}|${viewLen}|${padL}|${padB}|${curved}`;
+  const t0 = v.t0 || 0;
+  const key = `${w}x${h}|${g.lo}|${g.hi}|${viewLen}|${t0}|${padL}|${padB}|${curved}`;
   const hit = cacheGet(timeGridCache, rate, key);
   if (hit) return hit.canvas;
   const canvas = document.createElement('canvas');
@@ -1763,10 +1992,11 @@ function timeGridImage(v, g, rate, viewLen, curved) {
   const step = tickStep(viewLen);
   const rows = [];
   for (let m = Math.floor(g.lo) - 2; m <= Math.ceil(g.hi) + 2; m += 1) {
-    const map = buildTimeMap((u) => rate(u, m), viewLen * 1.05, { rate: 60 });
+    const map = buildTimeMap((u) => rate(u, m), (t0 + viewLen) * 1.05, { rate: 60 });
     rows.push({ m, map });
   }
-  for (let k = 0, s = 0; s <= viewLen + 1e-9; k++, s = (k * step) / 4) {
+  const k0 = Math.ceil((t0 / step) * 4 - 1e-9);
+  for (let k = k0, s = (k0 * step) / 4; s <= t0 + viewLen + 1e-9; k++, s = (k * step) / 4) {
     const major = k % 4 === 0;
     c.strokeStyle = major ? 'rgba(251,191,36,0.7)' : 'rgba(251,191,36,0.22)';
     c.lineWidth = (major ? 1.4 : 1) * dpr;
@@ -1784,10 +2014,11 @@ function timeGridImage(v, g, rate, viewLen, curved) {
 
 function warpGridImage(v, g, fn, viewLen) {
   const { w, h, dpr, X, Y, padL, padB } = v;
-  const key = `${w}x${h}|${g.lo}|${g.hi}|${viewLen}|${padL}|${padB}`;
+  const t0 = v.t0 || 0;
+  const key = `${w}x${h}|${g.lo}|${g.hi}|${viewLen}|${t0}|${padL}|${padB}`;
   const hit = cacheGet(warpGridCache, fn, key);
   if (hit) return hit.canvas;
-  const inv = warpInverse(fn, g, viewLen);
+  const inv = warpInverse(fn, g, viewLen, t0);
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -1800,7 +2031,7 @@ function warpGridImage(v, g, fn, viewLen) {
   const nx = clamp(Math.round((w - padL) / (4 * dpr)), 40, 260);
   const xs = new Float64Array(nx + 1);
   const secs = new Float64Array(nx + 1);
-  for (let k = 0; k <= nx; k++) { secs[k] = (k / nx) * viewLen; xs[k] = X(secs[k]); }
+  for (let k = 0; k <= nx; k++) { secs[k] = t0 + (k / nx) * viewLen; xs[k] = X(secs[k]); }
   const m0 = Math.floor(g.lo) - 24;
   const m1 = Math.ceil(g.hi) + 24;
   let prevY = null;
@@ -1903,7 +2134,7 @@ function liveRisset() {
     for (let i = 0; i < N; i++) { ms[i] = phaseToMidi(live.params, live.runtime.phases[i]); as[i] = voiceAmplitude(live.params, live.runtime, i); }
     trail.push({ t: tc, ms, as });
     if (trail.length > 900) trail.splice(0, trail.length - 900);
-    out.push({ inst, tc, ms, as, trail, wf: inst.warp?.on ? null : mixer.getTrackWarp(inst.id), audible: isInstanceAudible(inst) && mixer.isChannelActive(inst.id) });
+    out.push({ inst, tc, ms, as, trail, wf: inst.warp?.on ? mixer.getTrackChain(inst.id) : mixer.getTrackWarp(inst.id), audible: isInstanceAudible(inst) && mixer.isTrackActive(inst.id) });
   }
   return out;
 }
@@ -1915,15 +2146,16 @@ function liveRisset() {
  */
 export function drawScene(ctx, v, g, opts = {}) {
   const L = { grid: true, axes: true, graphics: true, regions: true, markers: true, playhead: true, legend: false, ...(opts.layers || {}) };
-  const th = SCENE_THEMES[opts.theme] || SCENE_THEMES.dark;
+  const th = opts.themeColors || SCENE_THEMES[opts.theme] || SCENE_THEMES.dark;
   const { w, h, dpr, X, Y } = v;
   const viewLen = v.viewLen ?? ui.viewLen;
+  const t0 = v.t0 || 0;
   const bottom = h - v.padB;
   // Curved view (curved grid on and something bends): the vertical axis is the pitch as written and
   // the grid curves; otherwise (Cartesian view) every note is translated to the pitch it is heard at.
   // 곡률 보기: 세로축 = 쓰인 음고, 격자가 휨. 직교 보기: 모든 음을 들리는 음고로 번역.
   const curved = !!(opts.warpGrid && typeof opts.viewWarp === 'function');
-  const inv = curved ? warpInverse(opts.viewWarp, g, viewLen) : null;
+  const inv = curved ? warpInverse(opts.viewWarp, g, viewLen, t0) : null;
   const PY = inv ? (t, m) => Y(inv(t, m)) : (t, m) => Y(m); // heard pitch → pixel row / 들리는 음고 → 화면 행
   // written pitch m → pixel row, bent by the track's own warp wf in the Cartesian view / 쓰인 음고 → 화면 행
   const WY = (wf) => (inv || !wf ? (t, m) => Y(m) : (t, m) => Y(wf(t, m)));
@@ -1943,6 +2175,9 @@ export function drawScene(ctx, v, g, opts = {}) {
     }
     if (L.axes) { ctx.fillStyle = th.axis; ctx.fillText(midiToNoteName(m), 4 * dpr, Y(m)); }
   }
+  // A scrolled window: nothing left of the plot (the note names stay readable) / 스크롤된 창: 플롯 왼쪽은 그리지 않음
+  ctx.save();
+  if (t0 > 0) { ctx.beginPath(); ctx.rect(v.padL, 0, w - v.padL, h); ctx.clip(); }
   // Curved grid (non-Euclidean view of the warped pitch space) / 곡률 격자 (휜 피치 공간)
   if (L.grid && curved) {
     ctx.drawImage(warpGridImage(v, g, opts.viewWarp, viewLen), 0, 0);
@@ -1953,7 +2188,7 @@ export function drawScene(ctx, v, g, opts = {}) {
   }
   const step = tickStep(viewLen);
   ctx.textBaseline = 'alphabetic';
-  for (let s = 0; s <= viewLen + 1e-9; s += step) {
+  for (let k = Math.ceil(t0 / step - 1e-9), s = k * step; s <= t0 + viewLen + 1e-9; k++, s = k * step) {
     if (L.grid) {
       ctx.strokeStyle = th.gridT;
       ctx.lineWidth = dpr;
@@ -2071,7 +2306,7 @@ export function drawScene(ctx, v, g, opts = {}) {
         ctx.stroke();
         ctx.setLineDash([]);
         const mid = Math.floor(b.t.length / 2);
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f5f6f8';
         ctx.font = `bold ${11 * dpr}px Inter, sans-serif`;
         ctx.fillText(`${k + 1}`, X(b.t[mid]) - 3 * dpr, PY(b.t[mid], (b.lo[mid] + b.hi[mid]) / 2) + 4 * dpr);
       });
@@ -2107,7 +2342,7 @@ export function drawScene(ctx, v, g, opts = {}) {
     }
     if (opts.pos !== null && opts.pos !== undefined) {
       const x = X(opts.pos);
-      if (th.playhead === '#f8fafc' || th.playhead === '#ffffff') {
+      if (th.playhead === '#f5f6f8' || th.playhead === '#ffffff') {
         ctx.save();
         ctx.scale(dpr, dpr);
         drawPlayheadLine(ctx, x / dpr, 0, bottom / dpr);
@@ -2117,6 +2352,18 @@ export function drawScene(ctx, v, g, opts = {}) {
         ctx.lineWidth = 1.5 * dpr;
         ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, bottom); ctx.stroke();
       }
+      // Playhead meets the line: a dot on each heard curve (Settings → Playback) / 플레이헤드와 선이 만나는 점
+      const dots = L.graphics ? playheadDots(x / dpr, { top: 0, bottom: bottom / dpr, left: v.padL / dpr, right: w / dpr }) : null;
+      if (dots?.on) {
+        for (const ln of g.lines) {
+          if (!isInstanceAudible(ln.inst) || (selSet && !selSet.has(ln.inst.id))) continue;
+          dots.line(ln.pts.map((p) => [lineX(ln, p) / dpr, lineY(ln, p) / dpr]), ln.inst.color);
+        }
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        dots.draw(ctx);
+        ctx.restore();
+      }
     }
   }
 
@@ -2124,9 +2371,11 @@ export function drawScene(ctx, v, g, opts = {}) {
   if (L.markers && mixer.fixedCycleLength() !== null && X(C) < w) {
     ctx.fillStyle = th.dim;
     ctx.fillRect(X(C), 0, w - X(C), bottom);
-    ctx.fillStyle = 'rgba(148,163,184,0.06)';
+    ctx.fillStyle = 'rgba(147,155,168,0.06)';
     for (let x = X(C) - h; x < w; x += 10 * dpr) { ctx.beginPath(); ctx.moveTo(x, bottom); ctx.lineTo(x + bottom, 0); ctx.lineTo(x + bottom + 3 * dpr, 0); ctx.lineTo(x + 3 * dpr, bottom); ctx.fill(); }
   }
+
+  ctx.restore(); // the plot clip / 플롯 클립
 
   // Legend: instance names (video) / 범례: 인스턴스 이름
   if (L.legend) {
@@ -2148,7 +2397,7 @@ export function drawScene(ctx, v, g, opts = {}) {
 
 function hexA(hex, a) {
   const n = parseInt(String(hex).replace('#', '').slice(0, 6), 16);
-  if (!Number.isFinite(n)) return `rgba(148,163,184,${a})`;
+  if (!Number.isFinite(n)) return `rgba(147,155,168,${a})`;
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
 }
 
@@ -2271,15 +2520,15 @@ function drawSpectrum() {
   if (!c) return;
   const { w, h, dpr } = fitCanvas(c);
   const ctx = c.getContext('2d');
-  ctx.fillStyle = '#050a16';
+  ctx.fillStyle = '#0b0d11';
   ctx.fillRect(0, 0, w, h);
   const tap = getAudioCtx() ? getMasterTap() : null;
   const fx = (hz) => (Math.log(hz / 20) / Math.log(1000)) * w; // 20 Hz … 20 kHz
   ctx.font = `${9 * dpr}px JetBrains Mono, monospace`;
   for (const hz of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) {
-    ctx.strokeStyle = '#111c30';
+    ctx.strokeStyle = '#12151b';
     ctx.beginPath(); ctx.moveTo(fx(hz), 0); ctx.lineTo(fx(hz), h); ctx.stroke();
-    ctx.fillStyle = '#334155';
+    ctx.fillStyle = '#2f3641';
     ctx.fillText(hz >= 1000 ? `${hz / 1000}k` : `${hz}`, fx(hz) + 2 * dpr, h - 3 * dpr);
   }
   if (!tap) return;
@@ -2331,12 +2580,13 @@ function frame() {
     const shown = ui.scrub !== null ? ui.scrub : p ? p.pos : null;
     const posEl = panel.querySelector('#mgrPos');
     if (posEl) posEl.textContent = t('mgr.cyclePos', fmt(shown !== null ? shown : cue), fmt(mixer.cycleLength()));
+    if (p && ui.scrub === null) followWindow(p.pos); // Settings → Follow playhead / 플레이헤드 따라가기
     const ph = panel.querySelector('#mgrPlayhead');
     if (ph) { ph.classList.toggle('mgr-hidden', shown === null); if (shown !== null) ph.style.left = pct(shown); }
     const cueEl = panel.querySelector('#mgrCue');
     if (cueEl) { cueEl.classList.toggle('mgr-hidden', shown !== null); cueEl.style.left = pct(cue); }
     for (const el of panel.querySelectorAll('[data-meter]')) {
-      const db = mixer.channelPeakDb(el.dataset.meter);
+      const db = mixer.trackPeakDb(el.dataset.meter);
       el.style.width = `${clamp((db + 60) / 60, 0, 1) * 100}%`;
     }
     drawMaster();

@@ -23,10 +23,12 @@
  *                   loopOverlap }  loop + envelope: true = the fade-out overlaps the next pass's fade-in
  *                                (a crossfade; the loop is shorter by the fade-out), false = fade out, then fade in
  *
- * Where it is stored / 저장 위치 (always per voice — never studio-wide / 항상 보이스 단위):
+ * Where it is stored / 저장 위치 (per voice; Chaos alone has a shared sample / 보이스 단위, 카오스만 공용 샘플):
  *   - Glissando voice:  voice.timbreMode = 'sample', voice.timbreSample = spec
  *   - studio voices (Draw stroke, Tempo voice, Space source, Field particle):
  *                       voice.timbre.mode = 'sample', voice.timbre.sample = spec
+ *   - Chaos (one timbre for all voices): timbre.mode = 'sample', timbre.sample = the shared spec,
+ *                       timbre.voiceSamples[i] = voice i's own spec (missing = shared) — studios/chaos-studio.js
  * Synthesis code that does not know the Sampler reads 'sample' as the 5-wave Mix (old behaviour).
  *
  * Imports: core/*. No DOM / Audio APIs.

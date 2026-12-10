@@ -33,6 +33,7 @@ import {
   listBakeSegments,
   segmentToVoiceCurves,
   buildTrack,
+  tempoSignature,
   integrateRate,
   evalS,
   invertS,
@@ -46,8 +47,17 @@ import {
   RATE_MIN,
   BAKE_RATE,
   MAX_TEMPO_VOICES,
+  properRate,
+  integralAt,
+  PROPER_BETA_MAX,
+  buildTracks,
+  voicePhase,
+  subjectMidiAt,
 } from './tempo/tempo-engine.js';
 import { timbreSpecToVoiceFields } from '../modules/timbre-spec.js';
+import { buildSubjectFromFunction, transformSubject } from './tempo/tempo-subject.js';
+import { tempoLawIds, getTempoLaw, meetPoints, parseMeetPoints, formatMeetPoints } from './tempo/tempo-laws.js';
+import { VOICE_SET_KEYS, voiceSetValues, seedVoiceSetLane } from './tempo/tempo-voiceset.js';
 
 export const TEMPO_ID = 'tempo';
 const GLISS_SUBJECT_SAMPLES = 96;
@@ -71,7 +81,7 @@ export function editTempo(fn, { history = true, coalesceKey = null } = {}) {
 }
 
 /** What linked pieces of a voice share (🔗): its tempo line, loop and transposition. / 링크된 조각이 공유하는 필드 */
-export const TEMPO_LINK_KEYS = Object.freeze(['tempo', 'loop', 'transpose', 'octaveShift']);
+export const TEMPO_LINK_KEYS = Object.freeze(['tempo', 'loop', 'transpose', 'octaveShift', 'subj', 'pitch']);
 
 /**
  * ✂ Cut a voice at `sec` into two linked voices (Locate double-click on the timeline): both keep the
@@ -130,6 +140,7 @@ export function resolveSubject(doc, state = appState) {
     }
     return { sub: buildSubjectFromNotes(s.notes, s.bpmRef), fallback: true };
   }
+  if (s.source === 'function') return { sub: buildSubjectFromFunction(s.fn, s.bpmRef), fallback: false }; // a curve engine / 곡선 엔진
   if (s.source === 'curve') { // a received line (trajectory send) / 받은 선
     if (Array.isArray(s.curve) && s.curve.length >= 2 && s.curveLen > 0.05) return { sub: buildSubjectFromCurve(s.curve, s.curveLen, s.bpmRef), fallback: false };
     return { sub: buildSubjectFromNotes(s.notes, s.bpmRef), fallback: true };
@@ -202,6 +213,35 @@ StudioRegistry.register(TempoStudio);
 // Self-checks / 자가진단
 // ==========================================================================
 
+registerSelfCheck('Tempo: proper time — at rest the clocks agree, the traveller is slowest at top speed and always ends behind', (a) => {
+  a.near(properRate(0, 0.9, 1, 0), 1, 1e-12, 'leaving: at rest, same clock');
+  a.near(properRate(0.5, 0.9, 1, 0), 1, 1e-12, 'at the far point: at rest again');
+  a.near(properRate(0.25, 0.8, 1, 0), 0.6, 1e-12, 'top speed 0.8 c: the clock runs at √(1 − 0.64) = 0.6');
+  a.near(properRate(0.5, 0, 1, 0.75), 0.5, 1e-12, 'gravity 0.75 at the far point: √(1 − 0.75) = 0.5');
+  a.near(properRate(0.3, 0, 3, 0), 1, 1e-12, 'no speed, no gravity: the clock at home');
+  const doc = normalizeTempoDoc(TEMPO_PRESETS.twins());
+  a.equal(doc.voices.length, 4, 'four voices');
+  const home = buildTrack(doc, 0);
+  a.ok(home.constRate !== null, 'the voice at home takes the analytic path');
+  const T = doc.length;
+  let last = integralAt(home, T);
+  a.near(last, T, 1e-9, 'home: one second of music per second');
+  for (let i = 1; i < 4; i++) {
+    const tr = buildTrack(doc, i);
+    const s1 = integralAt(tr, T);
+    a.ok(s1 < last - 0.5, `voice ${i + 1} (β ${doc.voices[i].tempo.beta}) ends ${(T - s1).toFixed(2)} s behind — more than the slower traveller`);
+    last = s1;
+    // small speed: √(1 − β² sin²) ≈ 1 − β²/4 on average; exact value by quadrature / 구적으로 정확값
+    let q = 0;
+    const n = 20000;
+    for (let k = 0; k < n; k++) q += properRate((k + 0.5) / n, doc.voices[i].tempo.beta, 1, 0);
+    a.near(s1, (T * q) / n, 2e-3 * T, 'the baked track integrates the same rate');
+  }
+  const two = normalizeTempoDoc({ ...TEMPO_PRESETS.twins(), voices: [{ tempo: { mode: 'proper', ratio: 1, beta: 0.8, trips: 1 } }, { tempo: { mode: 'proper', ratio: 1, beta: 0.8, trips: 4 } }] });
+  a.near(integralAt(buildTrack(two, 0), T), integralAt(buildTrack(two, 1), T), 5e-3 * T, 'the same top speed costs the same time, however many trips');
+  a.equal(normalizeTempoDoc({ voices: [{ tempo: { mode: 'proper', beta: 7, well: 9 } }] }).voices[0].tempo.beta, PROPER_BETA_MAX, 'speed is kept below light');
+}, { group: 'studio' });
+
 registerSelfCheck('Tempo studio: convergence canon (analytic < 1e-9, numeric < 1e-6)', (a) => {
   a.ok(StudioRegistry.has(TEMPO_ID), 'registered');
   const doc = normalizeTempoDoc(TEMPO_PRESETS.nancarrow());
@@ -254,6 +294,18 @@ registerSelfCheck('Tempo studio: integral vs closed form, inverse round trip, mo
   for (let u = 0; u <= bad.length; u += 1) a.ok(fnR(u) >= RATE_MIN, 'curve rate floored');
   const z = integrateRate(() => -5, 10);
   a.ok(z.r.every((x) => x >= RATE_MIN), 'integrator floors rate');
+}, { group: 'studio' });
+
+registerSelfCheck('Tempo studio: a tempo curve drawn as points (Breakpoints) is kept and read like a function', (a) => {
+  const pts = [{ x: 0, y: 0, handles: [] }, { x: 0.5, y: 1, handles: [] }, { x: 1, y: 0, handles: [] }];
+  const doc = normalizeTempoDoc({ ...TEMPO_PRESETS.stagger(), voices: [{ tempo: { mode: 'curve', lo: 0.5, hi: 2, scale: 'lin', curve: { engine: 'custom', reverse: false, inverse: false, customPoints: pts } } }] });
+  a.equal(doc.voices[0].tempo.curve.engine, 'custom', 'drawn points survive normalisation');
+  const fn = voiceRateFn(doc, 0).fn;
+  a.near(fn(0), 0.5, 1e-3, 'rate at the start = lo');
+  a.near(fn(doc.length / 2), 2, 1e-3, 'rate in the middle = hi (the top point)');
+  a.near(fn(doc.length), 0.5, 1e-3, 'rate at the end = lo');
+  const broken = normalizeTempoDoc({ ...TEMPO_PRESETS.stagger(), voices: [{ tempo: { mode: 'curve', curve: { engine: 'custom', customPoints: [pts[0]] } } }] });
+  a.ok(broken.voices[0].tempo.curve.engine !== 'custom', 'fewer than two points → a function again');
 }, { group: 'studio' });
 
 registerSelfCheck('Tempo studio: phasing Δs(L/ε) = L, loop starts satisfy s(u) = kL', (a) => {
@@ -366,4 +418,174 @@ registerSelfCheck('Tempo studio: i18n tab label + help entries (EN/KO)', (a) => 
   for (const [k, v] of Object.entries(TEMPO_HELP)) a.ok(v.en?.title && v.ko?.title && v.en.summary && v.ko.summary, `help ${k}`);
   a.ok(Number.isFinite(evaluateCurveObjectY(createTempoCurve('expo'), 0.5)), 'tempo curve evaluates');
   a.equal(BAKE_RATE >= 200, true, 'bake rate ≥ 200 pts/s');
+}, { group: 'studio' });
+
+registerSelfCheck('Tempo laws: one list (labels EN/KO, defaults give a positive rate), acceleration and rubato match their closed forms', (a) => {
+  const ids = tempoLawIds();
+  for (const id of ['const', 'curve', 'converge', 'proper', 'accel', 'rubato', 'kuramoto', 'meet']) a.ok(ids.includes(id), `law ${id}`);
+  for (const id of ids) {
+    a.ok(I18N.en[`tempo.mode.${id}`] && I18N.ko[`tempo.mode.${id}`], `label of ${id}`);
+    const law = getTempoLaw(id);
+    for (const p of law.params) {
+      const label = p.label || `tempo.${p.key}`;
+      if (p.type === 'select') for (const o of p.options) a.ok(I18N.en[`${label}.${o}`] && I18N.ko[`${label}.${o}`], `${id}: option label ${label}.${o}`);
+      else a.ok(I18N.en[label] && I18N.ko[label], `${id}: label ${label}`);
+      const help = p.help || law.help || `tempo.law.${id}`;
+      a.ok(TEMPO_HELP[help], `${id}: help ${help}`);
+    }
+    const doc = normalizeTempoDoc({ ...TEMPO_PRESETS.stagger(), voices: [{ tempo: { mode: id } }, { tempo: { mode: id } }] });
+    a.equal(doc.voices[0].tempo.mode, id, `${id} survives normalising`);
+    const tr = buildTrack(doc, 1);
+    a.ok(tr.r.every((x) => x >= RATE_MIN && Number.isFinite(x)), `${id}: rate stays positive`);
+    a.ok(Number.isFinite(tr.s0), `${id}: start solved`);
+  }
+  a.equal(normalizeTempoDoc({ voices: [{ tempo: { mode: 'nope' } }] }).voices[0].tempo.mode, 'const', 'unknown law → constant');
+  // the four first laws give what they gave before the registry / 처음 네 법칙은 이전과 같은 값
+  const old = normalizeTempoDoc({ ...TEMPO_PRESETS.fan(), phasing: { enabled: true, epsilon: 0.01 } });
+  const v = old.voices[2].tempo;
+  const want = (u) => v.lo * Math.pow(v.hi / v.lo, evaluateCurveObjectY(v.curve, u / old.length)) * 1.02;
+  for (const u of [0, 7.3, 15, 29.9]) a.near(voiceRateFn(old, 2).fn(u), want(u), 1e-12, `curve law at ${u}`);
+  // acceleration: s(T) = r₀(e^{aT} − 1)/a, and r₀T + aT²/2 / 가속의 닫힌 형태
+  const acc = (kind) => normalizeTempoDoc({ ...TEMPO_PRESETS.stagger(), length: 36, voices: [{ tempo: { mode: 'accel', ratio: 0.6, accel: 0.03, accelKind: kind } }] });
+  a.near(integralAt(buildTrack(acc('geo'), 0), 36), (0.6 * (Math.exp(0.03 * 36) - 1)) / 0.03, 1e-4, 'geometric acceleration');
+  a.near(integralAt(buildTrack(acc('arith'), 0), 36), 0.6 * 36 + 0.5 * 0.03 * 36 * 36, 1e-9, 'arithmetic acceleration');
+  a.ok(buildTrack(normalizeTempoDoc({ ...acc('geo'), voices: [{ tempo: { mode: 'accel', ratio: 1.3, accel: 0 } }] }), 0).constRate === 1.3, 'no acceleration → the analytic path');
+  // rubato: nothing gained or lost over whole cycles / 루바토: 주기마다 얻고 잃는 것이 없음
+  const rub = normalizeTempoDoc({ ...TEMPO_PRESETS.stagger(), length: 20, voices: [{ tempo: { mode: 'rubato', ratio: 1.2, depth: 0.4, cycles: 4 } }] });
+  const rt = buildTrack(rub, 0);
+  for (let k = 1; k <= 4; k++) a.near(integralAt(rt, 5 * k), 1.2 * 5 * k, 1e-4, `rubato: back in step after cycle ${k}`);
+  a.ok(Math.abs(integralAt(rt, 1.25) - 1.2 * 1.25) > 0.1, 'rubato: ahead inside the cycle');
+}, { group: 'studio' });
+
+registerSelfCheck('Tempo laws: meeting points (all voices at each point, apart in between) and coupled voices (lock, lead, convergence)', (a) => {
+  const doc = normalizeTempoDoc(TEMPO_PRESETS.meet());
+  const pts = meetPoints(doc);
+  a.equal(pts.length, 4, 'four points');
+  const bake = getTempoBake(doc);
+  for (const bv of bake.voices) for (const q of pts) a.near(evalS(bv.track, q.T), q.s, 1e-4, `voice ${bv.index} at ${q.T} s`);
+  a.ok(Math.abs(evalS(bake.voices[0].track, 12) - evalS(bake.voices[3].track, 12)) > 0.3, 'apart between two points');
+  a.near(evalS(bake.voices[0].track, 10) + evalS(bake.voices[3].track, 10), 2 * (5 + (5 * 2) / 8), 1e-4, 'opposite swings mirror each other');
+  for (const bv of bake.voices) { let prev = -Infinity; for (let j = 0; j <= 200; j++) { const u = (j / 200) * doc.length; const s = evalS(bv.track, u); a.ok(s > prev, 'monotone'); prev = s; a.near(invertS(bv.track, s), u, 1e-6, 'inverse through the rate jumps'); } }
+  for (const q of pts) a.near(invertS(bake.voices[1].track, q.s), q.T, 1e-6, `the inverse finds the meeting at ${q.T} s`);
+  a.equal(formatMeetPoints(parseMeetPoints('8:5, 16 : 10;24:20')), '8:5, 16:10, 24:20', 'points text round trip');
+  a.equal(meetPoints({ length: 40, meet: { points: [{ T: 20, s: 5 }, { T: 10, s: 8 }, { T: 30, s: 9 }] } }).length, 2, 'a point that needs the music to run backwards is dropped');
+  a.near(voicePhase(normalizeTempoDoc({ ...TEMPO_PRESETS.meet(), phasing: { enabled: true, epsilon: 0.05 } }), 2), 1, 1e-12, 'phasing is not multiplied into meeting voices');
+  // coupled: a follower faster than its leader by 0.05 with pull 0.2 locks to the leader / 결합: 지휘자에 맞물림
+  const base = TEMPO_PRESETS.stagger();
+  const pair = (couple, extra = {}) => normalizeTempoDoc({ ...base, length: 60, ...extra, voices: [{ tempo: { mode: 'const', ratio: 1 } }, { tempo: { mode: 'kuramoto', ratio: 1.05, couple } }] });
+  const L = resolveSubject(pair(0.2)).sub.L;
+  const tr = buildTracks(pair(0.2), L);
+  a.near(rateAt(tr[1], 59), 1, 1e-3, 'locked: the follower runs at the leader\'s rate');
+  a.near(Math.sin((2 * Math.PI * (evalS(tr[0], 59) - evalS(tr[1], 59))) / L), -0.25, 2e-3, 'locked at the phase where the pull cancels the difference');
+  const free = buildTracks(pair(0), L);
+  a.near(evalS(free[1], 60), 1.05 * 60, 1e-9, 'no pull → its own rate');
+  const weak = buildTracks(pair(0.02), L);
+  const drift = evalS(weak[1], 60) - evalS(weak[0], 60);
+  a.ok(drift > 1.5 && drift < 0.05 * 60 && Math.abs(rateAt(weak[1], 59) - 1) > 0.02, `weak pull: it keeps drifting (${drift.toFixed(2)} s in 60 s, slower than alone)`);
+  const cv = pair(0.2, { converge: { ...base.converge, enabled: true, Tc: 30, sc: 12 } });
+  const ct = buildTracks(cv, L);
+  a.near(evalS(ct[1], 30), 12, 1e-9, 'coupled voice passes the convergence point');
+  a.near(evalS(ct[0], 30), 12, 1e-9, 'and so does the leader');
+  // "Listens to": voice 3 hears only voice 1, so voice 2 (far off in tempo) does not move it / 듣는 보이스
+  const trio = (hear) => normalizeTempoDoc({ ...base, length: 60, voices: [{ tempo: { mode: 'const', ratio: 1 } }, { tempo: { mode: 'const', ratio: 1.4 } }, { tempo: { mode: 'kuramoto', ratio: 1.05, couple: 0.2, hear } }] });
+  const one = buildTracks(trio('1'), L)[2];
+  for (const u of [10, 30, 59]) a.near(evalS(one, u), evalS(tr[1], u), 1e-9, `listening to voice 1 only = the pair, at ${u} s`);
+  a.ok(Math.abs(evalS(buildTracks(trio(''), L)[2], 59) - evalS(one, 59)) > 0.05, 'empty = it hears voice 2 as well');
+  a.equal(trio(' 1, 3 x').voices[2].tempo.hear, ' 1, 3 x', 'the typed text is kept');
+  // the swarm falls into step: spread of the loop phases shrinks / 무리가 발을 맞춤
+  const sw = normalizeTempoDoc(TEMPO_PRESETS.swarm());
+  const sb = getTempoBake(sw);
+  const order = (u) => { let c = 0; let s = 0; for (const bv of sb.voices) { const ph = (2 * Math.PI * evalS(bv.track, u)) / sb.L; c += Math.cos(ph); s += Math.sin(ph); } return Math.hypot(c, s) / sb.voices.length; };
+  a.ok(order(sw.length) > 0.9 && order(sw.length) > order(0) + 0.2, `swarm: order ${order(0).toFixed(2)} → ${order(sw.length).toFixed(2)}`);
+  a.ok(getLastBakeMs() < 400, `coupled bake took ${getLastBakeMs().toFixed(1)} ms`);
+}, { group: 'studio' });
+
+registerSelfCheck('Tempo: Voices together — a lane writes the voices, keeps their own values and gives them back', (a) => {
+  const base = TEMPO_PRESETS.golden();
+  const own = normalizeTempoDoc(base).voices.map((v) => v.tempo.ratio);
+  const on = normalizeTempoDoc({ ...base, voiceSet: { ratio: { mode: 'list', list: '1 1.5 2' } } });
+  a.equal(JSON.stringify(on.voices.map((v) => v.tempo.ratio)), '[1,1.5,2]', 'list → the voices');
+  a.equal(JSON.stringify(on.voices.map((v) => v.own.ratio)), JSON.stringify(own), 'own values kept');
+  a.equal(JSON.stringify(normalizeTempoDoc(on)), JSON.stringify(on), 'normalising again changes nothing');
+  a.near(buildTrack(on, 2).constRate, 2, 1e-12, 'the engine reads the lane value');
+  const off = normalizeTempoDoc({ ...on, voiceSet: { ratio: { ...on.voiceSet.ratio, mode: 'uniform' } } });
+  a.equal(JSON.stringify(off.voices.map((v) => v.tempo.ratio)), JSON.stringify(own), 'back to uniform → own values');
+  a.ok(off.voices.every((v) => !v.own), 'nothing left behind');
+  a.equal(off.voiceSet.ratio.list, '1 1.5 2', 'the lane keeps its list for next time');
+  // a fresh lane changes nothing / 새 레인은 아무것도 바꾸지 않음
+  for (const k of VOICE_SET_KEYS) {
+    const d = normalizeTempoDoc(base);
+    const lane = seedVoiceSetLane(d, k);
+    const d2 = normalizeTempoDoc({ ...d, voiceSet: { [k]: { ...lane, mode: 'list' } } });
+    if (k !== 'accel' && k !== 'swing' && k !== 'couple' && k !== 'eps') a.equal(tempoSignature(d2, resolveSubject(d2).sub), tempoSignature(d, resolveSubject(d).sub), `${k}: list from the voices = no change`);
+    a.equal(voiceSetValues(d2, k).length, 3, `${k}: one value per voice`);
+  }
+  // curve engine over the voices, log range / 곡선 엔진, 로그 범위
+  const cur = normalizeTempoDoc({ ...base, voiceSet: { ratio: { mode: 'curve', min: 0.5, max: 2, scale: 'log', fn: { engine: 'expo', expMode: 'exp', expK: 0.0001 } } } });
+  a.near(cur.voices[0].tempo.ratio, 0.5, 1e-3, 'first voice = range start');
+  a.near(cur.voices[2].tempo.ratio, 2, 1e-3, 'last voice = range end');
+  a.near(cur.voices[1].tempo.ratio, 1, 2e-2, 'log range: the middle voice at the geometric mean');
+  // drift ε per voice replaces the even steps of Phasing; start / transpose / gain / 보이스별 ε
+  const ep = normalizeTempoDoc({ ...TEMPO_PRESETS.reich(), voiceSet: { eps: { mode: 'list', list: '0 0.03' }, start: { mode: 'list', list: '0 -2' }, transpose: { mode: 'list', list: '0 7' }, gain: { mode: 'list', list: '0.5 0.25' } } });
+  a.near(voicePhase(ep, 1), 1.03, 1e-12, 'ε from the lane');
+  a.near(buildTrack(ep, 1).constRate, 1.03, 1e-12, 'rate × (1 + ε)');
+  a.equal(JSON.stringify([ep.voices[1].start, ep.voices[1].transpose, ep.voices[1].baseGain]), '[-2,7,0.25]', 'start, transpose, gain');
+  const epOff = normalizeTempoDoc({ ...ep, voiceSet: {} });
+  a.ok(!('eps' in epOff.voices[1].tempo) && Math.abs(voicePhase(epOff, 1) - 1.01) < 1e-12, 'lane removed → Phasing again');
+  a.equal(JSON.stringify([epOff.voices[1].start, epOff.voices[1].transpose, epOff.voices[1].baseGain]), '[0,0,0.7]', 'own values back');
+  // linked pieces of one voice are one place / 링크된 조각은 한 자리
+  const lk = normalizeTempoDoc({ ...base, voices: [base.voices[0], { ...base.voices[1], link: { id: 'x', on: true } }, { ...base.voices[1], id: 'tv9', link: { id: 'x', on: true } }, base.voices[2]], voiceSet: { ratio: { mode: 'list', list: '1 2 3' } } });
+  a.equal(JSON.stringify(lk.voices.map((v) => v.tempo.ratio)), '[1,2,2,3]', 'linked pieces share the value');
+  for (const id of PRESET_IDS) {
+    const d = normalizeTempoDoc(TEMPO_PRESETS[id]());
+    a.equal(JSON.stringify(normalizeTempoDoc(JSON.parse(JSON.stringify(d)))), JSON.stringify(d), `preset ${id}: stable through save / load`);
+    a.ok(getBakePlan(d).total > 0, `preset ${id} sounds`);
+  }
+}, { group: 'studio' });
+
+registerSelfCheck('Tempo: subject as a function — function subject, backwards / mirrored voices, tape and transposition over time', (a) => {
+  const doc = normalizeTempoDoc(TEMPO_PRESETS.mirror());
+  const { sub } = resolveSubject(doc);
+  const first = sub.notes[0].midi;
+  const inv = transformSubject(sub, { retro: false, scale: -1, axis: 0 });
+  a.equal(inv.L, sub.L, 'the length stays');
+  inv.notes.forEach((x, k) => a.near(x.midi, 2 * first - sub.notes[k].midi, 1e-12, `mirrored note ${k}`));
+  const back = transformSubject(sub, { retro: true, scale: 1, axis: 0 });
+  a.near(back.notes[0].midi, sub.notes[sub.notes.length - 1].midi, 1e-12, 'backwards: the last note first');
+  a.near(back.notes[0].s1 - back.notes[0].s0, sub.notes[sub.notes.length - 1].s1 - sub.notes[sub.notes.length - 1].s0, 1e-12, 'with its own length');
+  const twice = transformSubject(back, { retro: true, scale: 1, axis: 0 });
+  twice.notes.forEach((x, k) => { a.near(x.s0, sub.notes[k].s0, 1e-9, 'backwards twice = the subject'); a.near(x.midi, sub.notes[k].midi, 1e-12); });
+  a.ok(transformSubject(sub, { retro: false, scale: 1, axis: 5 }) === sub, 'nothing to do → the same subject');
+  a.near(transformSubject(sub, { retro: false, scale: 2, axis: 0 }).notes[2].midi, first + 2 * (sub.notes[2].midi - first), 1e-12, 'intervals doubled');
+  // the bake: voice 2 (I) sounds the mirrored pitch where voice 1 (P) sounds the subject / 베이킹에서 확인
+  const bake = getTempoBake(doc);
+  const at = (i, tau) => readCurve(bake.voices[i].midi, invertS(bake.voices[i].track, tau));
+  const mid = 0.5 * (sub.notes[3].s0 + sub.notes[3].s1) + 0.1;
+  a.near(at(0, mid), sub.notes[3].midi, 1e-6, 'P');
+  a.near(at(1, mid), 2 * first - sub.notes[3].midi, 1e-6, 'I');
+  a.near(at(2, mid), subjectMidiAt(back, mid), 1e-6, 'R');
+  a.ok(bake.voices[1].loopStarts.length === bake.voices[0].loopStarts.length || Math.abs(bake.voices[1].loopStarts.length - bake.voices[0].loopStarts.length) <= 1, 'loop starts untouched');
+  const gl = StudioRegistry.generateVoices(TEMPO_ID, doc);
+  a.ok(gl.length > 4 && gl.every((v) => v.customPoints.length >= 2), 'mirror canon bakes to Glissando voices');
+  // tape: twice as fast = an octave higher; a transposition curve / 테이프 · 조옮김 곡선
+  const plain = normalizeTempoDoc({ ...TEMPO_PRESETS.stagger(), voices: [{ tempo: { mode: 'const', ratio: 2 } }] });
+  const tape = normalizeTempoDoc({ ...plain, voices: [{ ...plain.voices[0], pitch: { tape: 1 } }] });
+  const up = normalizeTempoDoc({ ...plain, voices: [{ ...plain.voices[0], pitch: { on: true, lo: 0, hi: 12, curve: createTempoCurve('expo', { expMode: 'exp', expK: 0.0001 }) } }] });
+  const b0 = getTempoBake(plain).voices[0].midi.slice();
+  const b1 = getTempoBake(tape).voices[0].midi;
+  const b2 = getTempoBake(up).voices[0].midi;
+  const j = Math.round(0.37 * (b0.length - 1));
+  a.near(b1[j] - b0[j], 12, 1e-4, 'tape at rate 2 = +12');
+  a.near(b2[j] - b0[j], 12 * 0.37, 0.05, 'transposition curve, 37 % of the way');
+  a.ok(tempoSignature(tape, resolveSubject(tape).sub) !== tempoSignature(plain, resolveSubject(plain).sub), 'pitch function is part of the bake signature');
+  a.ok(!('pitch' in plain.voices[0]) && !('subj' in plain.voices[0]) && !('meet' in plain) && !('voiceSet' in plain) && !('fn' in plain.subject), 'an older document gets no new fields');
+  // function subject / 함수 주제
+  const fd = normalizeTempoDoc(TEMPO_PRESETS.sweep());
+  const fs = resolveSubject(fd).sub;
+  a.ok(fs.kind === 'curve' && Math.abs(fs.L - 4) < 1e-12 && fs.pts.every((q) => q.midi >= 57 - 1e-9 && q.midi <= 69 + 1e-9), 'continuous function subject inside its pitch range');
+  const stepped = buildSubjectFromFunction({ ...fd.subject.fn, steps: 8 }, 120);
+  a.ok(stepped.kind === 'notes' && stepped.notes.length === 8 && stepped.attacks.length === 8 && stepped.notes.every((x) => Number.isInteger(x.midi)), 'eight notes on semitones');
+  a.near(stepped.notes[7].s1, 4, 1e-12, 'notes fill the loop');
+  a.ok(buildSubjectFromFunction({ ...fd.subject.fn, steps: 8, snap: false }, 120).notes.some((x) => !Number.isInteger(x.midi)), 'snap off keeps the function values');
+  a.ok(getTempoBake(fd).voices.every((bv) => bv.has), 'function subject plays');
 }, { group: 'studio' });

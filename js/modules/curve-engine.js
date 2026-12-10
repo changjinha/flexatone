@@ -27,9 +27,10 @@ import {
   createLinearSplinePoints,
 } from '../core/math-utils.js';
 import { normToFreq, freqToMidi } from '../core/units.js';
-import { compileFormula } from '../core/formula.js';
+import { compileFormula, syncFormulaVars, sameFormulaVarNames, detectFormulaVars, CURVE_COORDS } from '../core/formula.js';
 import { t } from '../core/i18n.js';
 import { clipFullSpan } from '../core/line-clip.js';
+import { applyCurveOps, hasCurveOps, evalLineTable, LINE_FITS } from '../core/curve-ops.js';
 import {
   ENGINE_IDS,
   MORPH_MODES,
@@ -74,6 +75,7 @@ export const ENGINE_DEFS = Object.freeze(
     ['trig', 'formula', false, 'g ∈ {sin, cos, tan, asin, acos, atan},  x = x₀ + (x₁ − x₀)t,  y = (g(x) − g(x₀))/(g(x₁) − g(x₀))'],
     ['formula', 'formula', false, 'f(t; a, b, c …) — your own expression, optionally normalized to f(0)=0, f(1)=1'],
     ['flow', 'formula', false, 'Poiseuille 1−(1−t)ⁿ · Blasius f′(ηt) · Rankine t/a | a/t · Stokes −e^(−η)cos(η−φ)  (each normalized to end at 1)'],
+    ['line', 'formula', false, 'L(t) — a pitch line of a studio, scaled to 0 → 1 (first pitch = 0, last = 1) or to its own range'],
   ].map(([id, kind, fittable, formula]) =>
     Object.freeze({
       id,
@@ -221,6 +223,16 @@ export const PARAM_SCHEMAS = Object.freeze({
     range('flowPhase', -60, 60, 1, { softMin: -60, softMax: 60, showWhen: ['stokes'] }),
     range('flowWaveK', 0.3, 3, 0.01, { showWhen: ['stokes'] }),
     range('flowDamp', 0.3, 3, 0.01, { showWhen: ['stokes'] }),
+  ],
+  line: [
+    { key: 'lineRef', type: 'line', labelKey: 'param.lineRef' },
+    {
+      key: 'lineFit',
+      type: 'select',
+      labelKey: 'param.lineFit',
+      options: LINE_FITS.map((f) => ({ value: f, labelKey: `lineFit.${f}` })),
+      default: 'ends',
+    },
   ],
 });
 
@@ -430,6 +442,26 @@ export function compileCurveFormula(p) {
 }
 
 /**
+ * Type a formula into a curve object: every new letter becomes a variable with a slider (value 1, −2 … 2);
+ * `prune` (Enter / leaving the box) drops the ones no longer used. / 수식 입력: 새 글자 → 변수, prune은 안 쓰는 변수 제거
+ */
+export function setCurveFormulaExpr(o, text) {
+  o.formulaExpr = String(text ?? '');
+  o.formulaVars = syncFormulaVars(o.formulaVars, o.formulaExpr, { typing: true });
+}
+/** Drop the variables the formula no longer uses; false when nothing changed. / 안 쓰는 변수 제거 */
+export function pruneCurveFormulaVars(o) {
+  const next = syncFormulaVars(o.formulaVars, o.formulaExpr, { prune: true });
+  if (sameFormulaVarNames(next, o.formulaVars)) return false;
+  o.formulaVars = next;
+  return true;
+}
+/** The formula uses variables the list does not have yet, or keeps ones it no longer uses. / 목록이 수식과 다름 */
+export function curveFormulaVarsStale(o) {
+  return !sameFormulaVarNames(syncFormulaVars(o?.formulaVars, o?.formulaExpr, { prune: true }), o?.formulaVars);
+}
+
+/**
  * 14. User formula f(t; a, b, c …). Normalized mode maps f(0) → 0 and f(1) → 1 (skipped
  * when f(0) = f(1)); invalid formulas fall back to y = t. / 사용자 수식 엔진
  */
@@ -550,6 +582,11 @@ function evalFlow(tt, p) {
   return clamp((g(tt) - g(0)) / den, -Y_LIMIT, Y_LIMIT);
 }
 
+/** 16. Line: a stored pitch line of a studio (core/curve-ops.js); no line yet = straight. / 저장된 선 */
+function evalLine(tt, p) {
+  return clamp(evalLineTable(p?.lineY, tt, p?.lineFit === 'range' ? 'range' : 'ends'), -Y_LIMIT, Y_LIMIT);
+}
+
 /** id → (t, params) => y for every non-composite engine. / 단일 엔진 평가 함수 표 */
 export const ENGINE_EVALUATORS = Object.freeze({
   harmonic: evalHarmonic,
@@ -566,6 +603,7 @@ export const ENGINE_EVALUATORS = Object.freeze({
   trig: evalTrig,
   formula: evalFormula,
   flow: evalFlow,
+  line: evalLine,
 });
 
 /**
@@ -677,7 +715,7 @@ function evalHarmonicBeyond(tt, p) {
  */
 function evalCurveBeyond(obj, u, opts) {
   const raw = !!opts.raw;
-  if (obj.clip?.ext !== 'tangent') {
+  if (obj.clip?.ext !== 'tangent' && !hasCurveOps(obj)) {
     const te = !raw && obj.reverse ? 1 - u : u;
     let y = NaN;
     if (obj.engine === 'harmonic') y = evalHarmonicBeyond(te, obj);
@@ -693,10 +731,15 @@ function evalCurveBeyond(obj, u, opts) {
   return clamp(yE + slope * (u - edge), -Y_LIMIT, Y_LIMIT);
 }
 
+/** The engine alone (no reverse / inverse, no operators, no regions). / 엔진만의 값 */
+const evalBase = (obj, x) => (obj.engine === 'morph' ? evalMorph(x, obj) : evalSingleEngine(obj.engine, x, obj));
+/** A plain engine with default parameters — the time map of the "warp" operator. / 기본 파라미터 엔진 */
+const defaultEngineAt = (id, x) => evalSingleEngine(id, x, D);
+
 function evalCurveInside(obj, tc, opts) {
   const raw = !!opts.raw;
   const te = !raw && obj.reverse ? 1 - tc : tc;
-  let y = obj.engine === 'morph' ? evalMorph(te, obj) : evalSingleEngine(obj.engine, te, obj);
+  let y = obj.ops && hasCurveOps(obj) ? applyCurveOps(obj.ops, (x) => evalBase(obj, x), te, defaultEngineAt) : evalBase(obj, te);
   if (!Number.isFinite(y)) y = te;
   if (!raw && obj.inverse) y = 1 - y;
   if (!raw && opts.regions !== false && Array.isArray(obj.regions) && obj.regions.length) y = applyRegionsY(obj, tc, y);
@@ -1348,6 +1391,34 @@ registerSelfCheck('New engines: Exp/Log inverse pair, Trig, user formula with va
   a.near(evaluateCurveObjectY({ ...fo, formulaNorm: true }, 0.5), 0.25, 1e-12, 'normalized formula');
   a.near(evaluateCurveObjectY({ ...fo, formulaExpr: 'sin(' }, 0.3), 0.3, 1e-12, 'bad formula → identity');
   a.near(evaluateCurveObjectY({ ...fo, formulaExpr: '2ab t', formulaNorm: false }, 0.5), 2 * 3 * 1 * 0.5, 1e-12, 'implicit products');
+}, { group: 'engine' });
+
+registerSelfCheck('User formula: variables found in the text get sliders, unused ones go on commit', (a) => {
+  a.equal(detectFormulaVars('a*sin(2*pi*b*t) + c*t^2').join(','), 'a,b,c', 'letters in order of appearance; sin, pi, t skipped');
+  a.equal(detectFormulaVars('2ab t + e^k').join(','), 'a,b,k', 'a word of letters = product of letters; e is the constant');
+  a.equal(detectFormulaVars(['a*(y-x)', 'x*(b-z)', 'c*z*t'], ['x', 'y', 'z', 't']).join(','), 'a,b,c', 'other coordinates (Chaos)');
+  a.equal(detectFormulaVars('sin + q', CURVE_COORDS).join(','), 'q', 'a function name without brackets is no variable');
+  const o = { ...createDefaultCurveConfig('formula'), formulaVars: [] };
+  setCurveFormulaExpr(o, 'a*t + k');
+  a.equal(o.formulaVars.map((v) => v.name).join(','), 'a,k', 'typing adds a variable per new letter');
+  o.formulaVars[0].value = 0.25;
+  o.formulaVars[1].value = 1.5;
+  setCurveFormulaExpr(o, 'a*t');
+  a.equal(o.formulaVars.length, 2, 'while typing, a deleted letter with a value you set keeps its variable');
+  a.ok(curveFormulaVarsStale(o) && pruneCurveFormulaVars(o) && o.formulaVars.length === 1 && o.formulaVars[0].value === 0.25, 'commit drops the unused one and keeps the value of the rest');
+  a.ok(!pruneCurveFormulaVars(o), 'nothing to drop → no change');
+  for (const step of ['a*t + s', 'a*t + si', 'a*t + sin', 'a*t + sin(']) setCurveFormulaExpr(o, step);
+  a.equal(o.formulaVars.map((v) => v.name).join(','), 'a', 'typing "sin" letter by letter makes no s / i sliders');
+  setCurveFormulaExpr(o, 'a*t + p');
+  a.equal(o.formulaVars.length, 1, '"p" at the end waits (it may become pi / pow)');
+  setCurveFormulaExpr(o, 'a*t + p*t');
+  a.equal(o.formulaVars.map((v) => v.name).join(','), 'a,p', '…and is a variable once the word is done');
+  setCurveFormulaExpr(o, 'a*t + q');
+  a.equal(o.formulaVars.map((v) => v.name).join(','), 'a,q', 'an unused variable still at its defaults goes at once');
+  setCurveFormulaExpr(o, 'a*t + c');
+  a.ok(pruneCurveFormulaVars(o) && o.formulaVars.map((v) => v.name).join(',') === 'a,c', 'commit adds the word that waited');
+  a.ok(compileCurveFormula(o).ok, 'compiles with the found variables');
+  a.ok(compileFormula('a*x + b*y', ['a', 'b'], ['x', 'y']).ok && compileFormula('a*x + b*y', ['a', 'b'], ['x', 'y']).fn([1, 2, 3, 4]) === 1 * 3 + 2 * 4, 'scope = [coords…, vars…]');
 }, { group: 'engine' });
 
 registerSelfCheck('Regions: partial override, mix, ramps and edge analysis', (a) => {

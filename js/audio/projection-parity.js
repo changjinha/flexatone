@@ -5,7 +5,7 @@
  * 계층 3 (audio): 투영(그림)이 실제 소리와 같은지 대조하는 자가진단.
  */
 
-import { appState, registerSelfCheck } from '../core/state.js';
+import { appState, registerSelfCheck, createDefaultVoice } from '../core/state.js';
 import { freqToMidi } from '../core/units.js';
 import { splitRates } from '../core/tempo.js';
 import { applyTempoToVoices } from '../modules/tempo-manager.js';
@@ -30,8 +30,19 @@ function measuredMidi(buf, t0, sec) {
 }
 
 registerSelfCheck('Projection ↔ audio: Glissando path = rendered pitch (document time map)', async (a) => {
-  const voices = appState.voices.filter((v) => !v.muted && v.duration > 0.2).slice(0, 1);
-  a.ok(voices.length === 1, 'a voice to compare');
+  const own = appState.voices.filter((v) => !v.muted && v.duration > 0.2).slice(0, 1);
+  a.ok(own.length === 1, 'a voice to compare');
+  // The pitch is read by zero crossings, so the voice is rendered with its own trajectory but as a plain sine at a
+  // flat level: with the document's timbre (a sample, rich partials, a gain that starts at 0, tremolo) the reading
+  // is not the pitch, and the check failed on loaded projects (0.58.0 … 0.71.0) though the path was right.
+  // 음고를 영점 교차로 읽으므로 궤적은 그대로 두고 음색만 평평한 사인으로 렌더 — 문서의 음색(샘플·배음·0에서 시작하는 게인·트레몰로)으로는
+  // 읽은 값이 음고가 아니어서, 경로가 맞아도 불러온 프로젝트에서 실패했음.
+  const plain = createDefaultVoice(0);
+  const voices = own.map((v) => ({
+    ...v,
+    ...Object.fromEntries(['baseGain', 'gainUnit', 'dbTaper', 'dbMin', 'timbreMode', 'timbreFunc', 'timbreSample', 'gainMode', 'gainPoints', 'gainEngineObj', 'tremolo', 'adsr', 'solo'].filter((k) => k in plain).map((k) => [k, plain[k]])),
+    timbre: { ...plain.timbre, sine: 1, tri: 0, saw: 0, sqr: 0, rich: 0 },
+  }));
   const base = projectStudio('glissando', null).find((p) => p.key === voices[0].id);
   a.ok(base, 'glissando projects its voice');
   // Document time map of the Manager: the `doc` part of splitRates() is rendered into the document (pitch kept); whatever

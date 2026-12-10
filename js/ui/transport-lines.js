@@ -11,7 +11,13 @@
  */
 
 export const CUE_COLOR = '#fbbf24';
-export const PLAYHEAD_COLOR = '#f8fafc';
+export const PLAYHEAD_COLOR = '#f5f6f8';
+
+// While a video is recorded only the playhead shows: the cue marker is hidden (ui/studio-video.js).
+// 동영상을 녹화하는 동안은 플레이헤드만 보이도록 큐 표시를 숨김
+let cueHidden = false;
+export function setCueHidden(on) { cueHidden = !!on; }
+export function isCueHidden() { return cueHidden; }
 
 function cap(ctx, x, top, half, height, color) {
   ctx.fillStyle = color;
@@ -28,7 +34,7 @@ function cap(ctx, x, top, half, height, color) {
  * 큐 표시 (플롯 범위 밖이면 그리지 않음).
  */
 export function drawCueLine(ctx, x, top, bottom, { left = -Infinity, right = Infinity } = {}) {
-  if (!Number.isFinite(x) || x < left - 0.5 || x > right + 0.5) return;
+  if (cueHidden || !Number.isFinite(x) || x < left - 0.5 || x > right + 0.5) return;
   ctx.save();
   ctx.setLineDash([]);
   ctx.globalAlpha = 1;
@@ -48,7 +54,7 @@ export function drawPlayheadLine(ctx, x, top, bottom, { left = -Infinity, right 
   ctx.save();
   ctx.setLineDash([]);
   ctx.globalAlpha = 1;
-  ctx.strokeStyle = 'rgba(2,6,23,0.55)';
+  ctx.strokeStyle = 'rgba(11,13,17,0.55)';
   ctx.lineWidth = 3.5;
   ctx.beginPath();
   ctx.moveTo(x, top);

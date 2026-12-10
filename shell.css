@@ -1,0 +1,501 @@
+/* ==========================================================================
+   Flexatone — shell.css
+   Design tokens + the app shell (top bar, studio rail, popovers). Loaded after styles.css.
+   디자인 토큰 + 앱 셸(상단 바, 스튜디오 레일, 팝오버). styles.css 뒤에 로드.
+
+   Rules of the shell / 셸의 규칙
+     - Chrome is neutral; hue belongs to voices / tracks (data) and to ONE accent (selection, primary action).
+       틀은 무채색. 색은 보이스·트랙(데이터)과 강조색 하나(선택·주 동작)에만.
+     - One top bar (44 px). Everything that is not transport / project / export lives in a menu.
+       상단 바 한 줄(44 px). 재생·프로젝트·내보내기 외에는 메뉴 안.
+     - Fixed places: rail (where), monitor (what), toolboxes (properties). 자리 고정.
+   Tokens are RGB triplets so Tailwind opacity modifiers keep working: rgb(var(--n-900) / .9).
+   The Tailwind palette (index.html) maps slate → --n-*, sky / indigo / violet / emerald … → --a-*.
+   토큰은 RGB 세 값 — Tailwind 투명도 수식어와 함께 쓰기 위함. index.html의 Tailwind 팔레트가 이 토큰을 가리킴.
+   ========================================================================== */
+
+/* Icons: the emoji code points the UI uses as icons draw as monochrome line glyphs in the text colour
+   (tools/build-icon-font.py). 아이콘: UI가 아이콘으로 쓰는 이모지 코드포인트를 글자색 단색 선으로 그림. */
+@font-face {
+  font-family: 'Flexatone Icons'; src: url('fonts/flexatone-icons.ttf') format('truetype'); font-display: block;
+  unicode-range: U+270B, U+1F310, U+1F39A, U+1F3AC, U+1F3AF, U+1F3B2, U+1F3B9, U+1F441, U+1F465, U+1F4C8, U+1F4CC, U+1F4CD, U+1F4D0, U+1F4F7, U+1F4F8, U+1F50A, U+1F512, U+1F513, U+1F517, U+1F58C, U+1F9F2;
+}
+
+:root {
+  /* neutrals, dark to light / 무채색 (어두운 → 밝은) */
+  --n-950: 11 13 17;
+  --n-900: 18 21 27;
+  --n-800: 30 35 43;
+  --n-700: 47 54 65;
+  --n-600: 74 83 97;
+  --n-500: 107 116 130;
+  --n-400: 147 155 168;
+  --n-300: 185 192 202;
+  --n-200: 214 218 225;
+  --n-100: 233 236 240;
+  --n-50: 245 246 248;
+  /* the accent (cobalt) / 강조색 */
+  --a-950: 14 20 41;
+  --a-900: 26 38 71;
+  --a-800: 38 59 133;
+  --a-700: 51 80 179;
+  --a-600: 63 98 214;
+  --a-500: 91 127 240;
+  --a-400: 124 157 255;
+  --a-300: 169 191 255;
+  --a-200: 207 219 255;
+  --a-100: 228 235 255;
+  --a-50: 242 245 255;
+
+  --fx-font: 'Flexatone Icons', 'IBM Plex Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', system-ui, sans-serif;
+  --fx-mono: 'Flexatone Icons', 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --fx-top-h: 44px;
+  --fx-rail-w: 176px;
+  --fx-radius: 3px;
+
+  /* older variables of styles.css now follow the tokens / styles.css의 기존 변수는 토큰을 따름 */
+  --fx-white: 255 255 255; /* "white" of the theme: text on strong fills / 테마의 흰색 */
+  /* meaning colours (warning, danger, record) as tokens so the light theme can mirror them / 의미 색 */
+  --amber-50: 255 251 235; --amber-100: 254 243 199; --amber-200: 253 230 138; --amber-300: 252 211 77; --amber-400: 251 191 36; --amber-500: 245 158 11; --amber-600: 217 119 6; --amber-700: 180 83 9; --amber-800: 146 64 14; --amber-900: 120 53 15; --amber-950: 69 26 3;
+  --rose-50: 255 241 242; --rose-100: 255 228 230; --rose-200: 254 205 211; --rose-300: 253 164 175; --rose-400: 251 113 133; --rose-500: 244 63 94; --rose-600: 225 29 72; --rose-700: 190 18 60; --rose-800: 159 18 57; --rose-900: 136 19 55; --rose-950: 76 5 25;
+  --pink-50: 253 242 248; --pink-100: 252 231 243; --pink-200: 251 207 232; --pink-300: 249 168 212; --pink-400: 244 114 182; --pink-500: 236 72 153; --pink-600: 219 39 119; --pink-700: 190 24 93; --pink-800: 157 23 77; --pink-900: 131 24 67; --pink-950: 80 7 36;
+  --fx-bg: rgb(var(--n-950));
+  --fx-surface: rgb(var(--n-900));
+  --fx-border: rgb(var(--n-800));
+  --fx-thumb: rgb(var(--n-700));
+  --fx-thumb-hover: rgb(var(--n-600));
+  --fx-text: rgb(var(--n-100));
+  --fx-accent: rgb(var(--a-400));
+  --fx-emerald: rgb(var(--a-400));
+  --fx-violet: rgb(var(--a-400));
+  --fx-cyan: rgb(var(--a-400));
+}
+
+body { font-family: var(--fx-font); }
+.font-mono, .mgr-mono, input[type="number"] { font-family: var(--fx-mono); }
+
+/* Smallest text is 11 px / 가장 작은 글자 11 px */
+[class*="text-[8px]"], [class*="text-[9px]"], [class*="text-[9.5px]"], [class*="text-[10px]"], [class*="text-[10.5px]"] { font-size: 11px; }
+
+:focus-visible { outline: 2px solid rgb(var(--a-400)); outline-offset: 1px; }
+
+/* --------------------------------------------------------------------------
+   Top bar / 상단 바
+   -------------------------------------------------------------------------- */
+#appHeader.fx-top {
+  position: sticky; top: 0; z-index: 30;
+  background: rgb(var(--n-900)); border-bottom: 1px solid rgb(var(--n-800));
+}
+.fx-top-row { display: flex; align-items: center; gap: 12px; min-height: var(--fx-top-h); padding: 0 12px; }
+.fx-brand { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: rgb(var(--n-50)); margin: 0 4px 0 0; }
+.fx-top-group { display: flex; align-items: center; gap: 4px; }
+.fx-top-right { margin-left: auto; }
+.fx-top-sep { width: 1px; height: 18px; background: rgb(var(--n-800)); margin: 0 4px; }
+
+.fx-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px;
+  border: 1px solid rgb(var(--n-700)); border-radius: var(--fx-radius); background: transparent;
+  color: rgb(var(--n-200)); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer;
+}
+.fx-btn:hover:not(:disabled) { background: rgb(var(--n-800)); color: rgb(var(--n-50)); }
+.fx-btn:disabled { opacity: .4; cursor: not-allowed; }
+.fx-btn.is-quiet { border-color: transparent; }
+.fx-btn.is-primary { background: rgb(var(--a-600)); border-color: rgb(var(--a-600)); color: rgb(var(--fx-white)); }
+.fx-btn.is-primary:hover:not(:disabled) { background: rgb(var(--a-500)); border-color: rgb(var(--a-500)); }
+.fx-btn.is-strong { background: rgb(var(--n-100)); border-color: rgb(var(--n-100)); color: rgb(var(--n-950)); }
+.fx-btn.is-strong:hover:not(:disabled) { background: rgb(var(--fx-white)); color: rgb(var(--n-950)); }
+.fx-btn[aria-pressed="true"], .fx-btn[aria-expanded="true"], .fx-btn.fx-toggle.is-active {
+  background: rgb(var(--a-900)); border-color: rgb(var(--a-500)); color: rgb(var(--a-200));
+}
+.fx-btn.is-icon { width: 28px; padding: 0; justify-content: center; }
+.fx-btn .fx-mono, .fx-mono { font-family: var(--fx-mono); font-variant-numeric: tabular-nums; }
+.fx-caret { font-size: 9px; opacity: .7; }
+
+.fx-toggle.is-active { background-color: rgb(var(--a-900)); border-color: rgb(var(--a-500)); color: rgb(var(--a-200)); }
+
+#lblProjectFile.fx-file { margin: 0; border: 0; background: transparent; color: rgb(var(--n-400)); font-family: var(--fx-font); font-size: 12px; padding: 0; max-width: 260px; }
+
+/* Buttons other modules add to the header (Keys, MIDI, Sends) sit in the ⋯ menu / 다른 모듈이 넣는 버튼은 ⋯ 메뉴 안 */
+.fx-menu .fx-sends-btn, .fx-menu #btnShortcuts, .fx-menu .fx-btn, .fx-menu #btnManager {
+  display: flex; align-items: center; gap: 6px; width: 100%; height: 28px; padding: 0 8px; margin: 0;
+  border: 0; border-radius: var(--fx-radius); background: transparent; color: rgb(var(--n-200));
+  font-size: 12px; font-weight: 500; text-align: left; box-shadow: none;
+}
+.fx-menu .fx-sends-btn:hover, .fx-menu #btnShortcuts:hover, .fx-menu .fx-btn:hover:not(:disabled) { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); }
+.fx-menu .fx-sends-btn[aria-pressed="true"], .fx-menu .fx-btn[aria-pressed="true"] { background: rgb(var(--a-900)); color: rgb(var(--a-200)); }
+
+.mgr-badge { background: rgb(var(--a-400)); color: rgb(var(--a-950)); border-radius: 2px; }
+
+/* Segmented control / 구획 버튼 */
+.fx-seg { display: inline-flex; border: 1px solid rgb(var(--n-700)); border-radius: var(--fx-radius); overflow: hidden; }
+.fx-seg > button { height: 26px; padding: 0 9px; border: 0; background: transparent; color: rgb(var(--n-400)); font-size: 12px; cursor: pointer; }
+.fx-seg > button + button { border-left: 1px solid rgb(var(--n-700)); }
+.fx-seg > button:hover { color: rgb(var(--fx-white)); }
+.fx-seg > button[aria-pressed="true"] { background: rgb(var(--n-100)); color: rgb(var(--n-950)); font-weight: 600; }
+
+/* Popover menus / 팝오버 메뉴 */
+.fx-pop-wrap { position: relative; }
+.fx-menu {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 50; min-width: 200px;
+  display: flex; flex-direction: column; gap: 1px; padding: 6px;
+  background: rgb(var(--n-900)); border: 1px solid rgb(var(--n-700)); border-radius: 4px; box-shadow: 0 12px 32px rgb(0 0 0 / .5);
+}
+.fx-menu.hidden { display: none; }
+/* Settings window: a popup in the middle of the screen, topics on the left (js/ui/settings-window.js)
+   설정 창: 화면 가운데 팝업, 왼쪽에 주제 목록 */
+.fx-set-backdrop { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgb(0 0 0 / .5); }
+.fx-set-backdrop.hidden { display: none; }
+.fx-set-dialog {
+  display: flex; flex-direction: column; width: min(760px, 100%); height: min(600px, 100%);
+  background: rgb(var(--n-900)); border: 1px solid rgb(var(--n-700)); border-radius: 6px; box-shadow: 0 20px 60px rgb(0 0 0 / .55); overflow: hidden;
+}
+.fx-set-dialog .fx-set-head { flex: none; padding: 10px 12px 8px 16px; border-bottom: 1px solid rgb(var(--n-800)); font-size: 14px; }
+.fx-set-main { flex: 1 1 auto; min-height: 0; display: flex; }
+.fx-set-nav { flex: none; width: 168px; display: flex; flex-direction: column; gap: 2px; padding: 8px; border-right: 1px solid rgb(var(--n-800)); overflow-y: auto; }
+.fx-set-nav > button { text-align: left; height: 32px; padding: 0 10px; border-radius: var(--fx-radius); font-size: 12.5px; color: rgb(var(--n-300)); }
+.fx-set-nav > button:hover { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); }
+.fx-set-nav > button[aria-selected="true"] { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); font-weight: 600; box-shadow: inset 2px 0 0 rgb(var(--a-400)); }
+.fx-set-body { flex: 1 1 auto; min-width: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; padding: 10px 14px 14px; }
+.fx-set-title { padding: 2px 8px 6px; font-size: 15px; font-weight: 600; color: rgb(var(--n-100)); }
+.fx-set-body input:disabled { opacity: .4; }
+@media (max-width: 560px) {
+  .fx-set-main { flex-direction: column; }
+  .fx-set-nav { width: auto; flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid rgb(var(--n-800)); }
+  .fx-set-nav > button { height: 28px; }
+}
+.fx-set-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 8px 4px; font-size: 13px; font-weight: 600; color: rgb(var(--n-100)); }
+.fx-set-x { width: 24px; height: 24px; border-radius: var(--fx-radius); color: rgb(var(--n-400)); font-size: 16px; line-height: 1; }
+.fx-set-x:hover { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); }
+.fx-settings .fx-menu-row { min-height: 30px; }
+.fx-set-check { justify-content: flex-start !important; cursor: pointer; }
+.fx-set-check input { accent-color: rgb(var(--a-400)); }
+.fx-set-actions { display: flex; gap: 6px; padding: 2px 8px; }
+.fx-set-color { display: inline-flex; align-items: center; gap: 4px; }
+.fx-set-color input[type="color"] { width: 36px; height: 22px; padding: 0 2px; border: 1px solid rgb(var(--n-600)); border-radius: var(--fx-radius); background: transparent; cursor: pointer; }
+.fx-set-color code { min-width: 58px; font: 11px var(--fx-mono); color: rgb(var(--n-400)); }
+.fx-set-color .fx-set-undo { width: 20px; height: 20px; border-radius: var(--fx-radius); color: rgb(var(--n-400)); font-size: 12px; line-height: 1; }
+.fx-set-color .fx-set-undo:hover { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); }
+.fx-set-color .fx-set-undo[disabled] { visibility: hidden; }
+.fx-set-anchor { display: inline-flex; align-items: center; gap: 6px; }
+.fx-set-anchor input[type="range"] { width: 110px; accent-color: rgb(var(--a-400)); }
+.fx-set-anchor input[type="number"] { width: 52px; height: 24px; background: transparent; border: 1px solid rgb(var(--n-700)); border-radius: var(--fx-radius); text-align: center; font-size: 11px; color: rgb(var(--n-100)); }
+.fx-set-note { margin: 6px 8px 2px; font-size: 11px; color: rgb(var(--n-500)); }
+.fx-menu-h { padding: 6px 8px 2px; font-size: 11px; color: rgb(var(--n-500)); }
+.fx-menu-line { height: 1px; background: rgb(var(--n-800)); margin: 5px 0; }
+.fx-menu-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 2px 8px; font-size: 12px; color: rgb(var(--n-300)); }
+.fx-menu-row .fx-zoom { display: inline-flex; align-items: center; border: 1px solid rgb(var(--n-700)); border-radius: var(--fx-radius); }
+.fx-menu-row .fx-zoom button { width: 24px; height: 24px; color: rgb(var(--n-300)); }
+.fx-menu-row .fx-zoom input { width: 44px; background: transparent; text-align: center; font-size: 11px; color: rgb(var(--n-100)); }
+
+/* Loudness Manager strip: folded behind the Output button / 라우드니스 매니저: 출력 버튼 뒤로 접힘 */
+#outputPop { border-top: 1px solid rgb(var(--n-800)); padding: 8px 12px; background: rgb(var(--n-950)); }
+#outputPop.hidden { display: none; }
+#outputPop #outputStrip { margin: 0; max-width: none; }
+
+/* --------------------------------------------------------------------------
+   Body: studio rail + workspace / 본문: 스튜디오 레일 + 작업 영역
+   -------------------------------------------------------------------------- */
+#shellBody { flex: 1 1 auto; display: flex; align-items: flex-start; min-width: 0; }
+#shellBody > main { min-width: 0; }
+#studioTabs.fx-rail {
+  position: sticky; top: var(--fx-top-h); flex: 0 0 var(--fx-rail-w); width: var(--fx-rail-w);
+  height: calc(100vh / var(--fx-ui-zoom, 1) - var(--fx-top-h)); overflow-y: auto;
+  display: flex; flex-direction: column; padding: 8px 0 16px;
+  background: rgb(var(--n-900)); border-right: 1px solid rgb(var(--n-800));
+}
+.fx-rail-h { margin: 10px 12px 3px; font-size: 11px; font-weight: 500; color: rgb(var(--n-500)); }
+.fx-rail .studio-tab {
+  display: grid; grid-template-columns: 22px 1fr; column-gap: 8px; align-items: center;
+  width: 100%; padding: 6px 12px; border: 0; border-radius: 0; background: transparent;
+  color: rgb(var(--n-300)); font-size: 12px; font-weight: 400; text-align: left; cursor: pointer;
+}
+.fx-rail .studio-tab svg { stroke: rgb(var(--n-500)); }
+/* Only the studios in use are in the rail; the rest are behind “Add studio” (js/ui/shell.js) / 쓰는 스튜디오만 레일에, 나머지는 “스튜디오 추가” 뒤에 */
+.fx-rail .studio-tab[hidden], .fx-rail-addlist[hidden] { display: none; }
+.fx-rail .fx-rail-add { margin-top: 6px; color: rgb(var(--n-400)); }
+.fx-rail .fx-rail-add[aria-expanded="true"] { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); }
+.fx-rail-addlist { display: flex; flex-direction: column; padding: 0 0 8px; background: rgb(var(--n-950) / 0.45); border-bottom: 1px solid rgb(var(--n-800)); }
+.fx-rail-addlist .fx-rail-h { margin: 9px 12px 2px; padding-top: 7px; border-top: 1px solid rgb(var(--n-800)); }
+.fx-rail-addlist .fx-rail-h:first-child { border-top: 0; padding-top: 0; }
+/* a studio that is already in the rail: choosing it adds one more instance / 이미 레일에 있는 스튜디오: 고르면 인스턴스 하나 더 */
+.fx-rail-addlist .studio-tab { grid-template-columns: 22px 1fr auto; }
+.fx-rail-addlist .studio-tab.is-shown::after { content: '+1'; font-size: 10px; color: rgb(var(--n-500)); }
+/* one rail entry per instance when a studio has several; "Delete studio" list / 인스턴스마다 레일 항목 하나; “스튜디오 삭제” 목록 */
+.fx-rail .studio-tab.fx-rail-inst > span, .fx-rail-dellist .studio-tab > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-rail .fx-rail-del { margin-top: 0; }
+.fx-rail-dellist .studio-tab.is-armed { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); box-shadow: inset 2px 0 0 rgb(var(--n-400)); }
+.fx-rail-dellist .studio-tab.is-armed::after { content: '?'; font-size: 11px; color: rgb(var(--n-400)); }
+.fx-rail-dellist .studio-tab[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.fx-rail-renlist .fx-rail-rename { flex: 1 1 auto; min-width: 0; font: inherit; color: rgb(var(--fx-white)); background: rgb(var(--n-900)); border: 1px solid rgb(var(--n-500)); border-radius: 4px; padding: 1px 4px; outline: none; }
+.fx-rail-renlist .fx-rail-rename:focus { border-color: rgb(var(--n-300)); }
+.fx-rail .studio-tab:hover { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); }
+.fx-rail .studio-tab.is-active { background: rgb(var(--n-950)); color: rgb(var(--fx-white)); font-weight: 600; box-shadow: inset 2px 0 0 rgb(var(--a-400)); }
+.fx-rail .studio-tab.is-active svg { stroke: rgb(var(--a-400)); }
+.fx-rail .studio-tab .fx-inst-badge {
+  grid-column: 2; margin: 2px 0 0; padding: 0; border: 0; background: transparent;
+  font-size: 11px; font-weight: 400; color: rgb(var(--n-500)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* Stage (Manager) entry of the rail: the other screen, below the studios / 레일의 무대(매니저) 항목 */
+.fx-rail-stage { margin-top: 14px; padding-top: 10px; border-top: 1px solid rgb(var(--n-800)); }
+.fx-rail .fx-rail-mgr[aria-pressed="true"] { background: rgb(var(--n-950)); color: rgb(var(--fx-white)); font-weight: 600; box-shadow: inset 2px 0 0 rgb(var(--a-400)); }
+.fx-rail .fx-rail-mgr[aria-pressed="true"] svg { stroke: rgb(var(--a-400)); }
+.fx-rail .fx-rail-mgr .mgr-badge { justify-self: end; font-size: 10px; padding: 0 4px; }
+body.mgr-screen .fx-rail .studio-tab.is-active { background: transparent; font-weight: 500; color: rgb(var(--n-200)); box-shadow: inset 2px 0 0 rgb(var(--n-600)); }
+body.mgr-screen .fx-rail .studio-tab.is-active svg { stroke: rgb(var(--n-500)); }
+/* The Loudness Manager strip lives inside the Manager while it is open / 매니저가 열려 있으면 출력 스트립은 매니저 안 */
+body.mgr-open #btnOutputPop, body.mgr-open #outputPop { display: none !important; }
+
+/* Manager as a screen: under the top bar, beside the rail (ui/manager-panel.js sets the two offsets)
+   매니저 화면 모드: 상단 바 아래, 레일 옆 (오프셋은 ui/manager-panel.js가 설정) */
+#managerPanel { background: rgb(var(--n-950)); backdrop-filter: none; border-radius: 6px; box-shadow: 0 16px 40px rgba(0,0,0,.5); }
+#managerPanel[data-size="full"] { top: var(--mgr-top, 45px); left: var(--mgr-left, 176px); right: 0; bottom: 0; width: auto; border: 0; border-radius: 0; box-shadow: none; }
+#managerPanel[data-size="half"] { top: var(--mgr-top, 45px); box-shadow: none; }
+#managerPanel[data-size="full"] .mgr-edge { display: none; }
+#managerPanel[data-size="full"] .mgr-title, #managerPanel[data-size="full"] .mgr-x { display: none; }
+#managerPanel .mgr-grp { display: contents; }
+.mgr-title:hover { color: rgb(var(--fx-white)); }
+
+@media (max-width: 900px) {
+  .fx-rail-stage { display: none; }
+  .fx-rail .fx-rail-mgr[aria-pressed="true"] { box-shadow: inset 0 -2px 0 rgb(var(--a-400)); }
+  .fx-top-row { flex-wrap: wrap; padding: 6px 12px; row-gap: 6px; }
+  #shellBody { flex-direction: column; align-items: stretch; }
+  #studioTabs.fx-rail {
+    position: static; flex: none; width: auto; height: auto; flex-direction: row; overflow-x: auto; padding: 4px 8px;
+    border-right: 0; border-bottom: 1px solid rgb(var(--n-800));
+  }
+  .fx-rail-h { display: none; }
+  .fx-rail-addlist { flex-direction: row; align-items: center; flex: none; padding: 0; border-bottom: 0; }
+  .fx-rail-addlist .fx-rail-h { display: block; margin: 0 4px 0 10px; padding: 0 0 0 10px; border-top: 0; border-left: 1px solid rgb(var(--n-800)); white-space: nowrap; }
+  .fx-rail-addlist .fx-rail-h:first-child { border-left: 0; }
+  .fx-rail .fx-rail-add { margin-top: 0; }
+  .fx-rail .studio-tab { width: auto; flex: none; grid-template-columns: 22px auto; padding: 6px 10px; }
+  .fx-rail .studio-tab.is-active { box-shadow: inset 0 -2px 0 rgb(var(--a-400)); }
+  .fx-menu { right: auto; left: 0; }
+}
+
+/* --------------------------------------------------------------------------
+   View level (js/ui/rack-layout.js setViewLevel): rows marked data-lvl are hidden below their level.
+   표시 단계: data-lvl이 붙은 줄은 그 단계 아래에서 숨김.
+   -------------------------------------------------------------------------- */
+body[data-fx-level="1"] [data-lvl="2"],
+body[data-fx-level="1"] [data-lvl="3"],
+body[data-fx-level="2"] [data-lvl="3"] { display: none !important; }
+
+/* --------------------------------------------------------------------------
+   Light theme (View menu → Theme; js/ui/shell.js, data-fx-theme on <html>): the same scales, mirrored —
+   every pairing of the dark theme keeps its contrast. Canvases keep their own dark ground.
+   밝은 테마: 같은 단계를 뒤집음 — 어두운 테마의 모든 조합이 대비를 유지. 캔버스는 어두운 바탕 그대로.
+   -------------------------------------------------------------------------- */
+:root[data-fx-theme="light"] {
+  color-scheme: light;
+  /* ivory (warm) grounds, near-black ink / 상아색(따뜻한) 바탕, 거의 검정 글씨 */
+  --n-950: 252 249 240; --n-900: 244 240 228; --n-800: 230 225 211; --n-700: 210 204 189; --n-600: 160 154 141; --n-500: 98 96 90;
+  --n-400: 64 63 60; --n-300: 42 42 40; --n-200: 26 26 25; --n-100: 14 14 13; --n-50: 6 6 6;
+  --a-950: 242 245 255; --a-900: 228 235 255; --a-800: 207 219 255; --a-700: 169 191 255; --a-600: 124 157 255; --a-500: 91 127 240;
+  --a-400: 63 98 214; --a-300: 51 80 179; --a-200: 38 59 133; --a-100: 26 38 71; --a-50: 14 20 41;
+  --fx-white: 6 6 6;
+  --amber-50: 69 26 3; --amber-100: 120 53 15; --amber-200: 146 64 14; --amber-300: 180 83 9; --amber-400: 217 119 6; --amber-500: 245 158 11; --amber-600: 251 191 36; --amber-700: 252 211 77; --amber-800: 253 230 138; --amber-900: 254 243 199; --amber-950: 255 251 235;
+  --rose-50: 76 5 25; --rose-100: 136 19 55; --rose-200: 159 18 57; --rose-300: 190 18 60; --rose-400: 225 29 72; --rose-500: 244 63 94; --rose-600: 251 113 133; --rose-700: 253 164 175; --rose-800: 254 205 211; --rose-900: 255 228 230; --rose-950: 255 241 242;
+  --pink-50: 80 7 36; --pink-100: 131 24 67; --pink-200: 157 23 77; --pink-300: 190 24 93; --pink-400: 219 39 119; --pink-500: 236 72 153; --pink-600: 244 114 182; --pink-700: 249 168 212; --pink-800: 251 207 232; --pink-900: 252 231 243; --pink-950: 253 242 248;
+}
+:root[data-fx-theme="light"] #managerPanel, :root[data-fx-theme="light"] .fx-menu { box-shadow: 0 10px 30px rgb(0 0 0 / .14); }
+
+/* Light theme: hue-coded text that was written for dark surfaces (styles.css literals) gets a darker ink of
+   the same hue; surfaces that stay dark in both themes (tips, pop-overs) are left alone.
+   라이트 테마: 어두운 면을 기준으로 쓴 색 글자를 같은 색조의 진한 잉크로 (양쪽 테마에서 어두운 면은 그대로). */
+:root[data-fx-theme="light"] .fx-tg-proc { --fx-tg-c: #6d28d9; }
+:root[data-fx-theme="light"] .fx-tg-post { --fx-tg-c: #047857; }
+:root[data-fx-theme="light"] .fx-tg-util { --fx-tg-c: #b45309; }
+:root[data-fx-theme="light"] .mgr-title:hover, :root[data-fx-theme="light"] .fx-chip-x:hover, :root[data-fx-theme="light"] .fx-rack-off:hover { color: #be123c; }
+:root[data-fx-theme="light"] .mgr-btn.take:not(.on) { color: #0e7490; }
+:root[data-fx-theme="light"] .mgr-ext-body b { color: #0f766e; }
+:root[data-fx-theme="light"] .fx-icon-tip-title, :root[data-fx-theme="light"] .mgr-warp-tag, :root[data-fx-theme="light"] .fx-midi-info { color: #6d28d9; }
+:root[data-fx-theme="light"] .mgr-hint.warn, :root[data-fx-theme="light"] .fx-rack-dock, :root[data-fx-theme="light"] .fx-rack-flow:hover, :root[data-fx-theme="light"] .fx-rack-flow.is-on, :root[data-fx-theme="light"] .fx-stempo-num, :root[data-fx-theme="light"] .fx-stempo-heard { color: #b45309; }
+:root[data-fx-theme="light"] .fx-midi-card h3, :root[data-fx-theme="light"] .fx-midi-num, :root[data-fx-theme="light"] .fx-midi-file, :root[data-fx-theme="light"] .fx-mlearn-msgtag { color: #a21caf; }
+:root[data-fx-theme="light"] .mgr-scenes-chip.live::after { color: #15803d; }
+:root[data-fx-theme="light"] .mgr-scenes-len, :root[data-fx-theme="light"] .mgr-scenes-q { color: #be185d; }
+
+/* --------------------------------------------------------------------------
+   Grey theme (View menu → Theme): a mid-grey ground with neutral (untinted) greys; accent and meaning
+   colours as in the dark theme, so every hue reads the same. Canvases keep their own dark ground.
+   회색 테마: 중간 회색 바탕 + 색조 없는 회색 단계. 강조·의미 색은 어두운 테마와 같음. 캔버스는 어두운 바탕 그대로.
+   -------------------------------------------------------------------------- */
+:root[data-fx-theme="gray"] {
+  color-scheme: dark;
+  --n-950: 33 34 36; --n-900: 45 46 49; --n-800: 61 62 66; --n-700: 82 84 88; --n-600: 108 110 115; --n-500: 140 142 147;
+  --n-400: 172 174 178; --n-300: 200 201 204; --n-200: 222 223 225; --n-100: 238 239 241; --n-50: 248 248 249;
+  --a-950: 30 38 62; --a-900: 40 54 94;
+}
+
+/* --------------------------------------------------------------------------
+   Toolbox frame (every rack of js/ui/rack-layout.js): a surface one step off the ground, a border that is
+   visible in each theme, and a soft drop so neighbouring toolboxes separate. Floating / pinned racks keep
+   their own frame. / 툴박스 테두리: 바탕보다 한 단계 다른 면, 테마마다 보이는 테두리, 옅은 그림자.
+   -------------------------------------------------------------------------- */
+:root {
+  --fx-rack-bg: rgb(var(--n-900));
+  --fx-rack-line: rgb(var(--n-500));
+  --fx-rack-shadow: inset 0 1px 0 rgb(255 255 255 / .05), 0 1px 2px rgb(0 0 0 / .5), 0 4px 14px rgb(0 0 0 / .28);
+  --fx-rack-sel: rgb(var(--a-400));
+  --fx-rack-sel-glow: color-mix(in srgb, var(--fx-rack-sel) 28%, transparent);
+  --fx-page: #000000; /* dark: black ground / 다크: 검정 바탕 */
+}
+:root[data-fx-theme="light"] {
+  --fx-rack-bg: rgb(241 233 213); /* ivory, toned down / 톤을 낮춘 상아색 */
+  --fx-page: rgb(190 192 196);
+  --fx-rack-line: rgb(var(--n-500));
+  --fx-rack-sel: rgb(var(--a-500));
+  --fx-rack-sel-glow: color-mix(in srgb, var(--fx-rack-sel) 25%, transparent);
+  --fx-rack-shadow: 0 1px 2px rgb(60 45 20 / .12), 0 4px 14px rgb(60 45 20 / .08);
+}
+/* page ground (light: neutral grey behind ivory toolboxes); Settings → Colors may override every --fx-* here
+   페이지 바탕 (라이트: 상아색 툴박스 뒤 회색). 설정 → 색이 여기 --fx-* 값을 덮어쓸 수 있음 */
+html:root, html:root body { background-color: var(--fx-page); }
+:root[data-fx-theme="gray"] {
+  --fx-rack-bg: rgb(var(--n-900));
+  --fx-rack-line: rgb(var(--n-500));
+  --fx-rack-sel: rgb(var(--a-300));
+  --fx-rack-sel-glow: color-mix(in srgb, var(--fx-rack-sel) 30%, transparent);
+  --fx-page: rgb(var(--n-950));
+  --fx-rack-shadow: inset 0 1px 0 rgb(255 255 255 / .07), 0 1px 2px rgb(0 0 0 / .35), 0 4px 14px rgb(0 0 0 / .22);
+}
+/* --------------------------------------------------------------------------
+   Navy theme (View menu → Theme): black ground, deep-navy toolboxes with a blue line, white text, a navy accent.
+   Same structure as Dark; the neutrals carry a navy tint. Canvases keep their own dark ground.
+   네이비 테마: 검정 바탕, 짙은 남색 툴박스 + 파란 테두리, 흰 글씨, 남색 강조색. 캔버스는 그대로.
+   -------------------------------------------------------------------------- */
+:root[data-fx-theme="navy"] {
+  color-scheme: dark;
+  --n-950: 2 6 14; --n-900: 5 12 26; --n-800: 14 26 52; --n-700: 26 42 80; --n-600: 52 70 112; --n-500: 92 108 146;
+  --n-400: 140 154 186; --n-300: 184 194 216; --n-200: 218 224 236; --n-100: 255 255 255; --n-50: 255 255 255;
+  --a-50: 230 234 245; --a-100: 203 211 234; --a-200: 162 176 217; --a-300: 110 132 196; --a-400: 48 79 171; --a-500: 42 70 150;
+  --a-600: 36 59 128; --a-700: 29 47 103; --a-800: 22 36 77; --a-900: 14 24 51; --a-950: 10 16 34;
+  --fx-page: #000000;
+  --fx-rack-bg: #050c1a;
+  --fx-rack-line: #0005a3;
+  --fx-rack-sel: #3e5aac;
+  --fx-rack-sel-glow: color-mix(in srgb, var(--fx-rack-sel) 35%, transparent);
+  --fx-rack-shadow: inset 0 1px 0 rgb(255 255 255 / .04), 0 1px 2px rgb(0 0 0 / .6), 0 4px 14px rgb(0 0 0 / .4);
+}
+/* only the neutral frame is replaced; a rack with a meaning colour (amber region panel …) keeps it / 의미 색 테두리는 유지 */
+:root .fx-rack:not(.fx-rack-float)[class*="bg-slate-9"] { background-color: var(--fx-rack-bg); }
+:root .fx-rack:not(.fx-rack-float)[class*="border-slate"] { border-color: var(--fx-rack-line); }
+:root .fx-rack:not(.fx-rack-float):not(.fx-rack-pinned) { box-shadow: var(--fx-rack-shadow); }
+/* the selected toolbox (last clicked / focused, ui/rack-layout.js): accent border + a ring around it
+   선택된 툴박스(마지막으로 클릭·포커스): 강조색 테두리 + 바깥 고리 */
+:root .fx-rack.fx-rack-sel:not(.fx-mon-fs) { border-color: var(--fx-rack-sel) !important; }
+:root .fx-rack.fx-rack-sel:not(.fx-mon-fs):not(.fx-rack-flash) { box-shadow: 0 0 0 1px var(--fx-rack-sel), 0 0 0 5px var(--fx-rack-sel-glow), var(--fx-rack-shadow); }
+
+.fx-theme-seg { display: inline-flex; }
+
+.fx-lvl-more {
+  align-self: flex-start; margin-top: 2px; padding: 2px 0; border: 0; background: transparent; cursor: pointer;
+  font-size: 11px; color: rgb(var(--n-500)); text-decoration: underline dotted; text-underline-offset: 3px;
+}
+.fx-lvl-more:hover { color: rgb(var(--a-300)); }
+
+.fx-kbd { margin-left: auto; font-family: var(--fx-mono); font-size: 10.5px; color: rgb(var(--n-500)); }
+
+/* Command palette (ui/command-palette.js) / 명령 팔레트 */
+.fx-cmd { position: fixed; inset: 0; z-index: 120; display: flex; justify-content: center; align-items: flex-start; padding-top: 14vh; background: rgb(0 0 0 / .45); }
+.fx-cmd-box { width: min(560px, calc(100vw - 32px)); background: rgb(var(--n-900)); border: 1px solid rgb(var(--n-700)); border-radius: 6px; box-shadow: 0 20px 50px rgb(0 0 0 / .5); overflow: hidden; }
+.fx-cmd-input { width: 100%; height: 44px; padding: 0 14px; border: 0; border-bottom: 1px solid rgb(var(--n-800)); background: transparent; color: rgb(var(--n-50)); font: 14px var(--fx-font); outline: none; }
+.fx-cmd-list { max-height: min(52vh, 420px); overflow-y: auto; padding: 4px; }
+.fx-cmd-row { display: grid; grid-template-columns: 84px 1fr; align-items: center; gap: 10px; width: 100%; padding: 6px 10px; border: 0; border-radius: 3px; background: transparent; color: rgb(var(--n-200)); font-size: 13px; text-align: left; cursor: pointer; }
+.fx-cmd-row.is-sel { background: rgb(var(--a-900)); color: rgb(var(--fx-white)); }
+.fx-cmd-g { font-size: 11px; color: rgb(var(--n-500)); }
+.fx-cmd-row.is-sel .fx-cmd-g { color: rgb(var(--a-300)); }
+.fx-cmd-l { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-cmd-none { padding: 14px 10px; font-size: 12px; color: rgb(var(--n-500)); }
+.fx-cmd-hint { padding: 6px 12px; border-top: 1px solid rgb(var(--n-800)); font-size: 11px; color: rgb(var(--n-500)); }
+
+/* Start screen (ui/start-screen.js) / 시작 화면 */
+.fx-start { position: fixed; inset: 0; z-index: 110; display: flex; justify-content: center; align-items: center; padding: 16px; background: rgb(0 0 0 / .55); overflow-y: auto; }
+.fx-start-box { position: relative; width: min(720px, 100%); padding: 28px 28px 20px; background: rgb(var(--n-900)); border: 1px solid rgb(var(--n-700)); border-radius: 6px; box-shadow: 0 24px 60px rgb(0 0 0 / .5); display: flex; flex-direction: column; gap: 18px; }
+.fx-start-x { position: absolute; top: 12px; right: 12px; }
+.fx-start-h { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.01em; color: rgb(var(--n-50)); }
+.fx-start-lead { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: rgb(var(--n-200)); max-width: 54ch; text-wrap: balance; }
+.fx-start-steps { margin: 12px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.5; color: rgb(var(--n-400)); list-style: decimal; }
+.fx-start-ways { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.fx-start-card { display: flex; flex-direction: column; gap: 4px; padding: 14px; border: 1px solid rgb(var(--n-700)); border-radius: 4px; background: transparent; text-align: left; cursor: pointer; }
+.fx-start-card:hover { background: rgb(var(--n-800)); }
+.fx-start-card.is-primary { background: rgb(var(--a-600)); border-color: rgb(var(--a-600)); }
+.fx-start-card.is-primary:hover { background: rgb(var(--a-500)); }
+.fx-start-card-t { font-size: 14px; font-weight: 600; color: rgb(var(--fx-white)); }
+.fx-start-card-s { font-size: 12px; color: rgb(var(--n-300)); }
+.fx-start-card.is-primary .fx-start-card-s { color: rgb(var(--fx-white) / .8); }
+.fx-start-ex { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.fx-start-ex-h { font-size: 12px; color: rgb(var(--n-500)); margin-right: 4px; }
+.fx-start-ex-b { padding: 4px 10px; border: 1px solid rgb(var(--n-700)); border-radius: 3px; background: transparent; color: rgb(var(--n-200)); font-size: 12px; cursor: pointer; }
+.fx-start-ex-b:hover { background: rgb(var(--n-800)); color: rgb(var(--fx-white)); }
+.fx-start-note { margin: 0; font-size: 12px; line-height: 1.5; color: rgb(var(--n-500)); }
+
+/* Manager render status in the top bar / 상단 바의 매니저 렌더 상태 */
+.fx-status { font-family: var(--fx-mono); font-size: 11px; color: rgb(var(--n-400)); white-space: nowrap; margin-right: 4px; }
+.fx-status.hidden { display: none; }
+
+/* Studio Stacks (js/ui/studio-stack.js): rail entries, stack bar, Stack toolbox, new-stack dialog / 스튜디오 스택 */
+.fx-rail-stacks { display: flex; flex-direction: column; }
+.fx-rail-stacks:not(:empty) { padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px solid rgb(var(--n-800)); }
+.fx-rail .studio-tab.fx-rail-stack { grid-template-columns: 12px 1fr; column-gap: 4px; color: rgb(var(--n-200)); font-weight: 500; }
+.fx-rail .studio-tab.fx-rail-stack.is-open { color: rgb(var(--fx-white)); }
+.fx-rail .studio-tab.fx-rail-stack > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-rail-caret { font-size: 9px; color: rgb(var(--n-500)); }
+.fx-rail-caret:hover { color: rgb(var(--fx-white)); }
+.fx-rail .studio-tab.fx-rail-member { color: rgb(var(--n-400)); }
+.fx-stack-bar { align-items: center; padding: 4px 6px; border-radius: 6px; background: rgb(var(--n-950) / .5); border: 1px solid rgb(var(--n-800)); margin-bottom: 2px; }
+.fx-nav-chip.fx-stack-name { font-weight: 600; color: rgb(var(--fx-white)); border-color: rgb(var(--n-500)); }
+.fx-nav-chip.fx-stack-chip { border-left: 3px solid var(--fx-stack-c, rgb(var(--n-500))); }
+.fx-nav-chip.fx-stack-chip svg { width: 16px; height: 9px; stroke: currentColor; }
+.fx-nav-chip.fx-stack-chip.is-muted { opacity: .6; }
+.fx-stack-util { font-size: 11px; color: rgb(var(--n-300)); }
+.fx-stack-util label { display: inline-flex; align-items: center; gap: 3px; color: rgb(var(--n-400)); white-space: nowrap; }
+.fx-stack-headrow, .fx-stack-addrow, .fx-stack-mrow, .fx-stack-link, .fx-stack-addlink { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.fx-stack-h { font-size: 11px; font-weight: 600; color: rgb(var(--n-200)); margin-top: 2px; }
+.fx-stack-h i { font-style: normal; font-weight: 400; color: rgb(var(--n-500)); margin-left: 4px; }
+.fx-stack-members { display: flex; flex-direction: column; gap: 4px; }
+.fx-stack-member { padding: 4px 6px; border: 1px solid rgb(var(--n-800)); border-radius: 6px; background: rgb(var(--n-950) / .4); }
+.fx-stack-member.is-sel { border-color: rgb(var(--n-500)); }
+.fx-stack-stage { width: 14px; text-align: center; font-family: ui-monospace, monospace; color: rgb(var(--n-500)); }
+.fx-stack-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
+.fx-stack-mname { background: none; border: 0; padding: 0; font: inherit; color: rgb(var(--fx-white)); cursor: pointer; text-align: left; }
+.fx-stack-mname:hover { text-decoration: underline; }
+.fx-stack-mname i, .fx-stack-src i { font-style: normal; color: rgb(var(--n-500)); margin-left: 3px; }
+.fx-stack-role { padding: 0 5px; border-radius: 999px; border: 1px solid rgb(var(--n-700)); font-size: 10px; color: rgb(var(--n-300)); }
+.fx-stack-role-warp, .fx-stack-role-both { border-color: rgb(var(--a-400)); color: rgb(var(--a-100)); }
+.fx-stack-role-silent { opacity: .6; }
+.fx-stack-links { margin: 3px 0 0 20px; display: flex; flex-direction: column; gap: 3px; }
+.fx-stack-link.is-off { opacity: .5; }
+.fx-stack-link input[type="range"] { width: 90px; }
+.fx-stack-arrow { color: rgb(var(--n-500)); }
+.fx-stack-val { width: 34px; text-align: right; font-family: ui-monospace, monospace; }
+.fx-stack-qty { color: rgb(var(--n-500)); }
+.fx-stack-note { font-size: 10.5px; color: rgb(var(--n-500)); }
+.fx-stack-warn { color: #f59e0b; }
+.fx-stack-addrow { padding-top: 4px; border-top: 1px solid rgb(var(--n-800)); }
+.fx-stack-leg { display: inline-flex; align-items: center; gap: 4px; }
+.fx-stack-leg.is-off { opacity: .4; }
+.fx-stack-leg.is-sel { color: rgb(var(--fx-white)); }
+.fx-stack-leg-link { color: rgb(var(--n-500)); }
+.fx-stack-dlg-body { display: flex; flex-direction: column; gap: 8px; padding: 12px; overflow: auto; }
+.fx-stack-dlg-kinds { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.fx-stack-opt { display: flex; gap: 8px; align-items: flex-start; padding: 8px; border: 1px solid rgb(var(--n-700)); border-radius: 8px; cursor: pointer; }
+.fx-stack-opt.on { border-color: rgb(var(--a-400)); background: rgb(var(--a-900) / .35); }
+.fx-stack-opt span { display: flex; flex-direction: column; gap: 2px; }
+.fx-stack-opt b { color: rgb(var(--fx-white)); font-weight: 600; }
+.fx-stack-opt i { font-style: normal; color: rgb(var(--n-400)); font-size: 11px; }
+.fx-stack-line { display: flex; align-items: center; gap: 8px; }
+.fx-stack-line > span { width: 7rem; color: rgb(var(--n-400)); }
+.fx-stack-line input, .fx-stack-line select { flex: 1 1 auto; min-width: 0; background: rgb(var(--n-950)); border: 1px solid rgb(var(--n-700)); border-radius: 4px; padding: 3px 6px; color: rgb(var(--n-100)); font: inherit; }
+.fx-stack-list { display: flex; flex-direction: column; max-height: 220px; overflow: auto; border: 1px solid rgb(var(--n-800)); border-radius: 8px; padding: 4px; }
+.fx-stack-pick { display: grid; grid-template-columns: 16px 1fr auto; gap: 8px; align-items: center; padding: 3px 6px; border-radius: 4px; cursor: pointer; }
+.fx-stack-pick:hover { background: rgb(var(--n-800)); }
+.fx-stack-pick.is-off { opacity: .5; cursor: not-allowed; }
+.fx-stack-pick i { font-style: normal; color: rgb(var(--n-500)); font-size: 11px; }
+/* The Stack toolbox leads the toolbox column in every studio, right under the module tray (some studios keep
+   their own toolboxes in a wrapper, so the flex order alone would leave it below them).
+   스택 툴박스는 어느 스튜디오에서든 모듈 트레이 바로 아래 맨 위 */
+body.fx-split #fxRackNav { order: -2 !important; }
+body.fx-split [data-rack="stack-util"]:not(.fx-rack-float) { order: -1 !important; }

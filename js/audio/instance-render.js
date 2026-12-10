@@ -20,10 +20,12 @@ import { t } from '../core/i18n.js';
 import { listInstances, getInstance, getInstanceDoc, MANAGER_STUDIOS } from '../core/manager-state.js';
 import { StudioRegistry } from '../studios/registry.js';
 import { renderOfflineBuffer, getPlayableTimeline } from './audio-engine.js';
+import { glissLegato } from '../core/legato.js';
 import { isClipStudio, resolveClipParams, renderClipStudio, clipStudioLength, clipStudioKey } from './studio-clips.js';
 import { renderFieldBuffer, getFieldTimeline } from '../studios/field/field-audio.js';
 import { renderRissetBuffer, resolveRissetDoc } from '../studios/risset/risset-audio.js';
-import { instanceRenderApi, clipLength, DEFAULT_RISSET_CLIP } from './manager-mixer.js';
+import { instanceRenderApi, clipLength } from './manager-mixer.js';
+import { rissetDuration } from '../studios/risset/risset-core.js';
 import { setInstanceRenderer, baseTarget, stemOf } from './instance-source.js';
 import { listSourceLines, MEAN_LINE } from '../studios/trajectory-link.js';
 import { lineMixGain } from '../core/line-mix.js';
@@ -103,7 +105,7 @@ function fullParams(inst, doc) {
 /** One-pass length (s) of the document itself. / 문서 자체의 1회 길이 */
 function docLength(inst, doc) {
   if (inst.studio === 'glissando') return getPlayableTimeline(voicesOf(doc)).endSec;
-  if (inst.studio === 'risset') return Number(inst.length) > 0 ? Number(inst.length) : DEFAULT_RISSET_CLIP;
+  if (inst.studio === 'risset') return Number(inst.length) > 0 ? Number(inst.length) : rissetDuration(doc); // the studio's playing time / 재생 시간
   if (isClipStudio(inst.studio)) return clipStudioLength(inst.studio, fullParams(inst, doc));
   return getFieldTimeline(fullParams(inst, doc)).endSec;
 }
@@ -126,7 +128,7 @@ function describe(rawTarget, content) {
       key = `heard|${length}|${instanceRenderApi.docKey(inst, doc)}`;
     } else {
       length = docLength(inst, doc);
-      const own = inst.studio === 'glissando' ? JSON.stringify([voicesOf(doc), appState.legatoJoin, appState.sampleJoin, appState.joinGlideMs, doc?.params?.voiceMod ?? null]) : isClipStudio(inst.studio) ? clipStudioKey(inst.studio, fullParams(inst, doc)) : null;
+      const own = inst.studio === 'glissando' ? JSON.stringify([voicesOf(doc), glissLegato(doc?.params), appState.sampleJoin, doc?.params?.voiceMod ?? null]) : isClipStudio(inst.studio) ? clipStudioKey(inst.studio, fullParams(inst, doc)) : null;
       key = `doc|${inst.studio}|${length}|${own ?? JSON.stringify(doc ?? null)}`;
     }
     if (stem !== null) key = `${key}|stem:${stem}`;
@@ -146,14 +148,14 @@ async function render(rawTarget, content, sampleRate, chain = []) {
     // One line alone: the full parameters with every other line silenced (same length as the whole)
     // 선 하나만: 다른 선을 모두 끈 전체 파라미터 (길이는 전체와 같음)
     const raw = getInstanceDoc(inst);
-    if (inst.studio === 'glissando') return renderOfflineBuffer({ voices: stemDoc('glissando', raw, stem).voices, sampleRate, voiceMod: raw?.params?.voiceMod ?? null });
+    if (inst.studio === 'glissando') return renderOfflineBuffer({ voices: stemDoc('glissando', raw, stem).voices, sampleRate, voiceMod: raw?.params?.voiceMod ?? null, legatoCfg: glissLegato(raw?.params) });
     const params = stemDoc(inst.studio, fullParams(inst, raw), stem);
     if (isClipStudio(inst.studio)) return renderClipStudio(inst.studio, params, sampleRate, { rate: 1, importChain: next });
     return renderFieldBuffer({ params, sampleRate, outputStage: false });
   }
   const doc = getInstanceDoc(inst);
   if (content === 'heard' && !inst.editor) return instanceRenderApi.renderHeard(inst, doc, sampleRate, clipLength(inst));
-  if (inst.studio === 'glissando') return renderOfflineBuffer({ voices: voicesOf(doc), sampleRate, voiceMod: doc?.params?.voiceMod ?? null });
+  if (inst.studio === 'glissando') return renderOfflineBuffer({ voices: voicesOf(doc), sampleRate, voiceMod: doc?.params?.voiceMod ?? null, legatoCfg: glissLegato(doc?.params) });
   if (inst.studio === 'risset') return renderRissetBuffer({ seconds: Math.min(180, Math.max(1, Math.ceil(docLength(inst, doc)))), params: fullParams(inst, doc), sampleRate, outputStage: false });
   if (isClipStudio(inst.studio)) return renderClipStudio(inst.studio, fullParams(inst, doc), sampleRate, { rate: 1, importChain: next });
   return renderFieldBuffer({ params: fullParams(inst, doc), sampleRate, outputStage: false });

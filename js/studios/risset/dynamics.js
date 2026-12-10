@@ -22,8 +22,11 @@
  *   directional drag  −γ↑·uᵢ (uᵢ > 0) / −γ↓·uᵢ (uᵢ < 0),   noise σ·ξ (seeded, reproducible)
  * Time orders / 시간 차수
  *   static  0th: equilibrium placement (1st-order flow relaxed to rest once per parameter set)
- *   first   1st: ẋᵢ = V·tanh(Fᵢ/((m₀ + Mᵢ)·V))                 (V = 1.5 cycle/s)
- *   second  2nd: ẋᵢ = uᵢ,  u̇ᵢ = A·tanh(Fᵢ/((m₀ + Mᵢ)·A))    (A = 40 cycle/s²)
+ *   first   1st: ẋᵢ = V·tanh(Fᵢ/((m₀ + Mᵢ)·V))                 (V = max speed, default 1.5 cycle/s)
+ *   second  2nd: ẋᵢ = uᵢ,  u̇ᵢ = A·tanh(Fᵢ/((m₀ + Mᵢ)·A)),  |uᵢ| ≤ V   (A = max acceleration, default 40 cycle/s²)
+ *   V (dyn.vMax) and A (dyn.aMax) are the user's limits: a low V caps how fast a voice may glide away from
+ *   its place in the frame; a low A makes the voices slow to speed up or turn (resistance to acceleration).
+ *   V(dyn.vMax)·A(dyn.aMax) = 사용자 한계: V가 낮으면 이동 속도 상한, A가 낮으면 가속·방향 전환이 느림(가속 저항).
  *   delay   1st order, coupling read at t − τ (imitative counterpoint / canon)
  * Integration: core/math-utils rk4Step at a fixed 100 Hz control rate.
  * No DOM, no Web Audio.
@@ -38,10 +41,12 @@ export const DYN_MAX_DELAY = 4;
 const TWO_PI = 2 * Math.PI;
 const wrapS = (d) => d - Math.round(d);
 /** Smooth saturation of speed (cycles/s) and acceleration (cycles/s²): a light voice (small m₀ + M)
- *  under a strong force stays bounded and the 100 Hz RK4 step stays stable. / 속도·가속도 포화 */
+ *  under a strong force stays bounded and the 100 Hz RK4 step stays stable. Defaults and ranges of the
+ *  user limits dyn.vMax / dyn.aMax. / 속도·가속도 포화 (사용자 한계의 기본값·범위) */
 export const V_MAX = 1.5;
 export const A_MAX = 40;
-export const U_MAX = 6;
+export const V_LIMIT = Object.freeze({ min: 0.005, max: 6 });
+export const A_LIMIT = Object.freeze({ min: 0.05, max: 200 });
 
 /** Default dynamics (off ⇒ the classic rigid grid). / 기본값 (끔) */
 export function createDefaultDynamics() {
@@ -61,6 +66,8 @@ export function createDefaultDynamics() {
     dragDown: 0.5,
     noise: 0,
     delaySec: 0.5,
+    vMax: V_MAX, // max speed |ẋ| (cycle/s), every order / 최대 속도
+    aMax: A_MAX, // max acceleration |u̇| (cycle/s²), 2nd order / 최대 가속도 (2차)
     seed: 1,
   };
 }
@@ -84,6 +91,8 @@ export function sanitizeDynamics(raw) {
   num('dragDown', 0, 20);
   num('noise', 0, 1);
   num('delaySec', 0.01, DYN_MAX_DELAY);
+  num('vMax', V_LIMIT.min, V_LIMIT.max);
+  num('aMax', A_LIMIT.min, A_LIMIT.max);
   o.seed = Math.max(1, Math.round(Number(o.seed) || 1));
   return o;
 }
@@ -221,6 +230,8 @@ export function stepDynamics(d, st, env, m0, dt) {
   const minv = new Float64Array(N);
   for (let i = 0; i < N; i++) minv[i] = 1 / inertialMass(m0, env.mass ? env.mass[i] : 0);
   const xd = d.order === 'delay' ? new Float64Array(N) : null;
+  const V = d.vMax > 0 ? d.vMax : V_MAX;
+  const A = d.aMax > 0 ? d.aMax : A_MAX;
   while (st.acc >= h - 1e-12 && n < 400) {
     st.acc -= h;
     if (xd) for (let i = 0; i < N; i++) xd[i] = dynHistoryAt(st, i, d.delaySec);
@@ -235,17 +246,17 @@ export function stepDynamics(d, st, env, m0, dt) {
         const us = y.slice(N);
         dynForces(d, N, xs, us, null, env, F);
         const dy = new Array(2 * N);
-        for (let i = 0; i < N; i++) { dy[i] = us[i]; dy[N + i] = A_MAX * Math.tanh(((F[i] + kick[i]) * minv[i]) / A_MAX); }
+        for (let i = 0; i < N; i++) { dy[i] = us[i]; dy[N + i] = A * Math.tanh(((F[i] + kick[i]) * minv[i]) / A); }
         return dy;
       };
       const y1 = rk4Step(f, st.t, y0, h);
-      for (let i = 0; i < N; i++) { st.x[i] = y1[i]; st.u[i] = clamp(y1[N + i], -U_MAX, U_MAX); }
+      for (let i = 0; i < N; i++) { st.x[i] = y1[i]; st.u[i] = clamp(y1[N + i], -V, V); }
     } else {
       const y0 = Array.from(st.x.subarray(0, N));
       const f = (t, y) => {
         dynForces(d, N, y, null, xd, env, F);
         const dy = new Array(N);
-        for (let i = 0; i < N; i++) dy[i] = V_MAX * Math.tanh(((F[i] + kick[i]) * minv[i]) / V_MAX);
+        for (let i = 0; i < N; i++) dy[i] = V * Math.tanh(((F[i] + kick[i]) * minv[i]) / V);
         return dy;
       };
       const y1 = rk4Step(f, st.t, y0, h);
@@ -272,11 +283,12 @@ export function relaxStatic(d, st, env, m0, { iters = 1500, tol = 1e-7 } = {}) {
   const N = st.N;
   const F = new Float64Array(N);
   const h = 1 / DYN_RATE;
+  const V = V_MAX; // no time here: the speed limit only sets the relaxation step, not the placement / 시간 없음: 한계는 이완 보폭일 뿐
   for (let k = 0; k < iters; k++) {
     dynForces({ ...d, viscosity: 0, align: 0, noise: 0 }, N, st.x, null, null, env, F);
     let mx = 0;
     for (let i = 0; i < N; i++) {
-      const dx = h * V_MAX * Math.tanh(F[i] / inertialMass(m0, env.mass ? env.mass[i] : 0) / V_MAX);
+      const dx = h * V * Math.tanh(F[i] / inertialMass(m0, env.mass ? env.mass[i] : 0) / V);
       st.x[i] += dx;
       mx = Math.max(mx, Math.abs(dx));
     }

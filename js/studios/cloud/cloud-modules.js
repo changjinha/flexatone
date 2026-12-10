@@ -16,7 +16,7 @@
  */
 
 import { clamp, deepClone, uid } from '../../core/math-utils.js';
-import { bakeCloudEvents, normalizeCloudParams, makeCurve, maxOverlap } from './cloud-engine.js';
+import { bakeCloudEvents, normalizeCloudParams, makeCurve, maxOverlap, thirdFlags, envelopeTableOf } from './cloud-engine.js';
 
 export const MAX_MODULES = 6;
 export const MODULE_LAYOUTS = Object.freeze(['pitch', 'fit', 'window']);
@@ -111,7 +111,7 @@ let mergeCache = { key: '', ev: null };
  */
 export function moduleEvents(doc) {
   const mods = doc.modules || [];
-  const key = JSON.stringify([doc.seed, doc.length, doc.density, doc.pitch, doc.glide, doc.duration, doc.gain, doc.maxEvents, doc.maxPolyphony, mods]);
+  const key = JSON.stringify([doc.seed, doc.length, doc.density, doc.pitch, doc.glide, doc.duration, doc.gain, doc.maxEvents, doc.maxPolyphony, doc.third, doc.burst, doc.plasma, doc.avalanche, doc.timing, mods]);
   if (mergeCache.key === key) return mergeCache.ev;
   const parts = [];
   let polyCap = 0;
@@ -135,14 +135,20 @@ export function moduleEvents(doc) {
   }
   idx.sort((x, y) => x[0].ev.t0[x[1]] - y[0].ev.t0[y[1]] || x[0].k - y[0].k);
   const n = idx.length;
-  const out = { n, t0: new Float32Array(n), dur: new Float32Array(n), p0: new Float32Array(n), p1: new Float32Array(n), gain: new Float32Array(n), pan: new Float32Array(n), module: new Uint8Array(n) };
+  const out = { n, t0: new Float32Array(n), dur: new Float32Array(n), p0: new Float32Array(n), p1: new Float32Array(n), gain: new Float32Array(n), pan: new Float32Array(n), module: new Uint8Array(n), z: new Float32Array(n), x0: new Float32Array(n), y0: new Float32Array(n), vx: new Float32Array(n), vy: new Float32Array(n) };
   let maxDur = 0;
   let sumDur = 0;
+  // grain paths: each module's table gets a number of its own (glide is a module's own setting) / 모듈마다 그레인 궤적 표
+  const shapes = [];
+  for (const P of parts) { P.shape = P.ev.shapes?.length ? shapes.push(P.ev.shapes[0]) : 0; }
+  const shapeIx = shapes.length ? new Uint8Array(n) : null;
   idx.forEach(([P, i], j) => {
     const e = P.ev;
+    if (shapeIx && P.shape && e.shapeIx?.[i]) shapeIx[j] = P.shape;
     out.t0[j] = e.t0[i]; out.dur[j] = e.dur[i];
     out.p0[j] = P.map(e.p0[i]); out.p1[j] = P.map(e.p1[i]);
     out.gain[j] = clamp(e.gain[i] * P.g, 0, 1); out.pan[j] = e.pan[i]; out.module[j] = P.k;
+    if (e.z) { out.z[j] = e.z[i]; out.x0[j] = e.x0[i]; out.y0[j] = e.y0[i]; out.vx[j] = e.vx[i]; out.vy[j] = e.vy[i]; } else out.z[j] = 0.5;
     maxDur = Math.max(maxDur, e.dur[i]);
     sumDur += e.dur[i];
   });
@@ -151,6 +157,10 @@ export function moduleEvents(doc) {
   out.length = base.length;
   out.envelope = base.gain.envelope;
   out.attack = base.gain.attack;
+  out.envTable = envelopeTableOf(base.gain);
+  out.shapes = shapes;
+  out.shapeIx = shapeIx;
+  Object.assign(out, thirdFlags(base.third, out)); // the third axis is the cloud's (shared by the modules) / 세 번째 축은 구름 공용
   const sum = (f) => parts.reduce((s, P) => s + (P.ev.stats?.[f] || 0), 0);
   out.stats = { generated: sum('generated'), expected: sum('expected'), truncated: parts.some((P) => P.ev.stats?.truncated), droppedSieve: sum('droppedSieve'), droppedPoly: sum('droppedPoly'), events: n, maxOverlap: maxOverlap(out), meanOverlap: sumDur / Math.max(0.1, base.length), sieveSize: 0 };
   out.levelScale = 1; // each module's own auto level is in its gains / 모듈별 자동 레벨은 이득에 포함

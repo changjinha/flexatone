@@ -91,7 +91,10 @@ const EXACT = {
   'wave.bake': 'top',
   'grid.bake': 'top',
   'grid-strip': 'top',
+  plock: 'gen', // End-point lock (ui/point-lock-rack.js) / 끝점 잠금
+  legato: 'gen', // Legato Join (ui/legato-rack.js): which pieces join / 레가토 연결: 어떤 조각을 잇는가
   // Process / 처리
+  discretize: 'proc',
   'voice-mod': 'proc',
   'risset-voice-mod': 'proc',
   'studio-tremolo': 'proc',
@@ -140,7 +143,7 @@ const TITLE_PATTERNS = [
 /** First data-help key of a rack that is not the rack's own chrome. / 랙 자체 장식이 아닌 첫 data-help */
 export function firstHelpKey(node) {
   for (const e of node.querySelectorAll('[data-help]')) {
-    if (e.closest('.fx-rack-grip') || e.classList.contains('fx-rack-size') || e.classList.contains('fx-mon-full')) continue;
+    if (e.closest('.fx-rack-grip, .fx-mgrid-pop') || e.matches('.fx-rack-size, .fx-mon-full, .fx-mon-play, .fx-mon-grid')) continue; // the monitor's own buttons are not its name / 모니터 버튼은 키가 아님
     return e.dataset.help;
   }
   return '';

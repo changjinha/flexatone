@@ -185,6 +185,11 @@ windows, using `take.off`). Adds tracks + one mute range, logged in `manager.ext
 A Manager track with **Warp** on (`instance.warp`, `core/warp-config.js`) is silent; its lines bend the pitch space of other
 tracks during its clip. Maths: `modules/pitch-warp.js` (monotone displacement tables). Per-studio sources:
 `audio/warp-sources.js`. Targets get `pitchWarp(sec, hz)` next to `ampMask` in every renderer; Risset uses `frame.shift`.
+The same silent track can also **filter** (`warp.filter`, the Filter drive): its lines are cut out of the targets through
+`ampMask` — maths `modules/line-filter.js` (notch tracks / strength map → dB at (cycle time, MIDI)), per-studio sources
+`audio/filter-sources.js`, mixer `filterOf(target)` inside `makeGainAt`. A new studio is covered when its adapter gives lines.
+`filter.acts: 'signal'` cuts the rendered clip buffer instead (`modules/spectral-mask.js`, `applySignalFilter` in
+`renderClipBuffer`; such a track is not chunkable; a Risset target stays per partial).
 Any new studio renderer must accept `pitchWarp` wherever it accepts `ampMask`. Log: `docs/STUDIO_INTEGRATION_LOG.md`.
 
 ### Engine naming: Curve / Studio / Audio
@@ -253,11 +258,31 @@ in new code prefer `curveEngine…` / `studioEngine…` / `audioEngine…`.
 
 ---
 
+### App shell, view level, shared operators (2026-12 redesign)
+- **Shell** (`shell.css`, `js/ui/shell.js`): one-row top bar, studio rail in four groups + **Stage** (Manager), menus by `data-pop`. Colours are tokens (`--n-*` neutral, `--a-*` accent, RGB triplets); the light theme mirrors the scales (`data-fx-theme="light"` on `<html>`), the grey theme (`"gray"`) lays them on a dark-grey ground. Toolbox frames use `--fx-page` / `--fx-rack-bg` / `--fx-rack-line` / `--fx-rack-sel` (selected rack = `.fx-rack-sel`, `ui/rack-layout.js`). **Settings → Colors** (`ui/theme-colors.js`) overrides these plus `--n-50/100` and the `--a-*` scale per theme as inline vars on `<html>` (`flexatone.themeColors.v1`; `vars` is applied before first paint by the boot script in `index.html`). No colour emoji in the chrome: the emoji code points used as icons are drawn by `fonts/flexatone-icons.ttf` (`tools/build-icon-font.py`; a new icon = one glyph there + its code point in the `unicode-range` of `shell.css`).
+- **View level** (Basic 1 / Extended 2 / All 3): mark a control with `data-lvl="2|3"` — in studio panels through `lvl(n, node)` or the `level` option of `ui/studio-controls.js`. No studio keeps its own show / hide logic. Toolbox defaults, folding and "one at a time" live in `ui/rack-layout.js`.
+- **Manager** is a screen (default size `full` = under the top bar, beside the rail), not a window over everything.
+- **Pitch grid** (`modules/pitch-grid.js`): the one definition of non-uniform pitch marks (equal, scale, harmonic series, ratio lattice, own ratios). Anything that snaps or rules the pitch axis should take a grid spec from here.
+- **Discretize** (`modules/discretize.js`, `ui/discretize-rack.js`): one operator for every studio; the spec is on the Manager track (`instance.quant`). The pitch axis goes through the renderers' existing `pitchWarp(sec, hz)` hook (`renderWarp` in `audio/manager-mixer.js`); the time axis (`pitchTime`) is defined but not read by the renderers yet. Bake writes Draw strokes.
+- **Lines into Draw**: `addLineStrokes(lines)` in `studios/draw-studio.js` takes `{ name, pts: [{ t, m, w? }] }` — used by File → Import lines (`modules/line-import.js`, `modules/pitch-track.js`) and by Discretize → Bake.
+- **Swarm** is a mode of the Field Studio (`params.swarm`, `bakeSwarm` in `studios/field/vector-field-engine.js`), not a studio.
+- Shared toolboxes that appear in every studio are mounted once per render frame from `js/main.js` (`renderStudioMonitors`, `renderDiscretizeRack`) into `#rightControlCol` (Glissando) or `#studioWorkspace`.
+- **Signal flow order Discretize ↔ vibrato** (`core/signal-flow.js` `pitchOrder`) is heard: a renderer that applies vibrato must call `vibratoFirst('<studio>', pitchWarp, vm)`; when it returns `{ base, disc }`, build the frequency curve with `base` (no held-time read) and finish it with `vibThenDiscretize` instead of its own vibrato (see docs/STUDIO_INTEGRATION_LOG.md, Signal flow). Only `PITCH_STAGES` toolboxes are in the patch. The patch is project data (`studioParams._signalFlow`, undo, file); a new project-merge path must carry it per studio like `_tempo`.
+- **Discretize time axis** reaches every renderer as `pitchWarp.time` (a function real seconds → held seconds, on the clock the renderer passes to `pitchWarp`): read the PITCH at the held time, keep levels and envelopes on their own time. A studio's own Play passes `focusedPitchHook('<studio>')`. Risset steps its whole field by held time (`rt.holdRatio`).
+- **Pitch grid of the view** (`ui/pitch-ruler.js`): `drawPitchGridMarks(ctx, { x0, x1, midiMin, midiMax, midiToY, studio })` in a monitor's grid drawing, `snapPitchToView` / `snapIntervalToView` for Snap. Reads the grid of the track on screen (`instance.quant.pitch.grid`); the default semitone grid draws nothing.
+- **Sends are routed between instances** (`studios/trajectory-link.js`): a node is `nodeKey(studio, inst)` — `<studio>` for the document in the editor, `<studio>@<id>` for any other instance; `plan.stage` / `order` / `inbound` are keyed by node, an edge has `fromNode` / `toNode` (and still `from` / `to` = studios). A target's `apply` is written against the editor slot only: for an instance that is not in the editor, `evaluateSends` runs it inside `withInstanceInEditor(id, fn)` (`core/manager-state.js`), which swaps the slot silently and stores the result in `inst.doc` — so never read a SOURCE inside `apply` (read it before; the Grid reads through `sourceDoc(studio, inst)`, which stays right during the swap). A studio that takes many lines either reads them itself (`multi` + `applyLines(spec)`, Grid) or gets a set (`applySet([{ key, traj }])`, Glissando: one voice per line). The Manager Warp is not in this graph yet.
+- **Warp chain and heard lines:** a Warp track bends another Warp track only through `warp.chain` (`warpChainFor` in `core/manager-state.js`; `warpSourcesFor` is still audible targets only). `warpOf` in `audio/manager-mixer.js` composes source then chain (`createChainedPitchWarp`); pitch only. `heardLineMap(id)` gives a track's lines as heard and is what a send with `from.heard` reads (registered into `studios/trajectory-link.js` with `setHeardLineProvider`, because layer 2 must not import the audio layer); the Warp tracks behind it are `edge.deps` in the send plan. A new routing kind must join that one plan — never a second loop check.
+- **Rail** (`ui/shell.js` `initRail`): every studio tab stays in `#studioTabs` (hidden when not in use, so `#studioTabs [data-studio="…"]` keeps working); a new studio needs its tab in `index.html` and its id in `RAIL_GROUPS` (Trajectory design / Law · Distribution / Space design / Stage).
+- **Receiving a line** (Sends): `registerTrajectoryTarget(id, { apply })` in `studios/trajectory-targets.js` + `createTrajectoryImportButton(id)` in the strip. Risset stores it as `follow` (place on the circle / bell centre); a line never writes the Glissando rate.
+- **Grid as a Manager Warp**: `warp.mode` `'space'` (the coordinate map itself: pitch table + `table.shift` time table read by `createWarpRate`) or `'result'` (its deformed lines). A source with its own time part builds its table with `buildSpaceWarpTable` (`modules/pitch-warp.js`).
+- **Cloud third axis** (`doc.third`, `studios/cloud/cloud-engine.js`): every grain has `z` plus `x0, y0, vx, vy`; read a grain's pitch with `eventMidiU` / `eventMidiAt` / `eventPitchPoints` (never `p0 → p1` directly — a 3-D cloud bends it by Doppler) and its level / direction with `eventSpaceU`. New attributes must come from their own `subStream` so existing clouds do not move. A setting that is one number can follow a time curve stored beside it (`EXTRA_CURVES`, `<field>Curve`; 0.140.0); read the band with `cloudBandAt(doc, tn)` (tendency mask or centre / width). Details: `docs/STUDIO_INTEGRATION_LOG.md` → "Cloud: numbers as curves".
+- **A Chaos system** is one `registerChaosSystem({...})` call (see `studios/chaos/chaos-zeta.js` for one in its own file: params, `deriv`, `coords`, `extras`, help entry `chaos.sys.<id>`, source labels `chaos.src.<id>`).
+
 ## 6. Verification & Self-Check Protocol
 Whenever Claude modifies or adds modules in `~/Documents/flexatone/`:
 1. Run a local server in `~/Documents/flexatone`: `python3 -m http.server 8000`
 2. Open `http://localhost:8000` with DevTools Console open and verify **zero** `SyntaxError`, `ReferenceError`, or `404` module errors.
-3. Run `window.runSelfCheck()` in the browser console to validate core math, unit conversions (`MIDI↔Hz`, `Amp↔dB↔Sone`), all 11 curve boundary conditions, and `GeneratorRegistry` integrity.
+3. Run `python3 tools/selfcheck.py` (headless Chrome, exit code 0 = all passed; `--filter <text>` for a subset) or `window.runSelfCheck()` in the browser console to validate core math, unit conversions (`MIDI↔Hz`, `Amp↔dB↔Sone`), all 11 curve boundary conditions, and `GeneratorRegistry` integrity.
 4. Record the update in `CHANGELOG.md` (see §7).
 5. Commit locally (see §8). **Push to GitHub only when the user explicitly asks.**
 
@@ -305,3 +330,34 @@ Whenever Claude modifies or adds modules in `~/Documents/flexatone/`:
    once; if that conflicts or still fails, stop and tell the user the exact error. The change stays committed locally.
 6. **Honesty:** say in the report whether the push happened and succeeded; never claim a sync that did not happen.
 7. **Docs-only or no-op sessions:** if nothing changed (`git status` clean for your files), skip the commit and say so.
+
+---
+
+## 9. Sister Project: Microphony (Cross-Project Rules) / 자매 프로젝트 Microphony (교차 프로젝트 규칙)
+
+**Microphony** (`~/Documents/Microphony`) designs the world sound passes through and the listener in it
+(`source → radiation → world → listener → translation`). **Flexatone makes the sources; Microphony places and hears them.**
+The two are worked on independently for now and will be linked later through files (a bundle out, rendered audio back),
+never by importing each other's code.
+Microphony는 소리가 지나가는 세계와 청자를 설계하는 별도 프로젝트. **Flexatone = 음원, Microphony = 배치·청취.**
+당분간 독립 작업, 장기적으로 파일 교환(번들 → 렌더된 오디오)으로 연결하며 서로의 코드를 import 하지 않는다.
+
+- **Contract file:** `docs/CROSS_PROJECT.md` — the touch points (what crosses the border and in which format) and the
+  impact log. Microphony keeps its own copy of the same idea in its folder. / 접점 목록과 영향 로그.
+1. **Never edit files in `~/Documents/Microphony` from a Flexatone session.** Reading is allowed (its `README.md`,
+   its own cross-project file) to judge an impact. / Flexatone 세션에서 Microphony 파일을 수정하지 않는다. 읽기만 허용.
+2. **Impact check:** before finishing an update, ask whether it touches a touch point listed in `docs/CROSS_PROJECT.md`
+   (Space studio document / geometry, audio export format, sample rate / bit depth, axis or unit conventions, the export
+   bundle, shared terms). If it does:
+   - add a line to the impact log in `docs/CROSS_PROJECT.md` (date, Flexatone version, what changed, what Microphony may need to do);
+   - say so in the report to the user, in one short section "Microphony impact / Microphony 영향".
+   업데이트를 끝내기 전 접점에 닿는지 확인 → 닿으면 영향 로그에 한 줄 + 사용자 보고에 "Microphony 영향" 단락.
+3. **Triggering work in Microphony:** when a change needs follow-up work there, propose it to the user with a short,
+   self-contained brief (what changed here, what should change there, how to check it). Start a session in
+   `~/Documents/Microphony` **only after the user says yes**, and never while the user says they are working there.
+   Microphony 쪽 작업이 필요하면 짧은 브리프로 제안하고, 사용자의 승인 후에만 그 폴더에서 세션을 시작한다.
+4. **Incoming impacts:** at the start of work that touches a touch point, read Microphony's cross-project file (if it
+   exists) for entries addressed to Flexatone that are not yet marked done, and mention them to the user.
+   접점에 닿는 작업을 시작할 때 Microphony 쪽 로그에서 Flexatone 대상 미처리 항목을 읽고 사용자에게 알린다.
+5. **Scope:** do not add world / listener / room features to Flexatone as a studio; they belong in Microphony.
+   세계·청자·공간 기능을 Flexatone 스튜디오로 추가하지 않는다.

@@ -20,12 +20,15 @@
 
 import { clamp, roundTo, createSeededRandom, rdpSimplify } from '../../core/math-utils.js';
 import { evaluateCurveObjectY, PARAM_SCHEMAS } from '../../modules/curve-engine.js';
+import { slotEngineIds } from '../../modules/engine-traits.js';
+import { RATE_MIN, RATE_MAX, PROPER_BETA_MAX, clampRate, getTempoLaw, hasTempoLaw, tempoLawIds, normalizeLawParams, convergeRatio, properRate, meetPoints } from './tempo-laws.js';
+import { normalizeVoiceSet, applyVoiceSet } from './tempo-voiceset.js';
+import { normalizeFnSubject, normalizeVoiceSubject, normalizeVoicePitch, isPlainVoiceSubject, isPlainVoicePitch, transformSubject, voicePitchFn } from './tempo-subject.js';
 
-export const RATE_MIN = 0.01;
-export const RATE_MAX = 16;
+export { RATE_MIN, RATE_MAX, PROPER_BETA_MAX, convergeRatio, properRate };
 export const INTEGRATION_STEPS = 2000;
 export const BAKE_RATE = 400; // audio curve points per second / 오디오 곡선 샘플 속도
-export const MAX_TEMPO_VOICES = 8;
+export const MAX_TEMPO_VOICES = 16;
 export const MAX_SUBJECT_NOTES = 48;
 export const LENGTH_MIN = 2;
 export const LENGTH_MAX = 300;
@@ -34,22 +37,29 @@ export const RELEASE_SEC = 0.008; // note release ramp / 릴리즈 램프
 export const STEP_RAMP_SEC = 0.01; // 'steps' bake: pitch ramp at a re-attack
 export const LEGATO_RAMP_SEC = 0.06; // 'continuous' bake: glide that joins a re-attack
 export const MAX_BEATS_PER_VOICE = 20000;
-export const TEMPO_MODES = Object.freeze(['const', 'curve', 'converge']);
+/** The tempo laws (tempo-laws.js: one registerTempoLaw() call each). / 빠르기 법칙 목록 */
+export const TEMPO_MODES = Object.freeze(tempoLawIds());
 export const TEMPO_SCALES = Object.freeze(['lin', 'log']);
 export const BAKE_MODES = Object.freeze(['continuous', 'steps']);
 export const PULSE_KINDS = Object.freeze(['click', 'tick']);
-export const SUBJECT_SOURCES = Object.freeze(['editor', 'glissandoVoice', 'curve']); // curve = a received line (trajectory send) / 받은 선
-export const CURVE_ENGINES = Object.freeze(['expo', 'harmonic', 'bezier', 'plateau', 'trig', 'damped']);
-export const PRESET_IDS = Object.freeze(['nancarrow', 'reich', 'fan', 'golden', 'stagger']);
+export const SUBJECT_SOURCES = Object.freeze(['editor', 'function', 'glissandoVoice', 'curve']); // function = a curve engine · curve = a received line (trajectory send) / 함수 = 곡선 엔진 · curve = 받은 선
+/** Engines of a tempo curve: the shared list of the slot (modules/engine-traits.js). / 템포 곡선의 엔진 = 슬롯 공용 목록 */
+export const CURVE_ENGINES = Object.freeze(slotEngineIds('tempo.curve'));
+export const PRESET_IDS = Object.freeze(['nancarrow', 'reich', 'fan', 'golden', 'stagger', 'twins', 'accel', 'swarm', 'meet', 'mirror', 'sweep']);
 export const PHI = (1 + Math.sqrt(5)) / 2;
 
 const COLORS = ['#38bdf8', '#f59e0b', '#a78bfa', '#34d399', '#f472b6', '#facc15', '#fb7185', '#22d3ee'];
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
-const clampRate = (r) => clamp(Number.isFinite(r) ? r : 1, RATE_MIN, RATE_MAX);
 
 // ==========================================================================
 // Document factories / 문서 팩토리
 // ==========================================================================
+
+/**
+ * A stored tempo curve can be used: an engine of the slot, and drawn points (custom, edited in an envelope window)
+ * only with at least two of them. / 쓸 수 있는 템포 곡선: 슬롯의 엔진, 그린 점(custom)은 두 개 이상일 때만
+ */
+export const okTempoCurve = (engine, c) => CURVE_ENGINES.includes(engine) && (engine !== 'custom' || (Array.isArray(c?.customPoints) && c.customPoints.length >= 2));
 
 /** Compact curve object for a tempo curve (engine + only its own params). / 템포 곡선 객체 */
 export function createTempoCurve(engine = 'expo', over = {}) {
@@ -106,7 +116,7 @@ function baseDoc(over) {
   };
 }
 
-/** The five presets. / 프리셋 5종 */
+/** The presets. / 프리셋 */
 export const TEMPO_PRESETS = Object.freeze({
   nancarrow: () => baseDoc({
     preset: 'nancarrow',
@@ -138,10 +148,69 @@ export const TEMPO_PRESETS = Object.freeze({
     subject: { notes: FAN_SUBJECT.map((x) => ({ ...x })), source: 'editor', voiceIndex: 0, bpmRef: 90 },
     voices: [1, PHI, PHI * PHI].map((r, i) => createTempoVoice(i, { name: ['1', 'φ', 'φ²'][i], transpose: [-12, 0, 12][i], tempo: { mode: 'const', ratio: roundTo(r, 6) } })),
   }),
+  // The twin paradox as a canon: one voice stays home, the others travel out and back at 60 %, 80 % and 95 % of the
+  // speed of light. They are back in the same place together — and each traveller has fallen behind by a different amount.
+  // 쌍둥이 역설 카논: 한 성부는 집에 머물고 나머지는 광속의 60 · 80 · 95 %로 다녀옴. 같은 자리로 돌아오지만 저마다 다르게 뒤처짐.
+  twins: () => baseDoc({
+    preset: 'twins',
+    length: 32,
+    subject: { notes: CANON_SUBJECT.map((x) => ({ ...x })), source: 'editor', voiceIndex: 0, bpmRef: 132 },
+    voices: [0, 0.6, 0.8, 0.95].map((beta, i) => createTempoVoice(i, {
+      name: beta ? `β ${beta}` : 'home', transpose: [0, 7, 12, -12][i],
+      tempo: beta ? { mode: 'proper', ratio: 1, beta, trips: 1, well: 0 } : { mode: 'const', ratio: 1 },
+    })),
+  }),
   stagger: () => baseDoc({
     preset: 'stagger',
     length: 24,
     voices: [0, -2, -4, -6].map((s0, i) => createTempoVoice(i, { name: `+${-s0}s`, start: s0, transpose: [0, 7, 12, -12][i] })),
+  }),
+  // Acceleration canon: the same start, each voice speeds up a little more than the one before — the acceleration
+  // of the voices is one list in "Voices together". / 가속 캐논: 같은 출발, 보이스마다 조금씩 더 가속 (가속은 “보이스 함께”의 목록 하나)
+  accel: () => baseDoc({
+    preset: 'accel',
+    length: 36,
+    voices: [0, 1, 2, 3, 4].map((i) => createTempoVoice(i, { name: `a${i + 1}`, transpose: [-12, 0, 7, 12, 19][i], baseGain: 0.6, tempo: { mode: 'accel', ratio: 0.6, accel: 0, accelKind: 'geo' } })),
+    voiceSet: { accel: { mode: 'list', list: '0 0.01 0.02 0.03 0.04', min: 0, max: 0.04, scale: 'lin' } },
+  }),
+  // Coupled voices: five slightly different tempos that hear one another and fall into step.
+  // 결합 보이스: 조금씩 다른 다섯 템포가 서로를 듣고 발을 맞춤
+  swarm: () => baseDoc({
+    preset: 'swarm',
+    length: 40,
+    subject: { notes: PHASE_SUBJECT.map((x) => ({ ...x })), source: 'editor', voiceIndex: 0, bpmRef: 240 },
+    pulse: { audible: true, kind: 'tick', accentFirst: true, level: 0.35 },
+    voices: [0, 1, 2, 3, 4].map((i) => createTempoVoice(i, { name: `k${i + 1}`, transpose: [0, 0, 12, -12, 7][i], baseGain: 0.55, tempo: { mode: 'kuramoto', ratio: 1, couple: 0.1 }, timbre: { sine: 0.4, tri: 0.6, saw: 0.05, sqr: 0.05, rich: 0.25 } })),
+    voiceSet: {
+      ratio: { mode: 'list', list: '0.95 0.975 1 1.025 1.05', min: 0.95, max: 1.05, scale: 'log' },
+      start: { mode: 'list', list: '0 -0.3 -0.6 -0.9 -1.2', min: -1.2, max: 0, scale: 'lin' },
+    },
+  }),
+  // Meeting points: four voices are at the same place of the score at 8, 16, 24 and 32 s (each a loop start) and go
+  // their own way in between. / 만남점: 네 보이스가 8 · 16 · 24 · 32초에 악보의 같은 자리(루프 시작)에 있고 그 사이는 제각각
+  meet: () => baseDoc({
+    preset: 'meet',
+    length: 36,
+    meet: { points: [{ T: 8, s: 5 }, { T: 16, s: 10 }, { T: 24, s: 20 }, { T: 32, s: 25 }] },
+    voices: [0, 1, 2, 3].map((i) => createTempoVoice(i, { name: `m${i + 1}`, transpose: [-12, 0, 7, 12][i], tempo: { mode: 'meet', ratio: 1, swing: 0 } })),
+    voiceSet: { swing: { mode: 'list', list: '-0.6 -0.2 0.2 0.6', min: -0.6, max: 0.6, scale: 'lin' } },
+  }),
+  // Mirror canon: the subject, its inversion, its retrograde and the retrograde inversion, entering one after another.
+  // 거울 캐논: 주제 · 전위 · 역행 · 역행 전위가 차례로 진입
+  mirror: () => baseDoc({
+    preset: 'mirror',
+    length: 30,
+    voices: [[false, 1], [false, -1], [true, 1], [true, -1]].map(([retro, scale], i) => createTempoVoice(i, {
+      name: ['P', 'I', 'R', 'RI'][i], start: -2.5 * i, transpose: [0, 0, 12, -12][i], subj: { retro, scale, axis: 0 },
+    })),
+  }),
+  // Function subject + tape: the subject is a curve-engine line, and each voice's pitch follows its own tempo like a tape.
+  // 함수 주제 + 테이프: 주제는 곡선 엔진의 선, 보이스의 음고는 테이프처럼 자기 템포를 따름
+  sweep: () => baseDoc({
+    preset: 'sweep',
+    length: 32,
+    subject: { notes: FAN_SUBJECT.map((x) => ({ ...x })), source: 'function', voiceIndex: 0, bpmRef: 120, fn: { curve: createTempoCurve('trig'), lo: 57, hi: 69, len: 4, steps: 0, snap: true } },
+    voices: [0, 1, 2].map((i) => createTempoVoice(i, { name: ['tape ↗', 'steady', 'tape ↘'][i], transpose: [0, -12, 12][i], tempo: [{ mode: 'accel', ratio: 0.5, accel: 0.04, accelKind: 'geo' }, { mode: 'const', ratio: 1 }, { mode: 'accel', ratio: 2, accel: -0.04, accelKind: 'geo' }][i], pitch: i === 1 ? undefined : { on: false, lo: 0, hi: 12, tape: 1 } })),
   }),
 });
 
@@ -192,23 +261,34 @@ export function normalizeTempoDoc(raw) {
       muted: !!v?.muted,
       solo: !!v?.solo,
       timbre: { ...base.timbre, ...(v?.timbre || {}) },
-      tempo: {
+      // what the voice does to the subject / its pitch over time — kept only once used (tempo-subject.js)
+      // 보이스가 주제에 하는 일 / 시간에 따른 음고 — 쓴 적이 있을 때만 보관
+      ...(v?.subj && typeof v.subj === 'object' ? { subj: normalizeVoiceSubject(v.subj) } : {}),
+      ...(v?.pitch && typeof v.pitch === 'object' ? { pitch: normalizeVoicePitch(v.pitch, () => createTempoCurve('expo'), okTempoCurve) } : {}),
+      tempo: cleanTempo({
         ...tp,
-        mode: TEMPO_MODES.includes(tp.mode) ? tp.mode : 'const',
+        mode: hasTempoLaw(tp.mode) ? tp.mode : 'const',
         ratio: clampRate(num(tp.ratio, 1)),
         lo: clampRate(num(tp.lo, 0.5)),
         hi: clampRate(num(tp.hi, 2)),
         scale: TEMPO_SCALES.includes(tp.scale) ? tp.scale : 'log',
-        curve: tp.curve && typeof tp.curve === 'object' && CURVE_ENGINES.includes(tp.curve.engine) ? tp.curve : createTempoCurve('expo'),
-      },
+        // proper time: top speed as a share of c, number of round trips over the piece, depth of the gravity well at the far point
+        // 고유 시간: 광속 대비 최고 속력, 곡 전체의 왕복 횟수, 먼 지점의 중력 우물 깊이
+        beta: clamp(num(tp.beta, 0.8), 0, PROPER_BETA_MAX),
+        trips: clamp(num(tp.trips, 1), 0.25, 16),
+        well: clamp(num(tp.well, 0), 0, 0.95),
+        curve: tp.curve && typeof tp.curve === 'object' && okTempoCurve(tp.curve.engine, tp.curve) ? tp.curve : createTempoCurve('expo'),
+      }),
     };
   });
   const cv = { ...d.converge, ...(o.converge || {}) };
   const ratios = (Array.isArray(cv.ratios) && cv.ratios.length ? cv.ratios : [3, 4, 5]).slice(0, MAX_TEMPO_VOICES).map((r) => clamp(num(r, 1), 0.01, 64));
   const length = clamp(num(o.length, d.length), LENGTH_MIN, LENGTH_MAX);
-  return {
+  const voiceSet = normalizeVoiceSet(o.voiceSet);
+  const { voiceSet: _vs, meet: _meet, ...oRest } = o;
+  const out = {
     ...d,
-    ...o,
+    ...oRest,
     seed: Math.max(1, Math.round(num(o.seed, 1))) >>> 0,
     subject: {
       notes: notes.length ? notes : d.subject.notes,
@@ -217,6 +297,10 @@ export function normalizeTempoDoc(raw) {
       bpmRef: clamp(num(subj.bpmRef, 120), 20, 480),
       curve: Array.isArray(subj.curve) ? subj.curve.filter((p) => p && Number.isFinite(Number(p.s)) && Number.isFinite(Number(p.midi))).slice(0, 512).map((p) => ({ s: Number(p.s), midi: Number(p.midi) })) : [],
       curveLen: clamp(num(subj.curveLen, 0), 0, LENGTH_MAX),
+      // the source in use before the Curve Engine switched the function subject on (ui/curve-places.js) / 곡선 엔진이 함수 주제를 켜기 전의 소스
+      ...(SUBJECT_SOURCES.includes(subj.before) && subj.source === 'function' ? { before: subj.before } : {}),
+      // function subject (tempo-subject.js), kept once it exists / 함수 주제 (생긴 뒤에만 보관)
+      ...(subj.fn || subj.source === 'function' ? { fn: normalizeFnSubject(subj.fn, () => createTempoCurve('harmonic'), okTempoCurve) } : {}),
     },
     length,
     voices,
@@ -226,6 +310,17 @@ export function normalizeTempoDoc(raw) {
     pulse: { ...d.pulse, ...(o.pulse || {}), kind: PULSE_KINDS.includes(o.pulse?.kind) ? o.pulse.kind : d.pulse.kind, level: clamp(num(o.pulse?.level, d.pulse.level), 0, 1.5) },
     quantizeBake: BAKE_MODES.includes(o.quantizeBake) ? o.quantizeBake : 'continuous',
   };
+  // meeting points of the 'meet' law, kept once they exist / 만남점 (생긴 뒤에만 보관)
+  if (o.meet && typeof o.meet === 'object') out.meet = { points: meetPoints({ length, meet: o.meet }) };
+  // "Voices together": one function over the voices instead of a value per voice (tempo-voiceset.js) / 보이스 함께
+  if (Object.keys(voiceSet).length) out.voiceSet = voiceSet;
+  return applyVoiceSet(out);
+}
+
+/** Law parameters of a voice's tempo, cleaned; a per-voice drift ε stays only as a number. / 법칙 파라미터 정리 */
+function cleanTempo(tp) {
+  if ('eps' in tp) { if (tp.eps !== null && Number.isFinite(Number(tp.eps))) tp.eps = clamp(Number(tp.eps), -0.2, 0.2); else delete tp.eps; }
+  return normalizeLawParams(tp);
 }
 
 // ==========================================================================
@@ -321,7 +416,6 @@ export function attackDistances(sub, s, loop) {
 // Tempo tracks: s(u) and its inverse / 악보 위치 s(u)와 역변환
 // ==========================================================================
 
-/** Rate function of one voice (×speed, clamped ≥ RATE_MIN). / 보이스 i의 템포 곡선 r_i(u) */
 /**
  * Position of voice i among the lines of the document: linked pieces (🔗, core/line-clip.js) of one voice
  * count once, so cutting a voice changes neither its own tempo nor the phasing / convergence of the
@@ -339,63 +433,161 @@ export function voiceLineIndex(doc, i) {
   return Math.max(0, n);
 }
 
-export function voiceRateFn(doc, i) {
-  const v = doc.voices[i];
-  const tp = v.tempo;
-  const T = doc.length;
-  const li = voiceLineIndex(doc, i);
-  const phase = doc.phasing?.enabled ? 1 + li * num(doc.phasing.epsilon, 0) : 1;
-  if (tp.mode === 'curve') {
-    const lo = clampRate(tp.lo);
-    const hi = clampRate(tp.hi);
-    const curve = tp.curve;
-    const log = tp.scale === 'log';
-    return { constRate: null, fn: (u) => {
-      const c = evaluateCurveObjectY(curve, clamp(u / T, 0, 1));
-      return clampRate((log ? lo * Math.pow(hi / lo, c) : lo + (hi - lo) * c) * phase);
-    } };
-  }
-  const base = tp.mode === 'converge'
-    ? convergeRatio(doc, li) * num(doc.converge?.r0, 0.25)
-    : num(tp.ratio, 1);
-  const r = clampRate(base * phase);
-  return { constRate: r, fn: () => r };
+/** Phasing factor of voice i: (1 + ε) from "Voices together", else (1 + line·ε) when Phasing is on. / 페이징 배수 */
+export function voicePhase(doc, i) {
+  const tp = doc.voices[i].tempo;
+  if (getTempoLaw(tp.mode).phase === false) return 1;
+  if (Number.isFinite(tp.eps)) return 1 + tp.eps;
+  return doc.phasing?.enabled ? 1 + voiceLineIndex(doc, i) * num(doc.phasing.epsilon, 0) : 1;
 }
 
-/** ρ_i of the convergence canon (ratios cycle when there are more voices). */
-export function convergeRatio(doc, i) {
-  const rs = doc.converge?.ratios || [1];
-  return num(rs[i % rs.length], 1);
+const lawContext = (doc, i) => ({ doc, i, li: voiceLineIndex(doc, i), T: doc.length });
+
+/**
+ * Rate function of one voice (×speed, clamped ≥ RATE_MIN), from its tempo law (tempo-laws.js).
+ * `anchor` { u, s } = the law fixes the score position at one time itself.
+ * 보이스 i의 배속 함수 r_i(u) — 그 보이스의 빠르기 법칙에서. anchor = 법칙이 한 시각의 악보 위치를 스스로 정함
+ */
+export function voiceRateFn(doc, i) {
+  const tp = doc.voices[i].tempo;
+  const phase = voicePhase(doc, i);
+  const out = getTempoLaw(tp.mode).rate(tp, lawContext(doc, i));
+  if (out.constRate !== null && out.constRate !== undefined) { const r = clampRate(out.constRate * phase); return { constRate: r, fn: () => r, anchor: out.anchor || null, breaks: null }; }
+  return { constRate: null, fn: (u) => clampRate(out.fn(u) * phase), anchor: out.anchor || null, breaks: out.breaks || null };
 }
 
 /**
  * Integrate a rate function over [0, T] (trapezoid, N steps). cum[k] = ∫₀^{u_k} r.
  * 사다리꼴 적분.
  */
-export function integrateRate(rateFn, T, N = INTEGRATION_STEPS) {
+export function integrateRate(rateFn, T, N = INTEGRATION_STEPS, breaks = null) {
   const h = T / N;
   const r = new Float64Array(N + 1);
   const cum = new Float64Array(N + 1);
   for (let k = 0; k <= N; k++) r[k] = clampRate(rateFn(k * h));
-  for (let k = 0; k < N; k++) cum[k + 1] = cum[k] + 0.5 * h * (r[k] + r[k + 1]);
-  return { T, N, h, r, cum };
+  // `breaks` = times at which the rate jumps (a law says so). The step that holds one is kept as two straight parts
+  // (brk: step → { into, rL, rR, cum at the break }), so position, rate and the inverse stay exact through the jump.
+  // breaks = 배속이 뛰는 시각. 그 칸은 직선 두 조각으로 보관 → 위치 · 배속 · 역변환이 뜀을 지나도 정확
+  let brk = null;
+  for (const b of breaks || []) {
+    if (!(b > 0 && b < T)) continue;
+    const k = Math.min(N - 1, Math.floor(b / h));
+    const into = b - k * h;
+    if (into < 1e-9 * T || h - into < 1e-9 * T || brk?.has(k)) continue;
+    const eps = 1e-9 * T;
+    (brk || (brk = new Map())).set(k, { into, rL: clampRate(rateFn(b - eps)), rR: clampRate(rateFn(b + eps)), cum: 0 });
+  }
+  for (let k = 0; k < N; k++) {
+    const q = brk?.get(k);
+    if (q) { q.cum = cum[k] + 0.5 * q.into * (r[k] + q.rL); cum[k + 1] = q.cum + 0.5 * (h - q.into) * (q.rR + r[k + 1]); }
+    else cum[k + 1] = cum[k] + 0.5 * h * (r[k] + r[k + 1]);
+  }
+  return brk ? { T, N, h, r, cum, brk } : { T, N, h, r, cum };
 }
 
-/** Build a track { s0, constRate, T, N, h, r, cum } for voice i (s0 solved for convergence). */
-export function buildTrack(doc, i, { numeric = false } = {}) {
-  const T = doc.length;
-  const { constRate, fn } = voiceRateFn(doc, i);
-  const tr = integrateRate(fn, T);
-  tr.constRate = numeric ? null : constRate; // numeric: force the integrated path (self-check)
-  tr.s0 = 0;
+/** Where a track starts: fixed by the law's anchor, else by Convergence, else the voice's Score offset. / 트랙의 s0 */
+function solveStart(doc, i, tr, anchor) {
   const cv = doc.converge;
-  if (cv?.enabled) {
-    // Nancarrow convergence: s_i(Tc) = sc  ⇒  s0_i = sc − ∫₀^Tc r_i   (analytic for constant r)
-    tr.s0 = cv.sc - (constRate !== null ? constRate * cv.Tc : integralAt(tr, cv.Tc));
-  } else {
-    tr.s0 = num(doc.voices[i].start, 0);
-  }
+  const at = anchor || (cv?.enabled ? { u: cv.Tc, s: cv.sc } : null);
+  // s_i(at.u) = at.s  ⇒  s0_i = at.s − ∫₀^at.u r_i   (analytic for constant r)
+  return at ? at.s - integralAt(tr, at.u) : num(doc.voices[i].start, 0);
+}
+
+function buildSingle(doc, i, numeric = false) {
+  const { constRate, fn, anchor, breaks } = voiceRateFn(doc, i);
+  const tr = integrateRate(fn, doc.length, INTEGRATION_STEPS, breaks);
+  tr.constRate = constRate;
+  tr.s0 = 0;
+  tr.s0 = solveStart(doc, i, tr, anchor);
+  if (numeric) tr.constRate = null; // numeric: force the integrated path (self-check)
   return tr;
+}
+
+/** Loop length of the note editor's subject (used when a coupled law is asked for one track without a subject). */
+const editorLength = (doc) => buildSubjectFromNotes(doc.subject?.notes, doc.subject?.bpmRef).L;
+
+/**
+ * Build a track { s0, constRate, T, N, h, r, cum } for voice i (s0 solved for convergence). A voice of a coupled
+ * law needs every voice: its track comes out of buildTracks (L = loop length; default: the note editor's subject).
+ */
+export function buildTrack(doc, i, { numeric = false, L = null } = {}) {
+  if (getTempoLaw(doc.voices[i].tempo.mode).coupled) return buildTracks(doc, L ?? editorLength(doc))[i];
+  return buildSingle(doc, i, numeric);
+}
+
+/**
+ * Tracks of every voice. Voices of a coupled law (their rate depends on where the other voices are in the loop of
+ * length L) are solved together: Heun steps on the integration grid, forward and backward from the time at which
+ * their positions are known (u = 0 with each voice's Score offset, or the convergence point when Convergence is on —
+ * snapped to the nearest grid step for the coupling, exact for the position). Linked pieces of one voice are one
+ * oscillator. / 모든 보이스의 트랙. 결합 법칙의 보이스는 함께 풂 (Heun, 위치를 아는 시각에서 앞뒤로). 링크된 조각은 진동자 하나
+ */
+export function buildTracks(doc, L) {
+  const n = doc.voices.length;
+  const tracks = new Array(n);
+  const lineOf = doc.voices.map((_, i) => voiceLineIndex(doc, i));
+  const first = new Map();
+  lineOf.forEach((li, i) => { if (!first.has(li)) first.set(li, i); });
+  const reps = [];
+  for (let i = 0; i < n; i++) {
+    const coupled = L > 0 && !!getTempoLaw(doc.voices[i].tempo.mode).coupled;
+    if (!coupled) tracks[i] = buildSingle(doc, i);
+    else if (first.get(lineOf[i]) === i) reps.push(i);
+  }
+  if (!reps.length) return tracks;
+  const T = doc.length;
+  const N = INTEGRATION_STEPS;
+  const h = T / N;
+  const cv = doc.converge;
+  const anchor = cv?.enabled ? { u: cv.Tc, s: cv.sc } : null;
+  const kA = anchor ? clamp(Math.round(anchor.u / h), 0, N) : 0;
+  const fixed = [...first.values()].filter((i) => !reps.includes(i));
+  const m = reps.length;
+  const tps = reps.map((i) => doc.voices[i].tempo);
+  const laws = tps.map((tp) => getTempoLaw(tp.mode));
+  const ctxs = reps.map((i) => lawContext(doc, i));
+  const phases = reps.map((i) => voicePhase(doc, i));
+  const R = reps.map(() => new Float64Array(N + 1));
+  const sA = reps.map((i) => (anchor ? anchor.s : num(doc.voices[i].start, 0)));
+  // which lines each coupled voice listens to (null = all): 1-based line numbers from the law / 듣는 줄 (null = 전부)
+  const hears = laws.map((law, a) => { const list = law.hears ? law.hears(tps[a]) : null; return list ? new Set(list.map((x) => x - 1)) : null; });
+  const fixedLine = fixed.map((j) => lineOf[j]);
+  const repLine = reps.map((i) => lineOf[i]);
+  const deriv = (u, S) => {
+    const base = fixed.map((j) => evalS(tracks[j], u));
+    return S.map((sa, a) => {
+      const h = hears[a];
+      const others = [];
+      for (let j = 0; j < base.length; j++) if (!h || h.has(fixedLine[j])) others.push(base[j]);
+      for (let b = 0; b < m; b++) if (b !== a && (!h || h.has(repLine[b]))) others.push(S[b]);
+      return clampRate(laws[a].coupled(tps[a], ctxs[a], sa, others, L) * phases[a]);
+    });
+  };
+  const rA = deriv(kA * h, sA);
+  rA.forEach((r, a) => { R[a][kA] = r; });
+  const march = (dir) => {
+    const S = sA.slice();
+    let r = rA;
+    for (let k = kA; dir > 0 ? k < N : k > 0; k += dir) {
+      const u1 = (k + dir) * h;
+      const r1 = deriv(u1, S.map((x, a) => x + dir * h * r[a]));
+      for (let a = 0; a < m; a++) S[a] += dir * h * 0.5 * (r[a] + r1[a]);
+      r = deriv(u1, S);
+      for (let a = 0; a < m; a++) R[a][k + dir] = r[a];
+    }
+  };
+  march(1);
+  march(-1);
+  reps.forEach((i, a) => {
+    const r = R[a];
+    const cum = new Float64Array(N + 1);
+    for (let k = 0; k < N; k++) cum[k + 1] = cum[k] + 0.5 * h * (r[k] + r[k + 1]);
+    const tr = { T, N, h, r, cum, constRate: null, s0: 0 };
+    tr.s0 = solveStart(doc, i, tr, null);
+    tracks[i] = tr;
+  });
+  for (let i = 0; i < n; i++) if (!tracks[i]) tracks[i] = tracks[first.get(lineOf[i])];
+  return tracks;
 }
 
 /** ∫₀ᵘ r for a numeric track (exact for the piecewise-linear rate). / 구간 내 정확한 2차식 */
@@ -406,6 +598,12 @@ export function integralAt(tr, u) {
   if (u >= tr.T) return cum[N] + (u - tr.T) * r[N];
   const k = Math.min(N - 1, Math.floor(u / h));
   const tau = u - k * h;
+  const q = tr.brk?.get(k);
+  if (q) { // a step with a rate jump: two straight parts / 배속이 뛰는 칸
+    if (tau <= q.into) return cum[k] + tau * r[k] + (tau * tau * (q.rL - r[k])) / (2 * q.into);
+    const t2 = tau - q.into;
+    return q.cum + t2 * q.rR + (t2 * t2 * (r[k + 1] - q.rR)) / (2 * (h - q.into));
+  }
   return cum[k] + tau * r[k] + (tau * tau * (r[k + 1] - r[k])) / (2 * h);
 }
 
@@ -421,6 +619,8 @@ export function rateAt(tr, u) {
   if (u <= 0) return r[0];
   if (u >= tr.T) return r[N];
   const k = Math.min(N - 1, Math.floor(u / h));
+  const q = tr.brk?.get(k);
+  if (q) { const tau = u - k * h; return tau <= q.into ? r[k] + (tau / q.into) * (q.rL - r[k]) : q.rR + ((tau - q.into) / (h - q.into)) * (r[k + 1] - q.rR); }
   return r[k] + ((u - k * h) / h) * (r[k + 1] - r[k]);
 }
 
@@ -434,12 +634,11 @@ export function invertS(tr, s) {
   let lo = 0;
   let hi = N;
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cum[m] <= c) lo = m; else hi = m; }
-  const rem = c - cum[lo];
-  const a = (r[lo + 1] - r[lo]) / (2 * h);
-  const b = r[lo];
   // a τ² + b τ − rem = 0, stable root / 안정적인 근
-  const tau = Math.abs(a) < 1e-15 ? rem / b : (2 * rem) / (b + Math.sqrt(Math.max(0, b * b + 4 * a * rem)));
-  return lo * h + tau;
+  const root = (a, b, rem) => (Math.abs(a) < 1e-15 ? rem / b : (2 * rem) / (b + Math.sqrt(Math.max(0, b * b + 4 * a * rem))));
+  const q = tr.brk?.get(lo);
+  if (q) return c <= q.cum ? lo * h + root((q.rL - r[lo]) / (2 * q.into), r[lo], c - cum[lo]) : lo * h + q.into + root((r[lo + 1] - q.rR) / (2 * (h - q.into)), q.rR, c - q.cum);
+  return lo * h + root((r[lo + 1] - r[lo]) / (2 * h), r[lo], c - cum[lo]);
 }
 
 /** Times u ∈ [uFrom, uTo] where s(u) = k·step (k integer, s ≥ sMin). / s(u) = k·step 가 되는 시각 */
@@ -471,8 +670,8 @@ function subjectSignature(sub) {
 /** Signature of every input the bake reads (timbre / gain / mute / pulse / transpose excluded). */
 export function tempoSignature(doc, sub) {
   return JSON.stringify([
-    doc.length, subjectSignature(sub), doc.converge, doc.phasing,
-    doc.voices.map((v) => [...TIMING_KEYS.map((k) => v[k]), v.tempo, v.clip || 0]),
+    doc.length, subjectSignature(sub), doc.converge, doc.phasing, doc.meet || 0,
+    doc.voices.map((v) => [...TIMING_KEYS.map((k) => v[k]), v.tempo, v.clip || 0, isPlainVoiceSubject(v.subj) ? 0 : v.subj, isPlainVoicePitch(v.pitch) ? 0 : v.pitch, v.link?.on ? v.link.id : 0]),
   ]);
 }
 
@@ -490,8 +689,19 @@ export function bakeTempo(doc, sub) {
   const T = doc.length;
   const L = sub.L;
   const nS = Math.ceil(T * BAKE_RATE) + 1;
+  const tracks = buildTracks(doc, L);
+  // the subject as each voice plays it (backwards / intervals scaled): one copy per distinct setting / 보이스가 연주하는 주제
+  const subCache = new Map();
+  const subOf = (sj) => {
+    if (isPlainVoiceSubject(sj)) return sub;
+    const k = JSON.stringify(sj);
+    if (!subCache.has(k)) subCache.set(k, transformSubject(sub, sj));
+    return subCache.get(k);
+  };
   const voices = doc.voices.map((v, i) => {
-    const tr = buildTrack(doc, i);
+    const tr = tracks[i];
+    const subV = subOf(v.subj);
+    const pitchFn = voicePitchFn(v.pitch, T, (u) => rateAt(tr, u)); // transposition curve + tape / 조옮김 곡선 + 테이프
     // audible window: s ≥ 0 and (loop or s < L), u ∈ [0, T] / 발음 구간
     const uOn0 = clamp(invertS(tr, 0), 0, T);
     const uOff0 = v.loop ? T : clamp(invertS(tr, L), 0, T);
@@ -534,9 +744,9 @@ export function bakeTempo(doc, sub) {
       if (!has || u < uOn0 - 1e-9 || u > uOff0 + 1e-9 || s < 0) { gain[j] = 0; midi[j] = NaN; continue; }
       const k = Math.floor(s / L);
       const tau = s - k * L;
-      midi[j] = subjectMidiAt(sub, tau, k === 0);
+      midi[j] = subjectMidiAt(subV, tau, k === 0) + (pitchFn ? pitchFn(u) : 0);
       const r = rateAt(tr, u);
-      const { since, to } = attackDistances(sub, s, v.loop);
+      const { since, to } = attackDistances(subV, s, v.loop);
       const g = Math.min(1, since / r / ATTACK_SEC) * Math.min(1, to / r / RELEASE_SEC);
       gainAll[j] = clamp(g, 0, 1);
       gain[j] = u < uOn - 1e-9 || u > uOff + 1e-9 ? 0 : gainAll[j];
@@ -549,7 +759,7 @@ export function bakeTempo(doc, sub) {
     let lo = Infinity;
     let hi = -Infinity;
     for (let j = 0; j < nS; j++) if (gainAll[j] > 0) { lo = Math.min(lo, midi[j]); hi = Math.max(hi, midi[j]); }
-    return { id: v.id, index: i, track: tr, uOn, uOff, uOn0, uOff0, clipped, has, segments, loopStarts, beats, accents, midi, gain, gainAll, midiLo: lo, midiHi: hi };
+    return { id: v.id, index: i, track: tr, sub: subV, pitchFn, uOn, uOff, uOn0, uOff0, clipped, has, segments, loopStarts, beats, accents, midi, gain, gainAll, midiLo: lo, midiHi: hi };
   });
   const result = { key, T, L, beat: sub.beat, rate: BAKE_RATE, samples: nS, voices, subject: sub, map: new Map(voices.map((b) => [b.id, b])) };
   cache = { key, result, count: cache.count + 1, ms: (globalThis.performance || Date).now() - t0 };
@@ -614,7 +824,7 @@ function simplifyTo(points, maxN) {
  * @returns {{ u0, u1, mLo, mHi, customPoints, gainPoints }}
  */
 export function segmentToVoiceCurves(bake, bv, seg, mode = 'continuous') {
-  const sub = bake.subject;
+  const sub = bv.sub || bake.subject;
   const tr = bv.track;
   const dur = seg.u1 - seg.u0;
   const n = clamp(Math.ceil(dur * 1000), 64, 20000);
@@ -624,7 +834,7 @@ export function segmentToVoiceCurves(bake, bv, seg, mode = 'continuous') {
   for (let j = 0; j <= n; j++) {
     const u = seg.u0 + (j / n) * dur;
     const s = Math.max(seg.k * bake.L, Math.min((seg.k + 1) * bake.L - 1e-9, evalS(tr, u)));
-    const m = bakeMidiAt(sub, tr, u, s, mode);
+    const m = bakeMidiAt(sub, tr, u, s, mode) + (bv.pitchFn ? bv.pitchFn(u) : 0);
     raw.push({ x: j / n, m, s, u });
     mLo = Math.min(mLo, m);
     mHi = Math.max(mHi, m);

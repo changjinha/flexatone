@@ -35,7 +35,7 @@ const listeners = new Set();
 let renderCount = 0;
 
 const idOf = (target, content, sampleRate) => `${target}|${content}|${sampleRate}`;
-const notify = (target) => { for (const fn of listeners) { try { fn(target); } catch (err) { console.error(err); } } };
+const notify = (target, info) => { for (const fn of listeners) { try { fn(target, info); } catch (err) { console.error(err); } } };
 
 /** Register the renderer (audio/instance-render.js). / 렌더러 등록 */
 export function setInstanceRenderer(r) { renderer = r; }
@@ -43,7 +43,10 @@ export const hasInstanceRenderer = () => !!renderer;
 /** The registered renderer (tests swap it for a mock and put it back). / 등록된 렌더러 (테스트용) */
 export const getInstanceRenderer = () => renderer;
 
-/** Told when a buffer became ready or a target changed. Returns unsubscribe. / 버퍼 준비 알림 구독 */
+/**
+ * Told when a buffer became ready or a target changed: fn(target, info?) — after a render, info =
+ * { content, sampleRate, key, buffer }. Returns unsubscribe. / 버퍼 준비 알림 구독 (렌더 후에는 info 포함)
+ */
 export function onInstanceBuffer(fn) { listeners.add(fn); return () => listeners.delete(fn); }
 
 /** Number of real renders so far (diagnostics / self-checks). / 실제 렌더 횟수 */
@@ -102,7 +105,22 @@ async function run(id, target, content, sampleRate, key, chain = []) {
   cache.delete(id); // most recently used last / 최근 사용을 뒤로
   cache.set(id, e);
   trim();
-  notify(target);
+  notify(target, { content, sampleRate, key, buffer: e.buffer });
+}
+
+/**
+ * The cached buffer of a target for its current key, at any sample rate (preferred rate first) — never starts a
+ * render. null when nothing current is cached. / 캐시에 있는 현재 버퍼 (렌더를 시작하지 않음)
+ * @returns {{ buffer: AudioBuffer, key: string } | null}
+ */
+export function peekInstanceBuffer({ target, content = 'doc', sampleRate = 48000, key = null }) {
+  const k = key ?? describeInstance(target, content).key;
+  if (!k) return null;
+  const pre = `${target}|${content}|`;
+  const pref = cache.get(idOf(target, content, sampleRate));
+  if (pref?.buffer && pref.key === k) return { buffer: pref.buffer, key: k };
+  for (const [id, e] of cache) if (id.startsWith(pre) && e.buffer && e.key === k) return { buffer: e.buffer, key: k };
+  return null;
 }
 
 /**

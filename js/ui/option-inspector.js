@@ -55,9 +55,13 @@ export const HELP_DB = {
     en: E('Curl Turbulence', 'Divergence-free noise: swirls without sources or sinks.', 'The velocity is the curl of a smooth value-noise N, so it rotates particles without compressing them. Frequency sets the eddy size.', 'v = (∂N/∂y, −∂N/∂x),  ∇·v = 0'),
     ko: E('컬 난류', '발산 없는 노이즈: 소스·싱크 없이 소용돌이만 만듭니다.', '속도는 부드러운 값 노이즈 N의 회전(curl)이라 입자를 압축하지 않고 회전시킵니다. 주파수는 소용돌이 크기를 정합니다.', 'v = (∂N/∂y, −∂N/∂x),  ∇·v = 0'),
   },
+  'field.fn': {
+    en: E('User Function', 'Type your own field: ẋ(x, y) pushes along time, ẏ(x, y) pushes in pitch; it is added to the layer.', 'x = seconds / 4, y = (MIDI − 60) / 24, so y = 0 is C4 and one unit is two octaves. Every other letter in the formulas is a variable: it gets a slider as soon as you type it (min / max under the slider); Enter or leaving the box removes the ones no longer used. Functions: sin cos tan exp ln sqrt abs pow min max clamp step smoothstep …, constants pi, e. A formula with an error adds nothing.', 'V += (ẋ(x, y), ẏ(x, y)),  |V| ≤ 20'),
+    ko: E('사용자 함수', '장을 직접 입력합니다: ẋ(x, y)는 시간 방향, ẏ(x, y)는 음고 방향으로 밀고, 레이어에 더해집니다.', 'x = 초 / 4, y = (MIDI − 60) / 24 — y = 0이 C4, 1 = 두 옥타브. 식 안의 나머지 글자는 변수: 입력하는 즉시 슬라이더가 생기고 (아래에 최소 / 최대), Enter나 칸을 떠나면 안 쓰는 변수는 사라집니다. 함수: sin cos tan exp ln sqrt abs pow min max clamp step smoothstep …, 상수 pi, e. 오류가 있는 식은 아무것도 더하지 않습니다.', 'V += (ẋ(x, y), ẏ(x, y)),  |V| ≤ 20'),
+  },
   'field.wellGrid': {
-    en: E('Pitch Well Grid / Pull', 'Gaussian potential wells that snap the pitch toward a tuning grid.', 'Off · 12-TET (semitones) · 24-TET (quarter tones) · Pentatonic (0 2 4 7 9) · Overtone Series (n·f_fund). The pull is strongest just next to a well (width 0.035 in y).', 'v_y += 12·k·Δy·exp(−Δy² / (2·0.035²)),  Δy = y_target − y'),
-    ko: E('음정 우물 격자 / 인력', '음고를 조율 격자로 끌어당기는 가우시안 퍼텐셜 우물.', '끄기 · 12-TET(반음) · 24-TET(사분음) · 5음 음계(0 2 4 7 9) · 배음열(n·f_기음). 우물 바로 옆에서 인력이 가장 큽니다(y 폭 0.035).', 'v_y += 12·k·Δy·exp(−Δy² / (2·0.035²)),  Δy = y_target − y'),
+    en: E('Pitch Well Grid / Pull', 'Gaussian potential wells that snap the pitch toward a tuning grid.', 'Off · 12-TET (semitones) · 24-TET (quarter tones) · N-TET (N equal steps per octave, 1–72) · Pentatonic (0 2 4 7 9) · Overtone Series (n·f_fund). The pull is strongest just next to a well (width 0.035 in y).', 'v_y += 12·k·Δy·exp(−Δy² / (2·0.035²)),  Δy = y_target − y'),
+    ko: E('음정 우물 격자 / 인력', '음고를 조율 격자로 끌어당기는 가우시안 퍼텐셜 우물.', '끄기 · 12-TET(반음) · 24-TET(사분음) · N평균율(옥타브를 N등분, 1–72) · 5음 음계(0 2 4 7 9) · 배음열(n·f_기음). 우물 바로 옆에서 인력이 가장 큽니다(y 폭 0.035).', 'v_y += 12·k·Δy·exp(−Δy² / (2·0.035²)),  Δy = y_target − y'),
   },
   'field.node.attractor': {
     en: E('Attractor Node', 'Pulls trajectories toward its centre (drag it on the canvas).', 'Radial inflow with Gaussian falloff of radius r and strength s.', 'v += 2.2·s·e^(−r²/2R²)·(x_n − t, y_n − y)'),
@@ -66,6 +70,26 @@ export const HELP_DB = {
   'field.node.repeller': {
     en: E('Repeller Node', 'Pushes trajectories away from its centre.', 'Radial outflow with Gaussian falloff — carves gaps and forces detours.', 'v −= 2.5·s·e^(−r²/2R²)·(x_n − t, y_n − y)'),
     ko: E('척력 노드', '궤적을 중심에서 밀어냅니다.', '가우시안 감쇠를 갖는 방사형 유출 — 빈 공간과 우회 경로를 만듭니다.', 'v −= 2.5·s·e^(−r²/2R²)·(x_n − t, y_n − y)'),
+  },
+  'field.node.dipole': {
+    en: E('Dipole Node', 'The field lines of a bar magnet standing along the pitch axis: out at one end, round in a loop, back in at the other.', 'Unlike a vortex it has two lobes — trajectories passing on either side are bent opposite ways (a figure of eight). Strength s, Gaussian falloff of radius R.', 'v += 1.6·s·e^(−r²/2R²)·(3(m·r̂)r̂ − m),  m = pitch axis'),
+    ko: E('쌍극자 노드', '음고 축을 따라 선 막대자석의 장선: 한쪽 끝에서 나와 고리를 그리며 다른 쪽 끝으로 들어갑니다.', '소용돌이와 달리 엽이 둘이라, 양옆을 지나는 궤적이 서로 반대로 휩니다 (8자 모양). 세기 s, 반경 R의 가우시안 감쇠.', 'v += 1.6·s·e^(−r²/2R²)·(3(m·r̂)r̂ − m),  m = 음고 축'),
+  },
+  'field.node.magnet': {
+    en: E('Magnet Node', 'A spot of magnetic field. It does not push — it turns whatever moves through it sideways.', 'The force is always perpendicular to the velocity, so the particle keeps its speed and only changes direction: it curls, and with little drag it circles (the stronger the field and the lighter the particle, the faster). Negative strength turns the other way. 2D Flow: loops in time × pitch. 1D Flow: time runs straight and the pitch swings back and forth.', 'a = (ω/m)·(−v_y, v_x),  ω ∝ B'),
+    ko: E('자석 노드', '자기장이 있는 자리. 밀지 않고, 지나가는 것을 옆으로 돌립니다.', '힘이 항상 속도에 수직이라 입자는 속력을 유지한 채 방향만 바꿉니다: 휘어지고, 저항이 작으면 원을 그립니다 (장이 셀수록, 입자가 가벼울수록 빨리). 음의 세기는 반대로 돕니다. 2D 흐름: 시간 × 음고에서 고리. 1D 흐름: 시간은 곧게 흐르고 음고가 왔다 갔다 합니다.', 'a = (ω/m)·(−v_y, v_x),  ω ∝ B'),
+  },
+  'field.swarm.delay': {
+    en: E('Signal delay', 'How late a particle learns where the others are: milliseconds per semitone of distance.', '0 = everyone sees everyone as they are now. With a delay each particle reacts to where the other was — the farther apart, the older the news (a retarded interaction, like light of finite speed). Followers trail the leader, and a tight flock starts to wobble: each one corrects toward a place the others have already left.', 't_seen = t − |Δpitch| · delay'),
+    ko: E('신호 지연', '입자가 다른 입자의 위치를 얼마나 늦게 아는가: 거리 1반음당 밀리초.', '0 = 모두가 서로의 지금 모습을 봅니다. 지연을 주면 각 입자가 상대의 과거 위치에 반응합니다 — 멀수록 오래된 소식 (유한한 속도의 빛처럼 지연된 상호작용). 따르는 입자가 이끄는 입자를 뒤늦게 좇고, 촘촘한 무리는 출렁이기 시작합니다: 저마다 상대가 이미 떠난 자리를 향해 고치기 때문입니다.', 't_seen = t − |Δ음고| · 지연'),
+  },
+  'field.node.lens': {
+    en: E('Lens Node', 'A zone where paths travel slower. It does not push or pull — paths bend toward it, as light bends in glass.', 'Fermat’s principle: a path turns toward the slower side. Trajectories passing on either side of the node are bent inward and cross behind it (a focus); with negative strength the zone is faster and they are spread apart, like a mirage over hot ground. Because it only turns the direction, speed is not changed. In 1D Flow it deflects the pitch; in 2D Flow the whole path in time × pitch.', 'dθ/dt = v × ∇ln n,   ln n = 1.5·s·e^(−r²/2R²)'),
+    ko: E('렌즈 노드', '경로가 더 느리게 가는 구역. 밀거나 당기지 않습니다 — 빛이 유리에서 꺾이듯 경로가 이쪽으로 휩니다.', '페르마의 원리: 경로는 느린 쪽으로 돕니다. 노드 양옆을 지나는 궤적이 안쪽으로 휘어 뒤에서 교차합니다 (초점). 세기가 음수면 구역이 더 빨라서 궤적이 벌어집니다 (뜨거운 땅 위의 신기루처럼). 방향만 돌리므로 속력은 변하지 않습니다. 1D 흐름에서는 음고가 꺾이고, 2D 흐름에서는 시간 × 음고의 경로 전체가 꺾입니다.', 'dθ/dt = v × ∇ln n,   ln n = 1.5·s·e^(−r²/2R²)'),
+  },
+  'field.bField': {
+    en: E('Magnetic field B', 'A uniform magnetic field through the whole layer.', 'Every moving particle is turned sideways at a rate of 3 turns per 4 s for B = 1 and mass 1. Together with a flow push it gives a drift at an angle to the push (the E × B / Hall drift); with low drag, cycloids — a trill that slides. 0 = off.', 'ω = 2π·3·B / m  per 4 s'),
+    ko: E('자기장 B', '레이어 전체를 관통하는 균일 자기장.', '움직이는 모든 입자가 옆으로 돕니다 (B = 1, 질량 1에서 4초에 3바퀴). 흐름과 함께 쓰면 미는 방향과 비스듬한 표류가 생기고 (E × B · 홀 표류), 저항이 작으면 사이클로이드 — 미끄러지는 트릴 — 이 됩니다. 0 = 끔.', 'ω = 2π·3·B / m  (4초당)'),
   },
   'field.node.vortex': {
     en: E('Vortex Node', 'Rotational flow around its centre — makes loops and spirals.', 'Tangential velocity (perpendicular to the radius). In 2D Flow mode it can make time run backwards locally (retrograde loops).', 'v += 3.2·s·e^(−r²/2R²)·(−(y_n − y), x_n − t)'),
@@ -237,12 +261,16 @@ export const HELP_DB = {
     ko: E('질량 · 부력', '각 보이스에 중력 질량 Mᵢ = A_global·A_local과 부력 Bᵢ를 부여하며, 상호작용 동역학이 이를 사용합니다.', '관성에는 m₀ + Mᵢ를 써서 무음 보이스(M = 0)도 질량 m₀를 가지므로 0으로 나누는 일이 없습니다. 부력은 위쪽으로 드는 힘이며 포락선의 가파른 경사에서 가장 큽니다. 동역학의 중력 g·M과 맞서면 크고 무거운 보이스는 가라앉고 가벼운 보이스는 떠올라 대류 순환이 생깁니다.', 'm_inert = m₀ + Mᵢ,  Mᵢ = A_g·A_l,  Bᵢ = β·A_l·|∂A_g/∂p|'),
   },
   'risset.dynamics': {
-    en: E('Interaction dynamics on S¹', 'Voices become particles at positions xᵢ relative to the rotating frame φ (macro rotation v₀ = v), pᵢ = wrap(φ + xᵢ).', 'Orders: 0th = equilibrium placement, 1st = relaxation, 2nd = inertia (mass m₀ + Mᵢ), delay = coupling read at t − τ (canon). Forces use sin(2πΔ) so nothing jumps at the wrap: Kuramoto–Sakaguchi attraction to the grid spacing (α = frustration), critical-band repulsion, laminar/turbulent viscosity, Boids, buoyancy − g·mass, directional drag, seeded noise. RK4 at 100 Hz; speed/acceleration are softly saturated. Space rotation θ (region modules) only rotates the reading frame.', 'ẍᵢ(m₀+Mᵢ) = K/N Σ sin(2π(Δᵢⱼ−δᵢⱼ)−α) − R Σ sin(2πΔ)e^{−(1−cos2πΔ)/2π²w²} − μΣk(uᵢ∓uⱼ) + Bᵢ − gMᵢ − γ±uᵢ'),
-    ko: E('S¹ 위 상호작용 동역학', '보이스가 회전 좌표계 φ(거시 회전 v₀ = v)에 대한 위치 xᵢ의 입자가 됩니다. pᵢ = wrap(φ + xᵢ).', '차수: 0차 = 평형 배치, 1차 = 이완, 2차 = 관성(질량 m₀ + Mᵢ), 지연 = t − τ 시점 결합(캐논). 힘은 sin(2πΔ)를 써서 래핑에서 점프가 없습니다: 격자 간격으로의 쿠라모토-사쿠라구치 인력(α = 좌절), 임계 대역 척력, 층류/난류 점성, Boids, 부력 − g·질량, 방향별 저항, 시드 잡음. 100 Hz RK4, 속도·가속도는 부드럽게 포화. 공간 회전 θ(영역 모듈)는 읽는 좌표계만 회전합니다.', 'ẍᵢ(m₀+Mᵢ) = K/N Σ sin(2π(Δᵢⱼ−δᵢⱼ)−α) − R Σ sin(2πΔ)e^{−(1−cos2πΔ)/2π²w²} − μΣk(uᵢ∓uⱼ) + Bᵢ − gMᵢ − γ±uᵢ'),
+    en: E('Interaction dynamics on S¹', 'Voices become particles at positions xᵢ relative to the rotating frame φ (macro rotation v₀ = v), pᵢ = wrap(φ + xᵢ).', 'Orders: 0th = equilibrium placement, 1st = relaxation, 2nd = inertia (mass m₀ + Mᵢ), delay = coupling read at t − τ (canon). Forces use sin(2πΔ) so nothing jumps at the wrap: Kuramoto–Sakaguchi attraction to the grid spacing (α = frustration), critical-band repulsion, laminar/turbulent viscosity, Boids, buoyancy − g·mass, directional drag, seeded noise. RK4 at 100 Hz; speed/acceleration are softly saturated (Max speed, Max acceleration). Space rotation θ (region modules) only rotates the reading frame.', 'ẍᵢ(m₀+Mᵢ) = K/N Σ sin(2π(Δᵢⱼ−δᵢⱼ)−α) − R Σ sin(2πΔ)e^{−(1−cos2πΔ)/2π²w²} − μΣk(uᵢ∓uⱼ) + Bᵢ − gMᵢ − γ±uᵢ'),
+    ko: E('S¹ 위 상호작용 동역학', '보이스가 회전 좌표계 φ(거시 회전 v₀ = v)에 대한 위치 xᵢ의 입자가 됩니다. pᵢ = wrap(φ + xᵢ).', '차수: 0차 = 평형 배치, 1차 = 이완, 2차 = 관성(질량 m₀ + Mᵢ), 지연 = t − τ 시점 결합(캐논). 힘은 sin(2πΔ)를 써서 래핑에서 점프가 없습니다: 격자 간격으로의 쿠라모토-사쿠라구치 인력(α = 좌절), 임계 대역 척력, 층류/난류 점성, Boids, 부력 − g·질량, 방향별 저항, 시드 잡음. 100 Hz RK4, 속도·가속도는 부드럽게 포화(최대 속도·최대 가속도). 공간 회전 θ(영역 모듈)는 읽는 좌표계만 회전합니다.', 'ẍᵢ(m₀+Mᵢ) = K/N Σ sin(2π(Δᵢⱼ−δᵢⱼ)−α) − R Σ sin(2πΔ)e^{−(1−cos2πΔ)/2π²w²} − μΣk(uᵢ∓uⱼ) + Bᵢ − gMᵢ − γ±uᵢ'),
   },
   'risset.resetPhase': {
     en: E('Reset φ', 'Puts the master phase, the automation clock and the shape clock back to 0.', 'Region modules and their rotation clocks restart too. The document is not changed (nothing to undo).', 'φ ← 0,  τ_auto ← 0,  τ_shape ← 0'),
     ko: E('φ 초기화', '마스터 위상, 오토메이션 시계, 셰이프 시계를 0으로 되돌립니다.', '영역 모듈과 회전 시계도 다시 시작합니다. 문서는 바뀌지 않습니다(실행 취소 대상 아님).', 'φ ← 0,  τ_auto ← 0,  τ_shape ← 0'),
+  },
+  'risset.durationSec': {
+    en: E('Duration (s)', 'The studio’s whole playing time (1–600 s): the length of its Timeline, where its own Play stops (with Loop on it starts the timeline over while the field keeps sounding), and the length of the WAV and video exports.', 'It is also this studio’s clip length in the Manager — resizing the clip there changes this number, and this number resizes the clip. Automation lanes and the Timeline read along it. Bake (s) stays separate: how many seconds are baked into Glissando lines.'),
+    ko: E('재생 시간 (초)', '스튜디오 전체 재생 시간(1–600초): 타임라인 길이, 자체 재생이 멈추는 지점(Loop가 켜져 있으면 음장은 계속 울리고 타임라인이 처음부터 다시), WAV·동영상 내보내기 길이.', 'Manager에서 이 스튜디오의 클립 길이이기도 합니다 — 그곳에서 클립 길이를 바꾸면 이 값이 바뀌고, 이 값을 바꾸면 클립이 바뀝니다. 오토메이션 레인과 타임라인이 이 길이를 따라 읽힙니다. 베이킹(초)은 별도로, 글리산도 선으로 굽는 초 수입니다.'),
   },
   'risset.exportSec': {
     en: E('WAV length (s)', 'Length of the file written by the header’s Export WAV button (1–180 s).', 'Rendered offline at 48 kHz with the same DSP as the live worklet. With interaction dynamics on, the render starts from the grid at t = 0 (reproducible); otherwise it continues from the current state.'),
@@ -289,6 +317,10 @@ export const HELP_DB = {
   'out.limiter': {
     en: E('Limiter', 'Last stage of the Loudness Manager: keeps the output below the ceiling.', 'A fast compressor (ratio 20, 2 ms attack, 120 ms release, threshold 1.5 dB under the ceiling) turns peaks down smoothly, then a 2×-oversampled clamp guarantees nothing passes the ceiling. The red number is the current gain reduction. Meter, analyzer and Export WAV see the limited signal.', 'y = clamp(x, ±10^(ceil/20))'),
     ko: E('리미터', '라우드니스 매니저의 마지막 단계: 출력이 천장을 넘지 않게 합니다.', '빠른 컴프레서(비율 20, 어택 2 ms, 릴리즈 120 ms, 문턱 = 천장 −1.5 dB)가 피크를 부드럽게 누른 뒤, 2배 오버샘플 클램프가 천장 초과를 막습니다. 빨간 숫자는 현재 게인 감소량입니다. 미터·분석기·WAV 내보내기 모두 리미팅된 신호를 봅니다.', 'y = clamp(x, ±10^(천장/20))'),
+  },
+  'out.eq': {
+    en: E('EQ', 'Basic five-band EQ of the Loudness Manager, after the fader and before the limiter.', 'Low cut and High cut are 12 dB/oct Butterworth filters (−3 dB at their frequency; OFF = passes everything). Low and High are shelves (S = 1), Mid is a peaking band with Q. Gains ±18 dB. Drag the dots on the curve, use the wheel on Mid for Q, double-click a dot to reset it. EQ OFF bypasses it. Every studio, the Manager, Export WAV and video renders hear the same EQ; meter, analyzer and Sone Lock measure after it.', 'H(z) = Π biquad_k(z)  (RBJ cookbook)'),
+    ko: E('EQ', '라우드니스 매니저의 기본 5밴드 EQ — 페이더 뒤, 리미터 앞.', '로우 컷 / 하이 컷은 12 dB/oct 버터워스 필터(해당 주파수에서 −3 dB, OFF = 모두 통과)입니다. 저역 / 고역은 셸빙(S = 1), 중역은 Q가 있는 피킹 밴드. 게인 ±18 dB. 곡선 위 점을 드래그하고, 중역 점 위에서 휠로 Q를 바꾸고, 점을 더블클릭하면 초기화됩니다. EQ OFF는 바이패스. 모든 스튜디오, 매니저, WAV 내보내기, 동영상 렌더가 같은 EQ를 듣고, 미터·분석기·Sone 락은 EQ 뒤를 측정합니다.', 'H(z) = Π biquad_k(z)  (RBJ 쿡북)'),
   },
   'out.amp': {
     en: E('Amp mode', 'The fader is the linear output amplitude (0 … 1), like the original Flexatone output.', 'Half the fader = half the amplitude (−6 dB), so most of the audible range sits in the top of the travel. The readout shows the amplitude and its dB equivalent. Smoothing (τ) still applies.', 'A = x'),
@@ -343,7 +375,7 @@ function guideEntry(engineId) {
   const mk = (lang) => E(
     `${def.num}. ${getEngineLabel(engineId)}`,
     lang === 'ko' ? '공용 곡선 엔진으로 계산되는 가이드 곡선 g(t).' : 'Guiding curve g(t) from the shared curve engine.',
-    lang === 'ko' ? '가이드 인력이 입자를 이 곡선 쪽으로 끌어당깁니다 (Multi-Morph·Custom 제외 9종).' : 'Guiding Pull draws particles toward this curve (9 engines; Multi-Morph and Custom excluded).',
+    lang === 'ko' ? '가이드 인력이 입자를 이 곡선 쪽으로 끌어당깁니다 (공용 함수 목록; Multi-Morph·Custom은 편집기가 없어 꺼져 있음).' : 'Guiding Pull draws particles toward this curve (the shared function list; Multi-Morph and Custom are switched off here — no editor for them).',
     def.formula,
   );
   return { en: mk('en'), ko: mk('ko') };
@@ -365,6 +397,7 @@ const ENGINE_SUMMARY = {
   trig: ['A slice of a trigonometric function mapped to 0 → 1.', '삼각함수 구간을 0 → 1로 매핑한 곡선.'],
   formula: ['Your own expression f(t; a, b, c …).', '직접 쓰는 수식 f(t; a, b, c …).'],
   flow: ['Fluid-dynamics profiles: Poiseuille, Blasius, Rankine, Stokes.', '유체역학 프로파일: 푸아죄유, 블라지우스, 랭킨, 스톡스.'],
+  line: ['A pitch line of any studio used as the function (a stored copy; Update reads it again).', '어느 스튜디오의 음고 선이든 함수로 사용 (사본 저장; “다시 읽기”로 새로 읽음).'],
 };
 
 /** Glissando curve engine entry (tabs + parameter rack). / 글리산도 곡선 엔진 도움말 */

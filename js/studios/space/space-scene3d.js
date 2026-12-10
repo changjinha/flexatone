@@ -9,19 +9,122 @@
  * Layer note / 계층 메모: UI-tier file inside the studio folder; only space-panels.js and
  * space-canvases.js import it. The view mathematics is in the pure space-views.js.
  * Editing happens in the orthographic views only (each changes the two coordinates of its plane);
- * the perspective view is for looking: drag = orbit, wheel = distance, click a node = select.
+ * the perspective view is for looking: drag = orbit, wheel = size of the checked views, click a node = select.
  * 편집은 정사영 뷰에서만 (각 뷰는 자기 평면의 두 좌표만 바꿈). 원근 뷰는 보기 전용.
  */
 
 import { roomOf } from './space-room.js';
+import { frameSkips } from '../../ui/frame-mask.js';
 import { clamp, roundTo } from '../../core/math-utils.js';
 import { t } from '../../core/i18n.js';
-import { endHistoryGesture } from '../../core/state.js';
-import { getKinematics, trajectoryPolyline, wavefrontRings, sampleBake, effectiveC, MAX_RINGS, listenerStateAt, getListenerMotion } from './space-engine.js';
-import { getSpaceParams, editSpace, getActiveSource, isSourceAudible, getSpaceBake } from './space-doc.js'; // the document on screen: studio or Space Master / 화면의 문서
-import { orthoView, perspView, worldNodes, splineClosed, handlePoints, hitNode, hitHandle, nearestOnSpline, moveNode, offsetNodes, moveHandle, insertNode, appendNode, deleteNodes, liftForZ, VIEW_PLANES } from './space-views.js';
+import { endHistoryGesture, appState } from '../../core/state.js';
+import { getKinematics, trajectoryPolyline, wavefrontRings, sampleBake, effectiveC, MAX_RINGS, listenerStateAt, getListenerMotion, listenerFrame } from './space-engine.js';
+import { getSpaceParams, editSpace, getActiveSource, isSourceAudible, getSpaceBake, getSpaceDocTarget } from './space-doc.js'; // the document on screen: studio or Space Master / 화면의 문서
+import { orthoView, perspView, worldNodes, splineClosed, handlePoints, hitNode, hitHandle, nearestOnSpline, moveNode, offsetNodes, moveHandle, insertNode, appendNode, deleteNodes, liftForZ, VIEW_PLANES, viewSpanOf, viewZoomOf, zoomCheckedViews, viewOffsetOf, viewsLinked, setViewOffset, orthoCentre, perspOffsetOf, setPerspOffset } from './space-views.js';
 import { sizeCanvas2d } from '../../ui/canvas-size.js';
 import { sourceLooks, GHOST, getNodeScale } from './space-emphasis.js';
+import { monitorBg } from '../../ui/monitor-bg.js';
+import { registerView3d, viewRotationAt, viewSettingsOf, viewKeyOf, addViewTurn, viewPoseOf } from '../../core/view-rotation.js';
+
+// View rotation (Timeline ⟳, core/view-rotation.js): the perspective view turns over time; it shows in the quad layout.
+// 시점 회전: 원근 뷰가 시간에 따라 회전 — quad 배치에서 보임.
+registerView3d('space', {
+  // the Space Master (Manager) keeps its own lanes / 스페이스 마스터는 자체 레인을 가짐
+  key: () => (getSpaceDocTarget() === 'master' ? 'space@master' : 'space'),
+  length: () => Number(getSpaceParams().length) || 0,
+  hidden: () => getSpaceParams().view3d?.layout !== 'quad',
+  reveal: () => editSpace((d) => { d.view3d.layout = 'quad'; }, { history: false }),
+  listener: true, // the view can be locked to the listener / 청취자 고정 가능
+  // axis tour: screen right / up of the orbit camera (see perspView), and the sliders' static turn
+  // 축 정렬 순회: 궤도 카메라의 화면 오른쪽·위쪽 (perspView 참고), 슬라이더 고정 회전
+  camera: () => {
+    const v = getSpaceParams().view3d || {};
+    const az = (Number(v.az) || 0) * Math.PI / 180;
+    const el = clamp(Number(v.el) || 0, -89, 89) * Math.PI / 180;
+    return { right: [Math.cos(az), -Math.sin(az), 0], up: [Math.sin(az) * Math.sin(el), Math.cos(az) * Math.sin(el), Math.cos(el)] };
+  },
+  turn: () => getSpaceParams().view3d?.vr,
+});
+
+/**
+ * Listener lock of the perspective view (View rotation settings: lock / follow) for the listener state L:
+ * { c, lock } — c = the point the view looks at (the listener when it follows), lock = { m, pivot } for perspView
+ * (m rows = the listener's right / front / up: its front keeps the +y direction of the view), or null.
+ * 원근 뷰의 청취자 고정: c = 뷰 중심 (따라가기면 청취자), lock = perspView용 { m, pivot }
+ */
+export function perspListenerLock(doc, L) {
+  const s = viewSettingsOf(viewKeyOf('space'));
+  const pivot = { x: L.x, y: L.y, z: Number(L.z) || 0 };
+  const base = s.follow ? pivot : viewCentre(doc);
+  const [ox, oy, oz] = perspOffsetOf(doc); // axis scroll (ui/view-scroll.js) / 축 스크롤
+  const c = { x: base.x + ox, y: base.y + oy, z: base.z + oz };
+  if (s.lock === 'off') return { c, lock: null };
+  const full = s.lock === 'full';
+  const fr = listenerFrame(Number(L.headingDeg) || 0, full ? Number(L.pitchDeg) || 0 : 0, full ? Number(L.rollDeg) || 0 : 0);
+  return { c, lock: { m: [...fr.r, ...fr.f, ...fr.u], pivot } };
+}
+
+// --------------------------------------------------------------------------
+// Axis scroll of the perspective view (sliders under it: ui/view-scroll.js) / 원근 뷰의 축 스크롤
+// --------------------------------------------------------------------------
+
+const boundsMemo = new WeakMap();
+/** Box of the listener and every trajectory, per document. / 청취자와 모든 궤적의 상자 */
+function sceneBounds(doc) {
+  let b = boundsMemo.get(doc);
+  if (b) return b;
+  const z0 = Number(doc.listener.z) || 0;
+  b = { x: [doc.listener.x, doc.listener.x], y: [doc.listener.y, doc.listener.y], z: [Math.min(0, z0), Math.max(0, z0)] };
+  for (const s of doc.sources) for (const q of trajectoryPolyline(s, doc)) for (const a of ['x', 'y', 'z']) {
+    const v = Number(q[a]) || 0;
+    if (v < b[a][0]) b[a][0] = v;
+    if (v > b[a][1]) b[a][1] = v;
+  }
+  boundsMemo.set(doc, b);
+  return b;
+}
+/** Rotation of the perspective view at scene time T: the Timeline ⟳ lanes plus the static turn of the sliders. / 원근 뷰의 회전: 레인 + 슬라이더 고정 회전 */
+// A pose being turned with ◆ Key (ui/view-rotation.js) shows only while stopped: playback and video frames follow the lanes.
+// ◆ 키로 돌리는 중인 포즈는 정지 중에만 보임 — 재생·동영상 프레임은 레인을 따름
+const playingNow = () => { const tr = appState.transport; return !!tr.playing && tr.playheadSec >= 0; };
+export const perspRotation = (doc, T) => addViewTurn((playingNow() ? null : viewPoseOf('space')) || viewRotationAt('space', T), doc.view3d?.vr);
+/** Does the slider move the shared centre (every view linked, not centred on the listener)? / 공용 중심을 옮기는가 */
+const perspScrollShared = (doc) => viewsLinked(doc) && !viewSettingsOf(viewKeyOf('space')).follow;
+/**
+ * Slider state per axis for the listener state L: value = where the perspective view looks (metres), range = the
+ * scene's box plus half a view width, home = the middle of the box (shared centre) or no own offset.
+ * 축별 슬라이더 상태: 값 = 원근 뷰가 바라보는 점 (m), 범위 = 장면 상자 + 뷰 폭의 절반, 기준 = 상자 가운데 / 자체 오프셋 없음
+ */
+export function perspScrollState(doc, L) {
+  const { c } = perspListenerLock(doc, L);
+  const off = perspOffsetOf(doc);
+  const shared = perspScrollShared(doc);
+  const b = sceneBounds(doc);
+  const pad = Math.max(5, 0.5 * (Number(doc.view.span) || 0));
+  const out = {};
+  ['x', 'y', 'z'].forEach((a, i) => {
+    const mid = 0.5 * (b[a][0] + b[a][1]);
+    out[a] = { value: roundTo(c[a], 2), min: roundTo(Math.min(b[a][0] - pad, c[a]), 2), max: roundTo(Math.max(b[a][1] + pad, c[a]), 2), step: 0.1, home: roundTo(shared ? mid + off[i] : c[a] - off[i], 2) };
+  });
+  return out;
+}
+/**
+ * Put the perspective view's centre at `value` along `axis` on a document draft. Every view checked (and the view
+ * not centred on the listener): the shared centre moves, so the other views follow; otherwise the perspective
+ * view's own offset. / 원근 뷰 중심을 axis 축에서 value로: 모두 체크(청취자 중심 아님) = 공용 중심, 아니면 원근 뷰 자체 오프셋
+ */
+export function setPerspScroll(d, L, axis, value) {
+  const i = { x: 0, y: 1, z: 2 }[axis];
+  const off = perspOffsetOf(d);
+  const { c } = perspListenerLock(d, L);
+  if (perspScrollShared(d)) {
+    const v = roundTo(value - off[i], 2);
+    if (axis === 'x') d.view.cx = v; else if (axis === 'y') d.view.cy = v; else d.view3d.cz = v;
+    return;
+  }
+  off[i] += value - c[axis];
+  setPerspOffset(d, off);
+}
 
 const FONT = '11px ui-monospace, Menlo, monospace';
 
@@ -38,7 +141,7 @@ export function drawSourceName(ctx, doc, name, x, y) {
   const f = px / 11;
   const prev = ctx.font;
   ctx.font = `${px.toFixed(1)}px ui-monospace, Menlo, monospace`;
-  ctx.fillStyle = '#e2e8f0';
+  ctx.fillStyle = '#d6dae1';
   ctx.fillText(name, x + 9 * Math.max(1, f * 0.8), y - 8 * f);
   ctx.font = prev;
 }
@@ -88,7 +191,7 @@ export function drawListenerPath(ctx, doc, toPx) {
   const lm = getListenerMotion(doc);
   if (!lm) return;
   ctx.save();
-  ctx.strokeStyle = 'rgba(226, 232, 240, 0.7)';
+  ctx.strokeStyle = 'rgba(214, 218, 225, 0.7)';
   ctx.lineWidth = 1.4;
   ctx.setLineDash([6, 4]);
   ctx.beginPath();
@@ -117,7 +220,7 @@ export function createNodeEditor({ requestRender }) {
   const activeSpline = (doc = getSpaceParams()) => {
     if (target === 'listener') { // the listener's path as a pseudo-source / 청취자 경로를 유사 음원으로
       const mv = doc.listener.move;
-      return mv?.on && mv.path.type === 'spline' ? { id: 'listener', color: '#e2e8f0', path: mv.path } : null;
+      return mv?.on && mv.path.type === 'spline' ? { id: 'listener', color: '#d6dae1', path: mv.path } : null;
     }
     const s = getActiveSource(doc);
     return s && s.path.type === 'spline' ? s : null;
@@ -171,16 +274,16 @@ export function createNodeEditor({ requestRender }) {
             ctx.strokeStyle = 'rgba(248, 250, 252, 0.6)';
             ctx.lineWidth = 1;
             ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(e.x, e.y); ctx.stroke();
-            ctx.fillStyle = n.tangent === 'free' ? '#fbbf24' : '#94a3b8';
+            ctx.fillStyle = n.tangent === 'free' ? '#fbbf24' : '#939ba8';
             ctx.beginPath(); ctx.arc(e.x, e.y, 4 * k, 0, Math.PI * 2); ctx.fill();
           }
         }
-        ctx.fillStyle = on ? src.color : '#0f172a';
-        ctx.strokeStyle = on ? '#f8fafc' : src.color;
+        ctx.fillStyle = on ? src.color : '#12151b';
+        ctx.strokeStyle = on ? '#f5f6f8' : src.color;
         ctx.lineWidth = Math.max(0.75, 2 * k);
         ctx.fillRect(q.x - 5 * k, q.y - 5 * k, 10 * k, 10 * k);
         ctx.strokeRect(q.x - 5 * k, q.y - 5 * k, 10 * k, 10 * k);
-        ctx.fillStyle = '#cbd5e1';
+        ctx.fillStyle = '#b9c0ca';
         ctx.fillText(String(i + 1), q.x + 8 * k, q.y - 7 * k);
       });
       ctx.restore();
@@ -273,10 +376,16 @@ export function createNodeEditor({ requestRender }) {
  * @param {{ front: HTMLCanvasElement, side: HTMLCanvasElement, persp: HTMLCanvasElement }} els
  * @param {{ requestRender, nodeEditor, sceneTime: () => number }} o
  */
-export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) {
+/**
+ * @param {{ requestRender: Function, nodeEditor: object, sceneTime: () => number,
+ *   pose?: { active: () => boolean, drag: (dx: number, dy: number) => void } }} o
+ *   pose: ◆ Key mode of the perspective view — while active, a drag turns the pose instead of the orbit camera.
+ *   pose: 원근 뷰의 ◆ 키 모드 — 켜져 있으면 드래그가 궤도 카메라 대신 포즈를 돌림
+ */
+export function createExtraViews(els, { requestRender, nodeEditor, sceneTime, pose = null, liveView }) {
   let drag = null;
   const pos = (e, c) => { const r = c.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
-  const setView = (fn) => editSpace((d) => fn(d), { history: false });
+  const setView = (fn, opts) => liveView.set(fn, opts); // written when the drag ends (ui/live-view.js) / 끌기가 끝날 때 기록
 
   function sourcesAt(doc, T) {
     const out = [];
@@ -314,12 +423,12 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
     const { ctx, w, h } = sizeCanvas2d(canvas);
     const doc = getSpaceParams();
     const bake = getSpaceBake(doc);
-    const c = viewCentre(doc);
-    const v = orthoView(plane, w, h, c, doc.view.span);
+    const c = orthoCentre(doc, plane, viewCentre(doc)); // the view's own centre / 뷰 자체 중심
+    const v = orthoView(plane, w, h, c, viewSpanOf(doc, plane)); // the view's own size / 뷰 자체 크기
     const [a, b] = VIEW_PLANES[plane];
     const T = sceneTime();
     const L = listenerStateAt(doc, T); // where the listener is now / 지금의 청취자 위치
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     ctx.font = FONT;
     const step = niceStep(v.k, 46);
@@ -328,20 +437,20 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
     ctx.lineWidth = 1;
     for (let x = Math.floor(w0[a] / step) * step; x <= w1[a]; x += step) {
       const px = v.toPx({ [a]: x, [b]: 0 }).x;
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
+      ctx.strokeStyle = 'rgba(47, 54, 65, 0.35)';
       ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = '#6b7482';
       ctx.fillText(`${roundTo(x, 1)}`, px + 3, h - 5);
     }
     for (let z = Math.floor(w0[b] / step) * step; z <= w1[b]; z += step) {
       const py = v.toPx({ [a]: 0, [b]: z }).y;
-      ctx.strokeStyle = Math.abs(z) < 1e-9 ? 'rgba(45, 212, 191, 0.55)' : 'rgba(51, 65, 85, 0.35)'; // ground z = 0 / 지면
+      ctx.strokeStyle = Math.abs(z) < 1e-9 ? 'rgba(45, 212, 191, 0.55)' : 'rgba(47, 54, 65, 0.35)'; // ground z = 0 / 지면
       ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(w, py); ctx.stroke();
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = '#6b7482';
       ctx.fillText(`${roundTo(z, 1)}`, 4, py - 3);
     }
-    ctx.fillStyle = '#94a3b8';
-    ctx.fillText(t(`space.view.${plane}`), 8, 14);
+    ctx.fillStyle = '#939ba8';
+    ctx.fillText(t(`space.view.${plane}`), 24, 14); // after the view's checkbox / 체크박스 뒤
     const active = getActiveSource(doc);
     const looks = sourceLooks(doc, T, bake);
     for (const s of doc.sources) {
@@ -393,7 +502,7 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
     drawRoomBox(ctx, doc, (q) => v.toPx(q));
     drawListenerPath(ctx, doc, (q) => v.toPx(q));
     const l = v.toPx(L);
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#d6dae1';
     ctx.beginPath(); ctx.arc(l.x, l.y, 7, 0, Math.PI * 2); ctx.fill();
     nodeEditor.draw(ctx, v);
     return v;
@@ -403,11 +512,11 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
     const { ctx, w, h } = sizeCanvas2d(els.persp);
     const doc = getSpaceParams();
     const bake = getSpaceBake(doc);
-    const c = viewCentre(doc);
-    const v = perspView(w, h, c, doc.view.span, doc.view3d);
     const T = sceneTime();
     const L = listenerStateAt(doc, T);
-    ctx.fillStyle = '#020617';
+    const { c, lock } = perspListenerLock(doc, L); // locked to / centred on the listener (view rotation settings) / 청취자 고정·따라가기
+    const v = perspView(w, h, c, doc.view.span, doc.view3d, perspRotation(doc, T), viewZoomOf(doc, 'persp'), lock);
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     ctx.font = FONT;
     const line = (p, q) => { const a = v.project(p); const b = v.project(q); ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); };
@@ -416,15 +525,15 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
     const step = niceStep(v.k, 40);
     ctx.lineWidth = 1;
     for (let g = Math.ceil((c.x - half) / step) * step; g <= c.x + half; g += step) {
-      ctx.strokeStyle = Math.abs(g) < 1e-9 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(51, 65, 85, 0.3)';
+      ctx.strokeStyle = Math.abs(g) < 1e-9 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(47, 54, 65, 0.3)';
       line({ x: g, y: c.y - half, z: 0 }, { x: g, y: c.y + half, z: 0 });
     }
     for (let g = Math.ceil((c.y - half) / step) * step; g <= c.y + half; g += step) {
-      ctx.strokeStyle = Math.abs(g) < 1e-9 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(51, 65, 85, 0.3)';
+      ctx.strokeStyle = Math.abs(g) < 1e-9 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(47, 54, 65, 0.3)';
       line({ x: c.x - half, y: g, z: 0 }, { x: c.x + half, y: g, z: 0 });
     }
-    ctx.fillStyle = '#94a3b8';
-    ctx.fillText(t('space.view.persp'), 8, 14);
+    ctx.fillStyle = '#939ba8';
+    ctx.fillText(t('space.view.persp'), 24, 14);
     const active = getActiveSource(doc);
     const looks = sourceLooks(doc, T, bake);
     for (const s of doc.sources) {
@@ -459,7 +568,7 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
       line(st, { x: st.x, y: st.y, z: 0 });
       const sc = Math.min(1, 60 / Math.max(1e-6, st.speed * v.k));
       const tip = v.project({ x: st.x + st.vx * sc, y: st.y + st.vy * sc, z: st.z + st.vz * sc });
-      ctx.strokeStyle = '#e2e8f0';
+      ctx.strokeStyle = '#d6dae1';
       ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(tip.x, tip.y); ctx.stroke();
       ctx.fillStyle = s.color;
@@ -488,11 +597,11 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
     const nose = { x: L.x + nl * Math.sin(hd) * Math.cos(pt), y: L.y + nl * Math.cos(hd) * Math.cos(pt), z: L.z + nl * Math.sin(pt) };
     const l = v.project(L);
     const nz = v.project(nose);
-    ctx.strokeStyle = '#e2e8f0';
+    ctx.strokeStyle = '#d6dae1';
     ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(l.x, l.y); ctx.lineTo(nz.x, nz.y); ctx.stroke();
     if (Math.abs(L.z) > 1e-6) { ctx.lineWidth = 1; ctx.setLineDash([2, 3]); line(L, { x: L.x, y: L.y, z: 0 }); ctx.setLineDash([]); }
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#d6dae1';
     ctx.beginPath(); ctx.arc(l.x, l.y, 7, 0, Math.PI * 2); ctx.fill();
     nodeEditor.draw(ctx, v);
     return v;
@@ -509,7 +618,7 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
       try { canvas.setPointerCapture?.(e.pointerId); } catch { /* synthetic pointer */ }
       if (plane !== 'persp') {
         if (nodeEditor.down(e, v, p, doc.tool)) { drag = { type: 'node' }; return; }
-        drag = { type: 'pan', x: p.x, y: p.y, centre: viewCentre(doc), k: v.k };
+        drag = { type: 'pan', x: p.x, y: p.y, centre: viewCentre(doc), k: v.k, vo: viewOffsetOf(doc, plane), linked: viewsLinked(doc) };
         return;
       }
       const src = getActiveSource(doc);
@@ -517,7 +626,7 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
         const hit = hitNode(worldNodes(src.path), v, p.x, p.y);
         if (hit >= 0) { nodeEditor.select([src.path.spline.nodes[hit].id]); return; }
       }
-      drag = { type: 'orbit', x: p.x, y: p.y, az: doc.view3d.az, el: doc.view3d.el };
+      drag = pose?.active() ? { type: 'pose', x: p.x, y: p.y } : { type: 'orbit', x: p.x, y: p.y, az: doc.view3d.az, el: doc.view3d.el };
     };
     const move = (e) => {
       if (!drag) return;
@@ -527,26 +636,32 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
         const [a, b] = VIEW_PLANES[plane];
         const da = -(p.x - drag.x) / drag.k;
         const db = (p.y - drag.y) / drag.k;
+        // not linked (some view unchecked): this view alone / 연동 아님: 이 뷰만 이동
+        if (!drag.linked) { setView((d) => setViewOffset(d, plane, drag.vo[0] + da, drag.vo[1] + db)); return; }
         setView((d) => {
           const set = (axis, val) => { if (axis === 'x') d.view.cx = roundTo(val, 2); else if (axis === 'y') d.view.cy = roundTo(val, 2); else d.view3d.cz = roundTo(val, 2); };
           set(a, drag.centre[a] + da);
           set(b, drag.centre[b] + db);
         });
+      } else if (drag.type === 'pose') {
+        pose.drag(p.x - drag.x, p.y - drag.y); // ◆ Key: turn the scene itself / 장면 자체를 회전
+        drag.x = p.x; drag.y = p.y;
       } else if (drag.type === 'orbit') {
         setView((d) => { d.view3d.az = roundTo(drag.az + (p.x - drag.x) * 0.5, 1); d.view3d.el = clamp(roundTo(drag.el + (p.y - drag.y) * 0.4, 1), -5, 89); });
       }
     };
     const up = (e) => {
       if (drag?.type === 'node') nodeEditor.up();
+      const viewDrag = drag?.type === 'pan' || drag?.type === 'orbit';
       drag = null;
       try { canvas.releasePointerCapture?.(e.pointerId); } catch { /* not captured */ }
-      requestRender(['space']);
+      if (viewDrag) liveView.end(); // one write, which renders in full / 한 번 기록 (전체 렌더)
+      else requestRender(['space']);
     };
     const wheel = (e) => {
       e.preventDefault();
       const f = e.deltaY > 0 ? 1.15 : 1 / 1.15;
-      if (plane === 'persp') setView((d) => { d.view3d.dist = clamp(roundTo(d.view3d.dist * f, 3), 0.4, 8); });
-      else setView((d) => { d.view.span = roundTo(clamp(d.view.span * f, 10, 3000), 2); });
+      setView((d) => { zoomCheckedViews(d, f); }, { settle: true }); // the checked views, like the toolbar's − / + / 툴바 − / + 처럼 체크한 뷰만
     };
     const dbl = (e) => { if (plane !== 'persp' && !e.altKey && views[plane]) nodeEditor.dbl(views[plane], pos(e, canvas)); };
     canvas.addEventListener('pointerdown', down);
@@ -565,9 +680,10 @@ export function createExtraViews(els, { requestRender, nodeEditor, sceneTime }) 
   return {
     render() {
       if (!els.front.isConnected || els.front.clientWidth < 4) return;
-      views.front = renderOrtho(els.front, 'front');
-      views.side = renderOrtho(els.side, 'side');
-      views.persp = renderPersp();
+      // a view left out of a video render is not drawn (ui/frame-mask.js) / 동영상 렌더에서 빠진 뷰는 건너뜀
+      if (!frameSkips(els.front)) views.front = renderOrtho(els.front, 'front');
+      if (!frameSkips(els.side)) views.side = renderOrtho(els.side, 'side');
+      if (!frameSkips(els.persp)) views.persp = renderPersp();
     },
     destroy() { ro?.disconnect(); },
   };

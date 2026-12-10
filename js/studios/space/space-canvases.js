@@ -15,6 +15,7 @@
  */
 
 import { trimClip, splitByClip } from '../../core/line-clip.js';
+import { frameSkips } from '../../ui/frame-mask.js';
 import { drawUnplayed } from '../../ui/line-link.js';
 import { spaceSourceWindow } from './space-audio.js';
 import { sourceLooks, GHOST, getNodeScale } from './space-emphasis.js';
@@ -29,9 +30,13 @@ import {
 import { drawListenerPath, drawRoomBox, drawSourceName } from './space-scene3d.js';
 import { getSpaceParams, editSpace, getActiveSource, isSourceAudible, getSpaceBake, splitSource } from './space-doc.js'; // the document on screen: studio or Space Master / 화면의 문서
 import { drawCueLine, drawPlayheadLine } from '../../ui/transport-lines.js';
-import { wheelNavigate, zoomViewTime, zoomViewPitch } from '../../ui/view-nav.js';
+import { playheadDots } from '../../ui/playhead-dots.js';
+import { wheelNavigate, zoomViewTime, zoomViewPitch, scheduleFollow, followView } from '../../ui/view-nav.js';
 import { attachLocate, cueOrAudition } from '../../ui/locate-tool.js';
 import { sizeCanvas2d } from '../../ui/canvas-size.js';
+import { monitorBg, monitorPlot } from '../../ui/monitor-bg.js';
+import { topViewOf, zoomCheckedViews, viewOffsetOf, viewsLinked, setViewOffset } from './space-views.js';
+import { gridOn } from '../../ui/monitor-grid.js';
 
 const PAD = { left: 52, right: 12, top: 10, bottom: 20 };
 const BLACK = new Set([1, 3, 6, 8, 10]);
@@ -112,11 +117,20 @@ function pitchRange(bake) {
   return r;
 }
 
-function drawCueAndPlayhead(ctx, ax, top, bottom) {
+/** heard = [{ line: pixel polyline, color }] for the playhead dots (ui/playhead-dots.js), or null. */
+function drawCueAndPlayhead(ctx, ax, top, bottom, heard = null) {
   // Shared cue / playhead look (ui/transport-lines.js) / 공용 큐·플레이헤드 모양
   const tr = appState.transport;
   drawCueLine(ctx, ax.timeToX(tr.cueSec), top, bottom);
-  if (tr.playing && tr.playheadSec >= 0) drawPlayheadLine(ctx, ax.timeToX(tr.playheadSec), top, bottom);
+  if (tr.playing && tr.playheadSec >= 0) {
+    const x = ax.timeToX(tr.playheadSec);
+    drawPlayheadLine(ctx, x, top, bottom);
+    if (heard) {
+      const dots = playheadDots(x, { top, bottom, left: PAD.left, right: PAD.left + ax.plotW });
+      for (const h of heard) dots.line(h.line, h.color);
+      dots.draw(ctx);
+    }
+  }
 }
 
 /** Polyline of a baked array against listener time, decimated to ~1 point / px. / 감축 폴리라인 */
@@ -132,7 +146,7 @@ function plotSeries(ctx, b, key, ax, toY, plotW) {
   ctx.stroke();
 }
 
-export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
+export function createSpaceCanvases(els, { requestRender, nodeEditor = null, liveView }) {
   /** The top view as a space-views.js orthographic view (node editor). / 상단 뷰 어댑터 */
   const topView = (m) => ({ plane: 'top', k: m.k, toPx: (q) => ({ x: m.wx(q.x), y: m.wy(q.y) }), fromPx: (px, py) => ({ x: m.sx(px), y: m.sy(py) }) });
   // Zoom / scroll of the time canvases (shared view-nav). UI-local: null = whole piece / fitted pitch.
@@ -166,29 +180,30 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     const { ctx, w, h } = sizeCanvas2d(els.scene);
     const doc = getSpaceParams();
     const bake = getSpaceBake(doc);
-    const m = sceneMetrics(w, h, doc.view);
+    const m = sceneMetrics(w, h, topViewOf(doc));
     const T = sceneTime();
     // where the listener is (and faces) now; equal to doc.listener while it is static / 지금의 청취자 위치·방향
     const L = { ...doc.listener, ...listenerStateAt(doc, T) };
     const cEff = effectiveC(doc);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
 
     // grid / 격자
     const step = niceStep(m.k, 46);
     ctx.lineWidth = 1;
     ctx.font = FONT;
-    ctx.fillStyle = '#64748b';
+    ctx.fillStyle = '#6b7482';
+    const gRoom = gridOn(ctx, 'room'); // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
     const x0 = Math.floor(m.sx(0) / step) * step;
     for (let x = x0; m.wx(x) <= w; x += step) {
-      ctx.strokeStyle = Math.abs(x) < 1e-9 ? 'rgba(56, 189, 248, 0.28)' : 'rgba(51, 65, 85, 0.35)';
-      ctx.beginPath(); ctx.moveTo(m.wx(x), 0); ctx.lineTo(m.wx(x), h); ctx.stroke();
+      ctx.strokeStyle = Math.abs(x) < 1e-9 ? 'rgba(56, 189, 248, 0.28)' : 'rgba(47, 54, 65, 0.35)';
+      if (gRoom) { ctx.beginPath(); ctx.moveTo(m.wx(x), 0); ctx.lineTo(m.wx(x), h); ctx.stroke(); }
       ctx.fillText(`${roundTo(x, 1)}`, m.wx(x) + 3, h - 5);
     }
     const y0 = Math.floor(m.sy(h) / step) * step;
     for (let y = y0; m.wy(y) >= 0; y += step) {
-      ctx.strokeStyle = Math.abs(y) < 1e-9 ? 'rgba(56, 189, 248, 0.28)' : 'rgba(51, 65, 85, 0.35)';
-      ctx.beginPath(); ctx.moveTo(0, m.wy(y)); ctx.lineTo(w, m.wy(y)); ctx.stroke();
+      ctx.strokeStyle = Math.abs(y) < 1e-9 ? 'rgba(56, 189, 248, 0.28)' : 'rgba(47, 54, 65, 0.35)';
+      if (gRoom) { ctx.beginPath(); ctx.moveTo(0, m.wy(y)); ctx.lineTo(w, m.wy(y)); ctx.stroke(); }
       ctx.fillText(`${roundTo(y, 1)}`, 4, m.wy(y) - 3);
     }
     ctx.fillText(`${t('space.unitM')} · ${t('space.gridStep', step)}`, w - 120, 14);
@@ -260,7 +275,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
       const px = m.wx(st.x);
       const py = m.wy(st.y);
       const sc = Math.min(1, 70 / Math.max(1e-6, st.speed * m.k)); // 1 s of motion, ≤ 70 px / 1초 이동량
-      arrow(ctx, px, py, px + st.vx * m.k * sc, py - st.vy * m.k * sc, '#e2e8f0', 1.4);
+      arrow(ctx, px, py, px + st.vx * m.k * sc, py - st.vy * m.k * sc, '#d6dae1', 1.4);
       ctx.fillStyle = s.color;
       ctx.beginPath(); ctx.arc(px, py, s.id === active?.id ? 7 : 5.5, 0, Math.PI * 2); ctx.fill();
       drawSourceName(ctx, doc, s.name, px, py);
@@ -332,7 +347,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     const hd = (L.headingDeg * Math.PI) / 180;
     const fx = Math.sin(hd);
     const fy = -Math.cos(hd);
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#d6dae1';
     ctx.beginPath();
     ctx.moveTo(lx + fx * 22, ly + fy * 22);
     ctx.lineTo(lx - fy * 8, ly + fx * 8);
@@ -342,12 +357,12 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     ctx.fill();
     ctx.globalAlpha = 1;
     ctx.beginPath(); ctx.arc(lx, ly, 9, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#0f172a';
+    ctx.fillStyle = monitorPlot();
     ctx.font = 'bold 10px ui-monospace, Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.fillText('L', lx + fy * 14, ly - fx * 14 + 3.5);
     ctx.fillText('R', lx - fy * 14, ly + fx * 14 + 3.5);
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#d6dae1';
     ctx.fillText('L', lx + fy * 14, ly - fx * 14 + 3.5);
     ctx.fillText('R', lx - fy * 14, ly + fx * 14 + 3.5);
     ctx.textAlign = 'left';
@@ -357,7 +372,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     const nk = getNodeScale(); // editing marks size (video export; 0 = hidden) / 편집 표시 크기
     if (active && doc.tool === 'move' && nk > 0) {
       for (const hnd of pathHandles(active, L)) {
-        ctx.fillStyle = '#0f172a';
+        ctx.fillStyle = monitorPlot();
         ctx.strokeStyle = active.color;
         ctx.lineWidth = Math.max(0.75, 2 * nk);
         ctx.fillRect(m.wx(hnd.x) - 5 * nk, m.wy(hnd.y) - 5 * nk, 10 * nk, 10 * nk);
@@ -372,8 +387,8 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
       stroke.forEach((q, i) => (i ? ctx.lineTo(m.wx(q.x), m.wy(q.y)) : ctx.moveTo(m.wx(q.x), m.wy(q.y))));
       ctx.stroke();
     }
-    ctx.fillStyle = '#94a3b8';
-    ctx.fillText(`t = ${T.toFixed(2)} s · c = ${cEff.toFixed(1)} m/s`, 8, 16);
+    ctx.fillStyle = '#939ba8';
+    ctx.fillText(`t = ${T.toFixed(2)} s · c = ${cEff.toFixed(1)} m/s`, doc.view3d?.layout === 'quad' ? 24 : 8, 16); // quad: room for the view's checkbox / quad: 체크박스 자리
   }
 
   function hitScene(p, doc, m) {
@@ -400,7 +415,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     if (e.button !== 0) return;
     const doc = getSpaceParams();
     const { w, h } = { w: els.scene.clientWidth, h: els.scene.clientHeight };
-    const m = sceneMetrics(w, h, doc.view);
+    const m = sceneMetrics(w, h, topViewOf(doc));
     const p = pos(e, els.scene);
     try { els.scene.setPointerCapture?.(e.pointerId); } catch { /* synthetic pointer */ }
     if (doc.tool === 'draw') {
@@ -411,12 +426,12 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     if (nodeEditor?.down(e, topView(m), p, doc.tool)) { drag = { type: 'node' }; return; }
     const hit = hitScene(p, doc, m);
     if (hit?.type === 'select') { editSpace((d) => { d.activeSourceId = hit.id; }, { history: false }); drag = null; return; }
-    drag = hit || { type: 'pan', x: p.x, y: p.y, view: { ...doc.view } };
+    drag = hit || { type: 'pan', x: p.x, y: p.y, view: topViewOf(doc), shared: { ...doc.view }, vo: viewOffsetOf(doc, 'top'), linked: viewsLinked(doc) };
   };
   const onMove = (e) => {
     if (!drag) return;
     const doc = getSpaceParams();
-    const m = sceneMetrics(els.scene.clientWidth, els.scene.clientHeight, doc.view);
+    const m = sceneMetrics(els.scene.clientWidth, els.scene.clientHeight, topViewOf(doc));
     const p = pos(e, els.scene);
     const wx = m.sx(p.x);
     const wy = m.sy(p.y);
@@ -438,7 +453,11 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     } else if (drag.type === 'pan') {
       const vw = drag.view;
       const k = els.scene.clientWidth / Math.max(5, vw.span);
-      editSpace((d) => { d.view.cx = roundTo(vw.cx - (p.x - drag.x) / k, 2); d.view.cy = roundTo(vw.cy + (p.y - drag.y) / k, 2); }, { history: false });
+      const dx = -(p.x - drag.x) / k;
+      const dy = (p.y - drag.y) / k;
+      // linked (every view checked / single view): the shared centre; otherwise this view alone
+      // 연동(모두 체크 / 단일 뷰): 공용 중심, 아니면 이 뷰만
+      liveView.set((d) => { if (drag.linked) { d.view.cx = roundTo(drag.shared.cx + dx, 2); d.view.cy = roundTo(drag.shared.cy + dy, 2); } else setViewOffset(d, 'top', drag.vo[0] + dx, drag.vo[1] + dy); }); // written on pointer up / 놓을 때 기록
     }
   };
   const onUp = (e) => {
@@ -458,7 +477,8 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
       }
       stroke = null;
     } else if (drag?.type === 'node') nodeEditor.up();
-    else if (drag && drag.type !== 'pan') endHistoryGesture();
+    else if (drag?.type === 'pan') liveView.end();
+    else if (drag) endHistoryGesture();
     drag = null;
     try { els.scene.releasePointerCapture?.(e.pointerId); } catch { /* not captured */ }
     requestRender(['space']);
@@ -466,7 +486,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
   const onWheel = (e) => {
     e.preventDefault();
     const f = e.deltaY > 0 ? 1.15 : 1 / 1.15;
-    editSpace((d) => { d.view.span = roundTo(clamp(d.view.span * f, 10, 3000), 2); }, { history: false });
+    liveView.set((d) => { zoomCheckedViews(d, f); }, { settle: true }); // the checked views, like the toolbar's − / + / 툴바 − / + 처럼 체크한 뷰만
   };
 
   // ---------------------------------------------------------------- observed pitch
@@ -482,32 +502,36 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     const plotH = h - PAD.top - PAD.bottom;
     const midiToY = (mi) => PAD.top + (1 - (mi - mLo) / (mHi - mLo)) * plotH;
     const hzToY = (hz) => midiToY(freqToMidi(Math.max(1, hz)));
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     ctx.font = FONT;
     for (let mi = Math.floor(mLo); mi <= Math.ceil(mHi); mi++) { // piano roll / 피아노롤
       const pc = ((mi % 12) + 12) % 12;
       const yt = midiToY(mi + 0.5);
       const yb = midiToY(mi - 0.5);
-      ctx.fillStyle = BLACK.has(pc) ? 'rgba(15, 23, 42, 0.85)' : 'rgba(30, 41, 59, 0.32)';
-      ctx.fillRect(PAD.left, yt, ax.plotW, Math.max(1, yb - yt));
-      ctx.strokeStyle = pc === 0 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(51, 65, 85, 0.3)';
-      ctx.beginPath(); ctx.moveTo(PAD.left, midiToY(mi)); ctx.lineTo(PAD.left + ax.plotW, midiToY(mi)); ctx.stroke();
+      if (gridOn(ctx, 'keys')) { // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
+        ctx.fillStyle = BLACK.has(pc) ? 'rgba(18, 21, 27, 0.85)' : 'rgba(30, 35, 43, 0.32)';
+        ctx.fillRect(PAD.left, yt, ax.plotW, Math.max(1, yb - yt));
+      }
+      ctx.strokeStyle = pc === 0 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(47, 54, 65, 0.3)';
+      if (gridOn(ctx, pc === 0 ? 'octave' : 'semi')) { ctx.beginPath(); ctx.moveTo(PAD.left, midiToY(mi)); ctx.lineTo(PAD.left + ax.plotW, midiToY(mi)); ctx.stroke(); }
       if ((mHi - mLo < 14 || pc === 0) && midiToY(mi) > PAD.top + 4 && midiToY(mi) < h - PAD.bottom) {
-        ctx.fillStyle = '#64748b';
+        ctx.fillStyle = '#6b7482';
         ctx.fillText(midiToNoteName(mi), 6, midiToY(mi) + 4);
       }
     }
     const tStep = niceStep(ax.plotW / Math.max(1e-6, ax.tMax - ax.tMin), 50);
-    ctx.fillStyle = '#64748b';
+    ctx.fillStyle = '#6b7482';
+    const gTime = gridOn(ctx, 'time');
     for (let s = Math.ceil(ax.tMin / tStep - 1e-9) * tStep; s <= Math.min(doc.length, ax.tMax) + 1e-9; s += tStep) {
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
-      ctx.beginPath(); ctx.moveTo(ax.timeToX(s), PAD.top); ctx.lineTo(ax.timeToX(s), h - PAD.bottom); ctx.stroke();
+      ctx.strokeStyle = 'rgba(47, 54, 65, 0.35)';
+      if (gTime) { ctx.beginPath(); ctx.moveTo(ax.timeToX(s), PAD.top); ctx.lineTo(ax.timeToX(s), h - PAD.bottom); ctx.stroke(); }
       ctx.fillText(`${roundTo(s, 1)}s`, ax.timeToX(s) + 2, h - 6);
     }
     const active = getActiveSource(doc);
     ctx.save();
     ctx.beginPath(); ctx.rect(PAD.left, PAD.top, ax.plotW, plotH); ctx.clip();
+    const heard = []; // heard lines for the playhead dots / 플레이헤드 점용 들리는 선
     obsPolys = new Map();
     const looks = sourceLooks(doc, sceneTime(), bake); // emphasis (video export) / 강조
     for (const s of doc.sources) {
@@ -523,6 +547,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
       const parts = s.clip ? splitByClip(pl, s.clip) : { played: [pl], ghost: [] };
       obsPolys.set(s.id, parts.played.length ? parts.played.flat() : []);
       const aud = isSourceAudible(s, doc);
+      if (aud) for (const line of parts.played) heard.push({ line, color: s.color }); // heard frequency → playhead dots / 들리는 주파수 → 플레이헤드 점
       const on = s.id === active?.id;
       if (s.clip) {
         ctx.strokeStyle = alpha(s.color, aud ? 0.6 : 0.2); // emitted frequency, as for every source / 방출 주파수
@@ -548,7 +573,14 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     ctx.globalAlpha = 1;
     locate.draw(ctx, active?.id);
     ctx.restore();
-    drawCueAndPlayhead(ctx, ax, PAD.top, h - PAD.bottom);
+    drawCueAndPlayhead(ctx, ax, PAD.top, h - PAD.bottom, heard);
+    // Follow the playhead when it leaves the window (Settings; the lanes share the view) / 플레이헤드 따라가기 (설정)
+    const tr = appState.transport;
+    const end = Math.max(0.5, doc.length);
+    scheduleFollow('space', ax.tMin, ax.tMax, tr.playing ? tr.playheadSec : null, () => {
+      const nv = navView(doc);
+      if (followView(nv, appState.transport.playing ? appState.transport.playheadSec : null, { ceil: end })) { timeView = { tMin: nv.tMin, tMax: nv.tMax }; requestRender(['space']); }
+    }, { ceil: end });
   }
 
   // Shared Locate tool (ui/locate-tool.js) on the observed-pitch roll: drag a source's line = move
@@ -616,7 +648,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
     const bake = getSpaceBake(doc);
     const ax = timeAxis(w, doc.length, tv(doc));
     lanesM = { plotW: ax.plotW, plotH: h - PAD.top - PAD.bottom, xToTime: ax.xToTime };
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     ctx.font = FONT;
     const laneH = (h - PAD.top - PAD.bottom) / 3;
@@ -632,18 +664,18 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
       const top = PAD.top + li * laneH;
       const bot = top + laneH - 4;
       const toY = (v) => bot - ln.map(v) * (bot - top);
-      ctx.fillStyle = 'rgba(30, 41, 59, 0.35)';
+      ctx.fillStyle = 'rgba(30, 35, 43, 0.35)';
       ctx.fillRect(PAD.left, top, ax.plotW, bot - top);
       // Lane name inside the plot, end ticks right-aligned in the gutter (short lanes) / 레인 이름은 안쪽, 눈금은 여백
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = '#6b7482';
       ctx.textAlign = 'right';
       for (const [v, s] of ln.ticks) ctx.fillText(s, PAD.left - 4, v ? top + 9 : bot);
       ctx.textAlign = 'left';
       if (ln.mid) {
-        ctx.strokeStyle = 'rgba(51, 65, 85, 0.5)';
+        ctx.strokeStyle = 'rgba(47, 54, 65, 0.5)';
         ctx.beginPath(); ctx.moveTo(PAD.left, 0.5 * (top + bot)); ctx.lineTo(PAD.left + ax.plotW, 0.5 * (top + bot)); ctx.stroke();
       }
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = '#939ba8';
       ctx.fillText(ln.label, PAD.left + 4, top + 11);
       ctx.save();
       ctx.beginPath(); ctx.rect(PAD.left, top, ax.plotW, bot - top); ctx.clip();
@@ -678,7 +710,7 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
   els.scene.addEventListener('dblclick', (e) => {
     if (e.altKey || !nodeEditor) return;
     const doc = getSpaceParams();
-    nodeEditor.dbl(topView(sceneMetrics(els.scene.clientWidth, els.scene.clientHeight, doc.view)), pos(e, els.scene));
+    nodeEditor.dbl(topView(sceneMetrics(els.scene.clientWidth, els.scene.clientHeight, topViewOf(doc))), pos(e, els.scene));
   });
   // Shared wheel grammar (ui/view-nav.js): wheel = pitch, Shift = time, Ctrl/⌘ = zoom at the pointer.
   // The gain / pan / distance lanes have no pitch axis, so the wheel moves time there.
@@ -704,10 +736,13 @@ export function createSpaceCanvases(els, { requestRender, nodeEditor = null }) {
 
   return {
     render() {
-      renderScene();
-      renderObs();
-      renderLanes();
+      // monitors left out of a video render are not drawn (ui/frame-mask.js) / 동영상 렌더에서 빠진 모니터는 건너뜀
+      if (!frameSkips(els.scene)) renderScene();
+      if (!frameSkips(els.obs)) renderObs();
+      if (!frameSkips(els.lanes)) renderLanes();
     },
+    /** The top view only (live view frames). / 위 뷰만 (라이브 보기 프레임) */
+    renderScene() { renderScene(); },
     /** Toolbar zoom of the observed-pitch roll (time is shared with the lanes). / 관측 음고 롤 툴바 줌 */
     zoomTimeCanvases(axis, f) {
       const doc = getSpaceParams();

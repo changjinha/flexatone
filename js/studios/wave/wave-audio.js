@@ -20,6 +20,7 @@
  * 재생 중 PDE 연산 없음: 모든 곡선·행렬은 wave-engine.js의 캐시에서 가져옴.
  */
 
+import { focusedPitchHook, eachBranch, vibratoFirst, vibThenDiscretize } from '../../modules/discretize.js';
 import { applyAdsrToCurve } from '../../core/adsr.js';
 import { timbreSpecAdsr } from '../../modules/timbre-spec.js';
 import { lineMixGain } from '../../core/line-mix.js';
@@ -101,10 +102,14 @@ function warpMatrix(plan, A) {
   const { N, frames, rate, pLo, dp } = plan.bake;
   const out = new Float32Array(A.length);
   const hz = waveBinFrequencies(plan.bake);
+  const hold = plan.pitchWarp.time || null;
   const mapped = new Float64Array(N);
   for (let f = 0; f < frames; f++) {
     const sec = f / rate;
     const row = f * N;
+    // Discretize time axis: the spectrum of the held frame sounds (out row f ← source row at the held time)
+    // 이산화 시간 축: 붙잡은 시각의 프레임 스펙트럼이 들림
+    const src = hold ? clamp(Math.round(hold(sec) * rate), 0, frames - 1) * N : row;
     for (let i = 0; i < N; i++) mapped[i] = (12 * Math.log2(Math.max(1e-6, plan.pitchWarp(sec, hz[i])) / 440) + 69 - pLo) / dp; // bin index of warp(m_i)
     // inverse map: output bin o takes the source between the two mapped bins around it / 역사상
     let k = 0;
@@ -114,7 +119,7 @@ function warpMatrix(plan, A) {
       const b = mapped[k + 1];
       if (o < a - 0.5 || o > mapped[N - 1] + 0.5) continue;
       const x = b > a ? clamp((o - a) / (b - a), 0, 1) : 0;
-      out[row + o] = A[row + k] + (A[row + k + 1] - A[row + k]) * x;
+      out[row + o] = A[src + k] + (A[src + k + 1] - A[src + k]) * x;
     }
   }
   return out;
@@ -317,7 +322,12 @@ export function scheduleSpectralOsc(ctx, dest, plan, nowTime, cueSec, nodeList) 
  * 리지 모드: 트랙마다 오실레이터 1개 (주파수·게인·팬 곡선).
  * @returns {number} tracks scheduled
  */
+/** Ridges once per branch of the Signal flow (parallel patches are heard). / 시그널 플로우 가지마다 */
 export function scheduleRidges(ctx, dest, plan, nowTime, cueSec, nodeList) {
+  return eachBranch('wave', ctx, dest, (d) => scheduleRidgesBranch(ctx, d, plan, nowTime, cueSec, nodeList), nodeList);
+}
+
+function scheduleRidgesBranch(ctx, dest, plan, nowTime, cueSec, nodeList) {
   const { bake, tracks, params } = plan;
   const so = params.sonify;
   const master = ctx.createGain();
@@ -342,11 +352,18 @@ export function scheduleRidges(ctx, dest, plan, nowTime, cueSec, nodeList) {
     const gainCurve = new Float32Array(samples);
     const panCurve = new Float32Array(samples);
     const fade = Math.min(0.008, playDur * 0.1);
+    // Per-voice (per-ridge) tremolo / vibrato (core/voice-mod.js), on track time; Signal flow vibrato → Discretize:
+    // the curve is built without the discretization, finished by vibThenDiscretize / 리지별 변조, 비브라토 → 이산화
+    const vm = createVoiceModEvaluator(params.voiceMod, tracks.indexOf(tr), tr.pitch[0]);
+    const vf = vibratoFirst('wave', plan.pitchWarp, vm);
+    const warp = vf ? vf.base : plan.pitchWarp;
     for (let j = 0; j < samples; j++) {
       const loc = (j / (samples - 1)) * playDur;
       const s = sampleTrack(tr, bake, Math.min(tEnd, from + loc)) || { pitch: tr.pitch[0], amp: 0 };
-      const hz0 = midiToFreq(s.pitch);
-      freqCurve[j] = clamp(plan.pitchWarp ? plan.pitchWarp(from + loc, hz0) : hz0, 20, 0.45 * ctx.sampleRate); // Manager Warp / 매니저 곡률
+      // Discretize time axis: the ridge's pitch at the held time (its level keeps its own time) / 이산화 시간 축: 붙잡은 시각의 리지 음고
+      const sh = warp?.time ? sampleTrack(tr, bake, clamp(warp.time(from + loc), tr.f0 / bake.rate, tEnd)) : null;
+      const hz0 = midiToFreq(sh ? sh.pitch : s.pitch);
+      freqCurve[j] = clamp(warp ? warp(from + loc, hz0) : hz0, 20, 0.45 * ctx.sampleRate); // Manager Warp / 매니저 곡률
       let g = clamp(so.gain * mix * s.amp, 0, 1);
       if (plan.ampMask && g > 0) g *= Math.max(0, plan.ampMask(from + loc, freqCurve[j]));
       if (loc < fade) g *= loc / fade;
@@ -356,9 +373,9 @@ export function scheduleRidges(ctx, dest, plan, nowTime, cueSec, nodeList) {
     }
     const osc = createToneSource(ctx, { wave });
     const gain = ctx.createGain();
-    // Per-voice (per-ridge) tremolo / vibrato (core/voice-mod.js), on track time / 리지별 트레몰로·비브라토
-    const vm = createVoiceModEvaluator(params.voiceMod, tracks.indexOf(tr), tr.pitch[0]);
-    osc.frequency.setValueCurveAtTime(voiceModFreqCurve(vm, freqCurve, from - tStart, playDur), t0, playDur);
+    osc.frequency.setValueCurveAtTime(vf
+      ? vibThenDiscretize(freqCurve, vm, { vt0: from - tStart, vdur: playDur, real0: from, realDur: playDur, disc: vf.disc })
+      : voiceModFreqCurve(vm, freqCurve, from - tStart, playDur), t0, playDur);
     gain.gain.value = 0;
     applyAdsrToCurve(timbreSpecAdsr(params.timbre), gainCurve, from - tStart, playDur, tEnd - tStart); // timbre ADSR over the ridge / 리지별 음색 ADSR
     gain.gain.setValueCurveAtTime(voiceModGainCurve(vm, gainCurve, from - tStart, playDur), t0, playDur);
@@ -403,7 +420,7 @@ const transport = createLiveTransport({
   beforeStart: async (ctx) => { if (needsWorklet(getWaveParams())) await ensureWaveWorklet(ctx); },
   plan: (ctx) => {
     const params = getWaveParams();
-    const plan = buildWavePlan(params, { engine: pickEngine(params, ctx) }); // memoised: no simulation unless physics changed
+    const plan = buildWavePlan(params, { engine: pickEngine(params, ctx), pitchWarp: focusedPitchHook('wave') }); // memoised: no simulation unless physics changed
     return { plan, endSec: plan.length };
   },
   fadeIn: (gain, { when, now, playDur }) => scheduleEdgeFades(gain, when, playDur, now),

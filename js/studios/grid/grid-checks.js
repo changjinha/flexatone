@@ -11,18 +11,18 @@ import { appState, registerSelfCheck, withIsolatedState, createDefaultManagerSta
 import { ensureManager, addInstance, focusInstance, getInstance, MANAGER_STUDIOS } from '../../core/manager-state.js';
 import { StudioRegistry, MAX_GENERATED_VOICES } from '../registry.js';
 import { sanitizeWarpStack } from '../../modules/space-warp.js';
-import { createDefaultGridParams, sanitizeGridParams, bakeGrid, demoLines, gridDomain, gridPresetSpace, warpedGridLines, runAt, getGridBakeCount, withIsolatedGridCache, GRID_PRESET_IDS, GRID_OWN, GRID_MAX_RUNS } from './grid-engine.js';
-import { normalizeDual, resizePane, toggleDualLock, setDualLayout, dualSizes, applyDualTotal, serializeDual, parseDual, gridMetrics, metricsKey, DUAL_DEFAULT, DUAL_GAP, DUAL_NARROW_W } from './grid-layout.js';
+import { createDefaultGridParams, sanitizeGridParams, bakeGrid, demoLines, gridDomain, gridPresetSpace, warpedGridLines, runAt, getGridBakeCount, withIsolatedGridCache, gridBendFn, gridEnv, createGridInverse, GRID_PRESET_IDS, GRID_OWN, GRID_MAX_RUNS, GRID_AFFECT } from './grid-engine.js';
+import { normalizeDual, resizePane, toggleDualLock, setDualLayout, setFlatPane, dualSizes, applyDualTotal, serializeDual, parseDual, gridMetrics, metricsKey, DUAL_DEFAULT, DUAL_GAP, DUAL_NARROW_W, TRIO_NARROW_W } from './grid-layout.js';
 import { GRID_ID, getGridParams, editGrid, applyGridPreset, getGridLines, resolveGridDoc, gridMasterLines, runToVoice, voicePitchAt, gridBakeRuns, gridResultKey, restoreGridSpace, beginGridPull, writeGridPull } from '../grid-studio.js';
 
 const G = { group: 'studio' };
-const own = (space = [], over = {}) => sanitizeGridParams({ ...createDefaultGridParams(), source: { studio: GRID_OWN }, sound: 'grid', space: sanitizeWarpStack(space), ...over });
+const own = (space = [], over = {}) => sanitizeGridParams({ ...createDefaultGridParams(), source: { studio: GRID_OWN }, sound: 'grid', affect: 'voices', space: sanitizeWarpStack(space), ...over }); // most checks follow the voices carried by the bend / 대부분의 검사는 실려 가는 보이스
 const LINES = demoLines();
 
 registerSelfCheck('Grid: registered, deterministic defaults, presets, document sanitising', (a) => {
   a.ok(StudioRegistry.has(GRID_ID) && StudioRegistry.get(GRID_ID).order === 110, 'registered (order 110)');
   a.equal(JSON.stringify(createDefaultGridParams()), JSON.stringify(createDefaultGridParams()), 'defaults are deterministic');
-  a.equal(GRID_PRESET_IDS.length, 10, 'ten space presets');
+  a.equal(GRID_PRESET_IDS.length, 13, 'thirteen space presets');
   for (const id of GRID_PRESET_IDS) {
     const p = own(gridPresetSpace(id));
     a.equal(JSON.stringify(sanitizeGridParams(deepClone(p))), JSON.stringify(p), `sanitize is idempotent (${id})`);
@@ -176,6 +176,7 @@ registerSelfCheck('Grid: windows — identical metrics, one view, resize lock (s
   const view = { tMin: -0.3, tMax: 16.3, midiMin: 34, midiMax: 98 };
   let st = normalizeDual(null);
   a.ok(st.lock && st.layout === 'stack' && st.hE === st.hR, 'default: locked, stacked, equal sizes');
+  st = setFlatPane(st, false); // the two-window behaviour (Flat hidden); three windows: the Flat check / 두 윈도우 동작
   const same2 = (s, w) => { const d = dualSizes(s, w); return metricsKey(gridMetrics(d.editor.w, d.editor.h, view)) === metricsKey(gridMetrics(d.result.w, d.result.h, view)); };
   a.ok(same2(st, 900), 'stacked: identical metrics');
   st = resizePane(st, 'result', 410);
@@ -210,6 +211,61 @@ registerSelfCheck('Grid: windows — identical metrics, one view, resize lock (s
     a.near(mR.yToMidi(mE.midiToY(midi)), midi, 1e-9, 'pitch round trip');
   }
   a.ok(mE.view === mR.view, 'both windows read one view object');
+}, G);
+
+registerSelfCheck('Grid: Flat window — Result on the straight grid: shown, sized with the lock, laid out, stored', (a) => {
+  const view = { tMin: -0.3, tMax: 16.3, midiMin: 34, midiMax: 98 };
+  let st = normalizeDual(null);
+  a.ok(st.flat && st.hF === st.hE, 'default: the Flat window is shown, the same size as the others');
+  a.ok(normalizeDual({ lock: false, hE: 200, hR: 333 }).hF === 333, 'an older stored state: Flat takes the Result size');
+  const d = dualSizes(st, 1000);
+  a.ok(d.flat && metricsKey(gridMetrics(d.flat.w, d.flat.h, view)) === metricsKey(gridMetrics(d.result.w, d.result.h, view)), 'Flat and Result have identical metrics (same pixel = same time and pitch)');
+  a.equal(d.total, 3 * st.hE + 2 * DUAL_GAP, 'stacked total = three windows + two gaps');
+  st = resizePane(st, 'flat', 360);
+  a.ok(st.hE === 360 && st.hR === 360 && st.hF === 360 && st.last === 'flat', 'locked: resizing Flat resizes all three');
+  st = resizePane(toggleDualLock(st), 'flat', 200);
+  a.ok(st.hF === 200 && st.hR === 360, 'unlocked: only Flat changed');
+  st = toggleDualLock(st);
+  a.ok(st.hE === 200 && st.hR === 200, 're-lock → all = Flat (adjusted last)');
+  st = setDualLayout(st, 'side');
+  const side = dualSizes(st, TRIO_NARROW_W);
+  a.ok(side.layout === 'side' && side.flat.w === Math.floor((TRIO_NARROW_W - 2 * DUAL_GAP) / 3), 'three side by side');
+  a.ok(dualSizes(st, TRIO_NARROW_W - 1).layout === 'stack', 'three windows need more width to stand side by side');
+  st = setFlatPane(st, false);
+  a.ok(!st.flat && st.last === 'result' && !dualSizes(st, 1000).flat && dualSizes(st, DUAL_NARROW_W).layout === 'side', 'hidden: two windows as before');
+  st = applyDualTotal(setDualLayout(setFlatPane(st, true), 'stack'), 3 * 250 + 2 * DUAL_GAP, 900);
+  a.ok(st.hE === 250 && st.hF === 250, 'a total height is split in three while locked');
+  a.equal(serializeDual(parseDual(serializeDual(st))), serializeDual(st), 'stored and restored');
+}, G);
+
+registerSelfCheck('Grid: what bends — voices only (default: carried), grid only (the voices read in the bent grid)', (a) => {
+  a.ok(GRID_AFFECT.join() === 'voices,grid' && sanitizeGridParams({}).affect === 'voices' && sanitizeGridParams({ affect: 'both' }).affect === 'voices' && sanitizeGridParams({ affect: 'nope' }).affect === 'voices' && own([], { affect: 'grid' }).affect === 'grid', 'modes voices / grid; default, old \'both\' and unknown → voices (the old sound)');
+  const wave = [{ type: 'wave', params: { ampSemi: 2, periodSec: 4, ampMs: 0 } }];
+  const voices = bakeGrid(own(wave, { affect: 'voices' }), LINES, { ns: 'detached' });
+  a.near(runAt(voices.runs.find((r) => r.line === 0), 1).m, 48 + 2 * Math.sin((2 * Math.PI * 1) / 4), 0.1, 'voices only: the voice is carried by the bend (wave: plus the wave)');
+  const grid = bakeGrid(own(wave, { affect: 'grid' }), LINES, { ns: 'detached' });
+  a.ok(grid.sig !== voices.sig && grid.inv, 'grid only bakes on its own (inverse made)');
+  // the held C3 (48) read in the grid bent up by 2·sin: heard where the bend brings it back onto 48
+  // 위로 휜 격자에서 읽은 C3: 휨이 다시 48로 가져가는 자리에서 들림
+  const bend = gridBendFn(own(wave), gridEnv(own(wave), grid.dom));
+  const c3 = grid.runs.filter((r) => r.line === 0);
+  let worst = 0;
+  let moved = 0;
+  for (const r of c3) for (const q of r.pts) { const b = bend(q.t, q.m); worst = Math.max(worst, Math.abs(b.m - 48)); moved = Math.max(moved, Math.abs(q.m - 48)); }
+  a.ok(c3.length >= 1 && worst < 0.05 && moved > 1.5, `grid only: the bent grid carries the heard line back onto the voice (max ${worst.toFixed(3)} st; heard up to ${moved.toFixed(2)} st away)`);
+  const mid = runAt(c3[0], 1);
+  a.near(mid.m, 48 - 2 * Math.sin((2 * Math.PI * 1) / 4), 0.1, 'grid only = the inverse of the bend (wave: minus the wave)');
+  // round trip of the inverse on a twirl / 트월에서 역사상 왕복
+  const tw = own(gridPresetSpace('twirl'), { affect: 'grid' });
+  const dom = gridDomain(tw, LINES);
+  const inv = createGridInverse(tw, dom);
+  const bt = gridBendFn(tw, gridEnv(tw, dom));
+  let err = 0;
+  for (const [t0, m0] of [[2, 50], [6, 60], [8, 64], [12, 70]]) { const q = bt(t0, m0); const r = inv.at(q.t, q.m); err = Math.max(err, r ? Math.abs(r.t - t0) / 0.125 + Math.abs(r.m - m0) / 0.5 : 99); }
+  a.ok(err < 0.5, `twirl: inverse(bend(p)) ≈ p (max ${err.toFixed(3)} cells)`);
+  const flatGrid = bakeGrid(own([], { affect: 'grid' }), LINES, { ns: 'detached' });
+  a.ok(!flatGrid.inv && Math.abs(runAt(flatGrid.runs[0], 3).m - 48) < 1e-9, 'a flat space: grid only = the voices as they are');
+  a.ok(gridResultKey(own(wave)) !== gridResultKey(own(wave, { affect: 'grid' })), 'the mode is part of the result key (render cache)');
 }, G);
 
 registerSelfCheck('Grid: tools, selections, Restore (all / selection), Pull', (a) => {

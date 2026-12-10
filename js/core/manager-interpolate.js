@@ -49,7 +49,7 @@
 
 import { uid, deepClone, clamp } from './math-utils.js';
 import { appState, dispatch, createInstanceDefaults, createDefaultManagerState, createDefaultVoice, createDefaultCurveConfig, registerSelfCheck, withIsolatedState } from './state.js';
-import { ensureManager, getInstanceDoc, getFocusedInstance, setInstance, distinctTrackColor, channelRates } from './manager-state.js';
+import { ensureManager, getInstanceDoc, getFocusedInstance, setInstance, distinctTrackColor, trackRates } from './manager-state.js';
 import { createDefaultTake } from './take-config.js';
 import { midiToFreq } from './units.js';
 import { removeLastExtension } from './manager-extend.js';
@@ -285,7 +285,7 @@ function buildJoinTracks({ g0, g1, gap, opId, voiceGain }, joins, layers) {
       const track = trackOf(src);
       // Glissando documents are time-scaled by the track rate (Tempo Manager): written in document seconds
       // 글리산도 문서는 트랙 배속으로 재스케일되므로 문서 시간으로 기록
-      const dur = gap * (Number(channelRates(track).rate) || 1);
+      const dur = gap * (Number(trackRates(track).rate) || 1);
       track.doc.voices.push(makeJoinVoice(track.doc.voices.length, base, `${name}${label}`, curve, dur, gain));
     };
     if (layers) {

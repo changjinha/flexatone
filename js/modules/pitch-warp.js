@@ -21,6 +21,8 @@
  *   buildGridWarpTable      a field on a pitch grid: displacement u (Wave disp) or an energy density
  *                           whose cumulative distribution is the map (Wave energy)
  *   buildAdvectionWarpTable pitch points carried by a velocity field dy/dt (Field "field" mode)
+ *   buildSpaceWarpTable     a point map (t, m) → (t′, m′) (Grid space): pitch part as D, time part as a
+ *                           second table S (content − real seconds) that createWarpRate reads
  *   createPitchWarp         stages (one per source track, in track order) → (cycleSec, midi) → midi
  *
  * Imports core/* only. No DOM, no audio.
@@ -325,12 +327,56 @@ export function buildAdvectionWarpTable({ duration, t0 = 0, t1 = duration, m0, m
 // Composition / 합성
 // --------------------------------------------------------------------------
 
-function gateAt(local, length, fadeIn, fadeOut) {
+export function gateAt(local, length, fadeIn, fadeOut) {
   const fi = clamp(Number(fadeIn) || 0, 0, length / 2);
   const fo = clamp(Number(fadeOut) || 0, 0, length / 2);
   if (fi > 0 && local < fi) return local / fi;
   if (fo > 0 && local > length - fo) return Math.max(0, (length - local) / fo);
   return 1;
+}
+
+/**
+ * A coordinate map of the whole plane as a table: map(t, m) → { t, m } (the image of a point).
+ *   withTime = false : D(t, m) = m′ − m at the point's own time (the time part is dropped)
+ *   withTime = true  : rows are REAL (output) time. For every pitch column the images t′(t) are made
+ *                      monotone (speed kept inside 1/8 … 8), then D(t′, m) = m′ − m of the point that
+ *                      arrives at t′ and table.shift holds S(t′, m) = t − t′ (content − real seconds).
+ * 평면 전체의 좌표 사상을 표로: withTime이면 행 = 실제(출력) 시간, D는 그 시각에 도착하는 점의 음고 변위,
+ * shift는 S = 내용 시각 − 실제 시각.
+ */
+export function buildSpaceWarpTable({ duration, map, withTime = false, rate = DEFAULT_RATE }) {
+  const table = createWarpTable(duration, { rate });
+  const { rows, cols, data } = table;
+  const dt = 1 / table.rate;
+  const S = withTime ? new Float32Array(rows * cols) : null;
+  const tImg = new Float64Array(rows);
+  const mImg = new Float64Array(rows);
+  for (let j = 0; j < cols; j++) {
+    const m = gridMidi(table, j);
+    for (let k = 0; k < rows; k++) {
+      const q = map(k * dt, m);
+      tImg[k] = Number.isFinite(q?.t) ? q.t : k * dt;
+      mImg[k] = Number.isFinite(q?.m) ? clamp(q.m, GRID_LO, GRID_HI) : m; // a map of the whole plane may throw a point far away (a pole) / 극점 근처의 점이 멀리 날아가도 격자 범위 안
+    }
+    if (!withTime) { for (let k = 0; k < rows; k++) data[k * cols + j] = mImg[k] - m; continue; }
+    for (let k = 1; k < rows; k++) tImg[k] = clamp(tImg[k], tImg[k - 1] + dt / 8, tImg[k - 1] + dt * 8); // never backwards, speed 1/8 … 8 / 되돌아가지 않음
+    let i = 0;
+    for (let k = 0; k < rows; k++) {
+      const out = k * dt;
+      let x; // source row (fractional) whose image arrives at `out` / 이 시각에 도착하는 원본 행
+      if (out <= tImg[0]) x = Math.max(0, (out - tImg[0]) / dt);
+      else if (out >= tImg[rows - 1]) x = rows - 1 + (out - tImg[rows - 1]) / dt;
+      else { while (i < rows - 2 && tImg[i + 1] < out) i++; x = i + (out - tImg[i]) / Math.max(1e-9, tImg[i + 1] - tImg[i]); }
+      const a = Math.min(rows - 1, Math.floor(x));
+      const b = Math.min(rows - 1, a + 1);
+      const f = Math.min(1, x - a);
+      data[k * cols + j] = mImg[a] + (mImg[b] - mImg[a]) * f - m;
+      S[k * cols + j] = x * dt - out;
+    }
+  }
+  for (let k = 0; k < rows; k++) enforceMonotoneRow(data, table.lo, table.step, k * cols, cols);
+  if (S) table.shift = { ...table, data: S, wrap: null };
+  return table;
 }
 
 /**
@@ -409,6 +455,16 @@ export function createWarpRate(stages) {
       if (s.loopLen > 0) tau %= s.loopLen;
       const g = gateAt(local, s.length, s.fadeIn, s.fadeOut);
       if (!(g > 0)) continue;
+      if (s.table.shift) {
+        // a table with its own time part (Grid space): content time = real time + S, so r = 1 + k·∂S/∂τ
+        // 자체 시간 성분이 있는 표 (그리드 공간): 내용 시간 = 실제 시간 + S → r = 1 + k·∂S/∂τ
+        const h = 0.5 / s.table.rate;
+        const t0 = Math.max(0, tau - h);
+        const t1 = Math.min(s.table.duration, tau + h);
+        const dS = t1 > t0 ? (warpShift(s.table.shift, t1, m) - warpShift(s.table.shift, t0, m)) / (t1 - t0) : 0;
+        oct += Math.log2(clamp(1 + s.mod.time * g * dS, 0.125, 8));
+        continue;
+      }
       oct += (s.mod.time * (warpMidi(s.table, tau, m, 1) - m) * g) / 12;
     }
     return Math.pow(2, clamp(oct, -3, 3));
@@ -482,3 +538,22 @@ registerSelfCheck('Pitch warp: one line transposes, two lines stretch, order is 
   a.near(rateFn(2, 60), 2, 1e-3, 'time: an octave above the first pitch → twice as dense');
   a.near(createWarpRate([{ table: one, start: 0, length: 4, rate: 1, mod: { time: -1 } }])(2, 60), 0.5, 1e-3, 'time: negative sensitivity → half as dense');
 }, { group: 'math' });
+
+registerSelfCheck('Pitch warp: a space map becomes a pitch table and a time table (rate = 1 + ∂S/∂τ)', (a) => {
+  // the map moves every point up 2 semitones and plays 0 … 2 s of content in 0 … 4 s (half speed), then normal
+  // 사상: 모든 점을 2반음 위로, 내용 0…2초를 실제 0…4초에 (절반 속도), 그 뒤는 보통 속도
+  const map = (t, m) => ({ t: t < 2 ? 2 * t : t + 2, m: m + 2 });
+  const flat = buildSpaceWarpTable({ duration: 8, map });
+  a.ok(!flat.shift, 'time off: no time table');
+  a.near(warpMidi(flat, 1, 60), 62, 1e-3, 'time off: pitch part only');
+  const tab = buildSpaceWarpTable({ duration: 8, map, withTime: true });
+  a.near(warpMidi(tab, 3, 60), 62, 1e-3, 'pitch part in real time');
+  a.near(warpShift(tab.shift, 3, 60), -1.5, 0.05, 'at real 3 s the content is at 1.5 s');
+  const stage = { table: tab, depth: 1, start: 0, length: 8, rate: 1, loopLen: 0, fadeIn: 0, fadeOut: 0, mod: { time: 1 } };
+  const r = createWarpRate([stage]);
+  a.near(r(2, 60), 0.5, 0.02, 'half speed while the map stretches');
+  a.near(r(6, 60), 1, 0.02, 'normal speed after');
+  const back = buildSpaceWarpTable({ duration: 4, map: (t, m) => ({ t: 4 - t, m }), withTime: true });
+  const rb = createWarpRate([{ ...stage, table: back, length: 4 }])(2, 60);
+  a.ok(rb >= 0.125 && rb <= 8, 'a map that runs backwards never reverses time (the rate stays inside 1/8 … 8)');
+}, { group: 'module' });

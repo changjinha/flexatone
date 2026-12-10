@@ -140,8 +140,27 @@ export async function saveNow() {
 function scheduleSave() {
   // Keep a pending save instead of restarting it, so a stream of events (playback,
   // long drags) cannot postpone saving forever. / 연속 이벤트가 저장을 무한히 미루지 않도록
-  if (!ready || timer !== null) return;
+  if (!ready || suspended > 0 || timer !== null) return;
   timer = setTimeout(saveNow, DEBOUNCE_MS);
+}
+
+let suspended = 0;
+/**
+ * Pause autosaving while a long job changes state on every step (offline video render: the playhead moves
+ * every frame, and each save copies the whole project). Returns `resume()`, which saves once.
+ * 긴 작업 동안 자동 저장 일시 중지 (동영상 렌더는 프레임마다 상태가 바뀜). resume()은 한 번 저장.
+ */
+export function suspendAutosave() {
+  suspended++;
+  clearTimeout(timer);
+  timer = null;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    suspended = Math.max(0, suspended - 1);
+    if (!suspended) scheduleSave();
+  };
 }
 
 /** Synchronous last-chance copy while the page goes away. / 페이지 이탈 시 동기 저장 */

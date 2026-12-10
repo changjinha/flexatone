@@ -16,20 +16,28 @@ import { midiToNoteName, noteNameToMidi } from '../../core/units.js';
 import { t, getLang } from '../../core/i18n.js';
 import { endHistoryGesture } from '../../core/state.js';
 import { PARAM_SCHEMAS, schemaVisible, getEngineLabel } from '../../modules/curve-engine.js';
+import { createCurveSlot } from '../../ui/curve-slot.js';
+import { createEnvelopeWindow, envelopePoints } from '../../ui/envelope-window.js';
 import { StudioRegistry } from '../registry.js';
 import { el, num } from '../../ui/panels.js';
-import { createStudioControls, STUDIO_BTN as BTN } from '../../ui/studio-controls.js';
+import { createStudioControls, STUDIO_BTN as BTN, lvl } from '../../ui/studio-controls.js';
 import { createTrajectoryImportButton } from '../../ui/trajectory-ui.js';
 import { createStudioTremoloRack } from '../../ui/studio-tremolo.js';
+import { createLegatoRack } from '../../ui/legato-rack.js'; // Legato Join toolbox (① Generate) / 레가토 연결 툴박스
 import { createZoomBar } from '../../ui/view-nav.js';
 import { createTimbreEditor } from '../../ui/timbre-editor.js';
 import { HELP_DB } from '../../ui/option-inspector.js';
 import { TEMPO_HELP } from './tempo-i18n.js';
 import {
-  TEMPO_PRESETS, PRESET_IDS, TEMPO_MODES, CURVE_ENGINES, PULSE_KINDS, BAKE_MODES, SUBJECT_SOURCES,
+  TEMPO_PRESETS, PRESET_IDS, properRate, PULSE_KINDS, BAKE_MODES, SUBJECT_SOURCES,
   MAX_TEMPO_VOICES, MAX_SUBJECT_NOTES, LENGTH_MIN, LENGTH_MAX,
-  createTempoVoice, createTempoCurve, randomSubjectNotes, convergeRatio, getTempoBakeCount, getLastBakeMs, rateAt,
+  createTempoVoice, createTempoCurve, randomSubjectNotes, convergeRatio, getTempoBakeCount, getLastBakeMs, rateAt, voiceLineIndex,
 } from './tempo-engine.js';
+import { getTempoLaw, tempoLawIds, meetPoints, parseMeetPoints, formatMeetPoints, MAX_MEET_POINTS } from './tempo-laws.js';
+import { VOICE_SET_TARGETS, VOICE_SET_KEYS, voiceLines, voiceSetValues, ownValue, seedVoiceSetLane } from './tempo-voiceset.js';
+import { FN_STEPS_MAX } from './tempo-subject.js';
+import { laneActive } from '../glissando-pervoice.js';
+import { createPerVoiceLanes } from '../../ui/pervoice-lanes.js';
 import { TEMPO_ID, getTempoParams, editTempo, getActiveTempoVoice, getTempoBake, getBakePlan, resolveSubject, TEMPO_LINK_KEYS } from '../tempo-studio.js';
 import { voiceGainControl } from '../../ui/voice-gain.js';
 import { createTempoCanvases } from './tempo-canvases.js';
@@ -49,6 +57,7 @@ const fmtRate = (r) => `×${roundTo(r, 3)}`;
 export function mountTempoWorkspace(root, hooks) {
   let syncers = [];
   let key = '';
+  const ptWindows = []; // envelope windows of drawn tempo curves (destroyed on rebuild) / 그린 템포 곡선의 엔벨로프 창
   let canvases = null;
   let rollEl = null;
   const commit = () => endHistoryGesture();
@@ -82,12 +91,11 @@ export function mountTempoWorkspace(root, hooks) {
   const vNum = (path) => () => num(path.split('.').reduce((o, k) => o?.[k], getActiveTempoVoice()));
   const setVNum = (path) => (val, ck) => editActive((v) => { const ks = path.split('.'); const last = ks.pop(); ks.reduce((o, k) => o[k], v)[last] = val; }, ck);
 
-  const voiceRateLabel = (v, i, doc) => {
-    const tp = v.tempo;
-    if (tp.mode === 'curve') return `${fmtRate(tp.lo)}→${fmtRate(tp.hi)}`;
-    if (tp.mode === 'converge') return `${convergeRatio(doc, i)}·r₀ = ${fmtRate(convergeRatio(doc, i) * doc.converge.r0)}`;
-    return fmtRate(tp.ratio);
-  };
+  // the law's own short text (tempo-laws.js) / 법칙의 짧은 글
+  const voiceRateLabel = (v, i, doc) => getTempoLaw(v.tempo.mode).strip?.(v.tempo, { doc, i, li: voiceLineIndex(doc, i), T: doc.length }) ?? fmtRate(v.tempo.ratio);
+  /** Dim a control whose value "Voices together" gives now (its own value waits underneath). / 보이스 함께가 값을 주는 컨트롤은 흐리게 */
+  const driven = (ctl, key) => { syncers.push(() => { ctl.style.opacity = laneActive(getTempoParams().voiceSet?.[key]) ? '0.4' : ''; }); return ctl; };
+  let lanes = null; // "Voices together" editor / 보이스 함께 편집기
 
   // ------------------------------------------------------------------ header + strip
   function bake(mode) {
@@ -264,7 +272,7 @@ export function mountTempoWorkspace(root, hooks) {
     return el('section', { class: SECTION }, [
       el('h3', { class: `${H3} text-sky-300`, text: t('tempo.globalTitle') }),
       slider('tempo.length', 'tempo.length', docNum('length'), (val, ck) => editTempo((d) => { d.length = val; d.converge.Tc = Math.min(d.converge.Tc, val); }, { coalesceKey: ck }), { min: LENGTH_MIN, max: LENGTH_MAX, step: 0.5, unit: 's' }),
-      slider('tempo.bpmRef', 'tempo.bpmRef', docNum('subject.bpmRef'), setDocNum('subject.bpmRef'), { min: 20, max: 480, step: 1 }),
+      slider('tempo.bpmRef', 'tempo.bpmRef', docNum('subject.bpmRef'), setDocNum('subject.bpmRef'), { level: 2, min: 20, max: 480, step: 1 }),
       el('div', { class: 'flex flex-wrap items-center gap-2' }, [
         labelled('tempo.source', select('tempo.source', SUBJECT_SOURCES.map((s) => [s, t(`tempo.source.${s}`)]), () => getTempoParams().subject.source, (val) => editTempo((d) => { d.subject.source = val; })), 'tempo.source'),
         glissMode ? labelled('tempo.voiceIndex', numBox(() => getTempoParams().subject.voiceIndex + 1, (val, ck) => editTempo((d) => { d.subject.voiceIndex = Math.round(val) - 1; }, { coalesceKey: ck }), { min: 1, max: 999, step: 1, help: 'tempo.source' }), 'tempo.source') : null,
@@ -275,7 +283,7 @@ export function mountTempoWorkspace(root, hooks) {
 
   function buildSubjectRack(doc) {
     const sub = resolveSubject(doc).sub;
-    const editable = sub.kind === 'notes';
+    const editable = sub.kind === 'notes' && doc.subject.source !== 'function';
     const rows = editable ? doc.subject.notes.map((_, idx) => {
       const getN = () => getTempoParams().subject.notes[idx] || { midi: 60, dur: 1, glide: 0 };
       const setN = (k) => (val, ck) => editTempo((d) => { if (d.subject.notes[idx]) d.subject.notes[idx][k] = val; d.preset = 'custom'; }, { coalesceKey: ck && `${ck}:${idx}` });
@@ -301,9 +309,10 @@ export function mountTempoWorkspace(root, hooks) {
     return el('section', { class: SECTION }, [
       el('div', { class: 'flex items-center justify-between gap-2' }, [
         el('h3', { class: `${H3} text-cyan-300`, text: t('tempo.subjectTitle'), dataset: { help: 'tempo.subject' } }),
-        info(() => { const s = resolveSubject(getTempoParams()).sub; return s.kind === 'notes' ? t('tempo.subjectInfo', s.notes.length, s.L.toFixed(2)) : t('tempo.curveSubjectInfo', s.L.toFixed(2)); }, 'tempo.subject', 'text-[10px] text-slate-400 font-mono'),
+        info(() => { const s = resolveSubject(getTempoParams()).sub; return s.kind === 'notes' ? t('tempo.subjectInfo', s.notes.length, s.L.toFixed(2)) : t(getTempoParams().subject.source === 'function' ? 'tempo.fnSubjectInfo' : 'tempo.curveSubjectInfo', s.L.toFixed(2)); }, 'tempo.subject', 'text-[10px] text-slate-400 font-mono'),
       ]),
       roll,
+      ...(doc.subject.source === 'function' ? buildFnSubjectControls() : []),
       editable ? el('div', { class: 'grid grid-cols-[20px_48px_1fr_1fr_1fr_18px] gap-1 text-[10px] uppercase tracking-wider text-slate-500' }, [
         el('span'), el('span', { text: t('tempo.note.pitch') }), el('span', { text: 'MIDI' }), el('span', { text: t('tempo.note.dur') }), el('span', { text: t('tempo.note.glide') }), el('span'),
       ]) : null,
@@ -331,9 +340,9 @@ export function mountTempoWorkspace(root, hooks) {
         toggle('tempo.converge.on', 'tempo.converge', () => getTempoParams().converge.enabled, () => { editTempo((d) => { d.converge.enabled = !d.converge.enabled; }); commit(); }),
       ]),
       slider('tempo.Tc', 'tempo.converge', docNum('converge.Tc'), (val, ck) => editTempo((d) => { d.converge.Tc = Math.min(val, d.length); }, { coalesceKey: ck }), { min: 0, max: LENGTH_MAX, step: 0.05, unit: 's', accent: 'accent-pink' }),
-      slider('tempo.sc', 'tempo.converge', docNum('converge.sc'), setDocNum('converge.sc'), { min: -60, max: 240, step: 0.05, unit: 's', accent: 'accent-pink' }),
+      slider('tempo.sc', 'tempo.converge', docNum('converge.sc'), setDocNum('converge.sc'), { level: 2, min: -60, max: 240, step: 0.05, unit: 's', accent: 'accent-pink' }),
       labelled('tempo.ratios', ratios, 'tempo.ratios'),
-      slider('tempo.r0', 'tempo.ratios', docNum('converge.r0'), setDocNum('converge.r0'), { min: 0.01, max: 4, step: 0.005, unit: '×', accent: 'accent-pink' }),
+      slider('tempo.r0', 'tempo.ratios', docNum('converge.r0'), setDocNum('converge.r0'), { level: 2, min: 0.01, max: 4, step: 0.005, unit: '×', accent: 'accent-pink' }),
       info(() => { const d = getTempoParams(); return t('tempo.ratesInfo', d.voices.map((v, i) => (v.tempo.mode === 'converge' ? fmtRate(convergeRatio(d, i) * d.converge.r0) : '—')).join(' · ')); }, 'tempo.ratios'),
     ]);
   }
@@ -356,38 +365,34 @@ export function mountTempoWorkspace(root, hooks) {
         el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
           toggle('tempo.pulse.on', 'tempo.pulse', () => getTempoParams().pulse.audible, () => { editTempo((d) => { d.pulse.audible = !d.pulse.audible; }); commit(); }),
           segment('tempo.pulse', PULSE_KINDS.map((k) => [k, `tempo.pulse.${k}`]), () => getTempoParams().pulse.kind, (val) => editTempo((d) => { d.pulse.kind = val; }), 'violet'),
-          toggle('tempo.pulse.accent', 'tempo.pulse', () => getTempoParams().pulse.accentFirst, () => { editTempo((d) => { d.pulse.accentFirst = !d.pulse.accentFirst; }); commit(); }),
+          lvl(3, toggle('tempo.pulse.accent', 'tempo.pulse', () => getTempoParams().pulse.accentFirst, () => { editTempo((d) => { d.pulse.accentFirst = !d.pulse.accentFirst; }); commit(); })),
         ]),
       ]),
-      slider('tempo.pulse.level', 'tempo.pulse', docNum('pulse.level'), setDocNum('pulse.level'), { min: 0, max: 1.5, step: 0.01, accent: 'accent-violet' }),
+      slider('tempo.pulse.level', 'tempo.pulse', docNum('pulse.level'), setDocNum('pulse.level'), { level: 2, min: 0, max: 1.5, step: 0.01, accent: 'accent-violet' }),
     ]);
-  }
-
-  function buildCurveParams(v) {
-    const parts = [];
-    const eng = v.tempo.curve.engine;
-    const getC = () => getActiveTempoVoice().tempo.curve;
-    for (const s of PARAM_SCHEMAS[eng] || []) {
-      if (!schemaVisible(s, v.tempo.curve)) continue;
-      if (s.type === 'range') {
-        parts.push(slider(s.labelKey, 'tempo.curve', () => num(getC()[s.key], s.default), (val, ck) => editActive((x) => { x.tempo.curve[s.key] = s.integer ? Math.round(val) : val; }, ck), { min: s.softMin ?? s.min, max: s.softMax ?? s.max, step: s.step, accent: 'accent-pink' }));
-      } else if (s.type === 'select') {
-        parts.push(labelled(s.labelKey, select('tempo.curve', s.options.map((o) => [o.value, t(o.labelKey)]), () => getC()[s.key] ?? s.default, (val) => editActive((x) => { x.tempo.curve[s.key] = val; })), 'tempo.curve'));
-      } else if (s.type === 'toggle') {
-        parts.push(toggle(s.labelKey, 'tempo.curve', () => !!(getC()[s.key] ?? s.default), () => { editActive((x) => { x.tempo.curve[s.key] = !(x.tempo.curve[s.key] ?? s.default); }); commit(); }));
-      }
-    }
-    return parts;
   }
 
   function buildVoiceRack(doc) {
     const v = getActiveTempoVoice(doc);
     const idx = doc.voices.indexOf(v);
     const mode = v.tempo.mode;
+    const law = getTempoLaw(mode);
+    const lawHelp = law.help || `tempo.law.${mode}`;
     const body = [];
-    if (mode === 'const') {
-      body.push(slider('tempo.ratio', 'tempo.ratio', vNum('tempo.ratio'), setVNum('tempo.ratio'), { min: 0.01, max: 4, step: 0.001, unit: '×', accent: 'accent-pink' }));
-    } else if (mode === 'curve') {
+    // the law's own parameters (tempo-laws.js `params`) / 법칙의 파라미터
+    for (const p of law.params) {
+      const label = p.label || `tempo.${p.key}`;
+      const help = p.help || lawHelp;
+      if (p.type === 'text') {
+        const inp = el('input', { type: 'text', spellcheck: false, class: 'w-24 px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 font-mono text-[11px] text-right', dataset: { help } });
+        inp.addEventListener('keydown', (e) => e.stopPropagation());
+        inp.addEventListener('change', () => { editActive((x, d) => { x.tempo[p.key] = inp.value; d.preset = 'custom'; }); commit(); });
+        syncers.push(() => { if (document.activeElement !== inp) inp.value = getActiveTempoVoice().tempo[p.key] ?? ''; });
+        body.push(lvl(p.level || 1, labelled(label, inp, help)));
+      } else if (p.type === 'select') body.push(segment(help, p.options.map((o) => [o, `${label}.${o}`]), () => getActiveTempoVoice().tempo[p.key], (val) => editActive((x) => { x.tempo[p.key] = val; }), 'pink'));
+      else body.push(driven(slider(label, help, vNum(`tempo.${p.key}`), setVNum(`tempo.${p.key}`), { min: p.min, max: p.uiMax ?? p.max, step: p.step, unit: p.unit || '', level: p.level || 1, accent: 'accent-pink' }), p.key));
+    }
+    if (mode === 'curve') {
       body.push(
         el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
           slider('tempo.lo', 'tempo.curve', vNum('tempo.lo'), setVNum('tempo.lo'), { min: 0.01, max: 4, step: 0.01, unit: '×', accent: 'accent-pink' }),
@@ -395,21 +400,62 @@ export function mountTempoWorkspace(root, hooks) {
         ]),
         el('div', { class: 'flex flex-wrap items-center gap-2' }, [
           segment('tempo.curve', [['lin', 'tempo.scale.lin'], ['log', 'tempo.scale.log']], () => getActiveTempoVoice().tempo.scale, (val) => editActive((x) => { x.tempo.scale = val; }), 'pink'),
-          labelled('tempo.curveShape', select('tempo.curve', CURVE_ENGINES.map((id) => [id, getEngineLabel(id, { short: true })]), () => getActiveTempoVoice().tempo.curve.engine, (val) => editActive((x) => { x.tempo.curve = createTempoCurve(val); })), 'tempo.curve'),
         ]),
-        ...buildCurveParams(v),
+        // function list, parameters, line picker and operators: the shared curve slot / 공용 곡선 슬롯
+        createCurveSlot({
+          slot: 'tempo.curve', key: 'tempo:curve', help: 'tempo.curve', accent: 'accent-pink', commit, push: (fn) => syncers.push(fn),
+          get: () => getActiveTempoVoice()?.tempo?.curve || null,
+          edit: (fn, ck) => editActive((x) => { fn(x.tempo.curve); }, ck),
+          onEngine: swapCurveEngine,
+        }),
+        // Breakpoints: the rate drawn as points over the piece (lo … hi) / 꺾은선: 곡 전체의 속도를 점으로 (lo … hi)
+        curvePointsWindow({
+          curve: v.tempo.curve, title: t('tempo.curvePoints'), color: '#f472b6', def: { unit: '×', lo: 0.01, hi: 4 }, idKey: 'rate',
+          range: () => [0, Math.max(1, num(getTempoParams().length, 30))],
+          get: () => { const tp = getActiveTempoVoice()?.tempo; return tp ? { min: tp.lo, max: tp.hi, scale: tp.scale === 'log' ? 'log' : 'lin', curve: tp.curve } : null; },
+          write: (fn, ck) => editActive((x, d) => { const tp = x.tempo; const l = { on: true, domain: null, dom: null, min: tp.lo, max: tp.hi, scale: tp.scale === 'log' ? 'log' : 'lin', curve: tp.curve }; fn(l); x.tempo = { ...tp, lo: Math.min(4, Math.max(0.01, l.min)), hi: Math.min(4, Math.max(0.01, l.max)), scale: l.scale === 'log' ? 'log' : 'lin', curve: l.curve }; d.preset = 'custom'; }, ck),
+        }),
       );
-    } else {
+    } else if (mode === 'proper') {
+      body.push(info(() => {
+        const d = getTempoParams();
+        const tp = getActiveTempoVoice(d).tempo;
+        let sum = 0;
+        const n = 400;
+        for (let k = 0; k < n; k++) sum += properRate((k + 0.5) / n, tp.beta, tp.trips, tp.well);
+        return t('tempo.proper.behind', roundTo(d.length * (1 - sum / n), 2), roundTo(100 * (sum / n), 1));
+      }, 'tempo.proper'));
+    } else if (mode === 'converge') {
       body.push(info(() => { const d = getTempoParams(); return `ρ = ${convergeRatio(d, idx)} · r₀ = ${d.converge.r0} → ${fmtRate(convergeRatio(d, idx) * d.converge.r0)}`; }, 'tempo.ratios'));
+    } else if (mode === 'meet') {
+      // meeting points of the piece: "time:score position" pairs / 곡의 만남점: “시각:악보 위치” 쌍
+      const pts = el('input', { type: 'text', spellcheck: false, class: 'w-full px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 font-mono text-[11px]', dataset: { help: lawHelp } });
+      pts.addEventListener('keydown', (e) => e.stopPropagation());
+      pts.addEventListener('change', () => { editTempo((d) => { d.meet = { points: parseMeetPoints(pts.value).slice(0, MAX_MEET_POINTS) }; d.preset = 'custom'; }); commit(); });
+      syncers.push(() => { if (document.activeElement !== pts) pts.value = formatMeetPoints(meetPoints(getTempoParams())); });
+      body.push(
+        el('label', { class: 'flex flex-col gap-1 text-[11px] text-slate-300', dataset: { help: lawHelp } }, [t('tempo.meet.points'), pts]),
+        el('span', { class: 'text-[10px] text-slate-500', text: t('tempo.meet.hint'), dataset: { help: lawHelp } }),
+        info(() => { const d = getTempoParams(); const L = getTempoBake(d).L; return t('tempo.meet.loops', meetPoints(d).map((q) => roundTo(q.s / L, 2)).join(' · ') || '—'); }, lawHelp),
+      );
     }
     const startCtl = slider('tempo.start', 'tempo.start', vNum('start'), setVNum('start'), { min: -60, max: 60, step: 0.05, unit: 's' });
+    // who sets the start: 'law' (the law fixes it, e.g. Meeting points) · 'converge' · 'lane' (Voices together) · '' (this slider)
+    // 시작을 정하는 쪽: 법칙 · 수렴 · 보이스 함께 · (없으면 이 슬라이더)
+    const startBy = () => {
+      const d = getTempoParams();
+      const tp = getActiveTempoVoice(d).tempo;
+      if (getTempoLaw(tp.mode).rate(tp, { doc: d, i: 0, li: 0, T: d.length }).anchor) return 'law';
+      return d.converge.enabled ? 'converge' : laneActive(d.voiceSet?.start) ? 'lane' : '';
+    };
     const solved = info(() => {
       const d = getTempoParams();
-      if (!d.converge.enabled) return '';
+      const by = startBy();
+      if (!by) return '';
       const bv = getTempoBake(d).map.get(getActiveTempoVoice(d).id);
-      return bv ? t('tempo.startSolved', bv.track.s0.toFixed(3)) : '';
+      return bv ? t({ law: 'tempo.startLaw', converge: 'tempo.startSolved', lane: 'tempo.startGiven' }[by], bv.track.s0.toFixed(3)) : '';
     }, 'tempo.start', 'text-[11px] text-pink-300 font-mono');
-    syncers.push(() => { startCtl.style.opacity = getTempoParams().converge.enabled ? '0.4' : '1'; });
+    syncers.push(() => { startCtl.style.opacity = startBy() ? '0.4' : '1'; });
     const rateNow = info(() => {
       const d = getTempoParams();
       const bv = getTempoBake(d).map.get(getActiveTempoVoice(d).id);
@@ -418,16 +464,172 @@ export function mountTempoWorkspace(root, hooks) {
     return el('section', { class: SECTION }, [
       el('div', { class: 'flex flex-wrap items-center justify-between gap-2' }, [
         el('h3', { class: `${H3} text-pink-300`, text: `${t('tempo.voiceTitle')} · ${idx + 1} ${v.name}`, dataset: { help: 'tempo.mode' } }),
-        segment('tempo.mode', TEMPO_MODES.map((m) => [m, `tempo.mode.${m}`]), () => getActiveTempoVoice().tempo.mode, (val) => editActive((x) => { x.tempo.mode = val; }), 'pink'),
+        select('tempo.mode', tempoLawIds().map((m) => [m, t(`tempo.mode.${m}`)]), () => getActiveTempoVoice().tempo.mode, (val) => {
+          editActive((x, d) => {
+            x.tempo.mode = val;
+            d.preset = 'custom';
+            // first use of Meeting points: three points on loop starts, a quarter of the piece apart / 만남점 첫 사용: 루프 시작 위의 세 점
+            if (val === 'meet' && !meetPoints(d).length) {
+              const L = getTempoBake(d).L;
+              d.meet = { points: [1, 2, 3].map((k) => ({ T: roundTo((k * d.length) / 4, 3), s: roundTo(L * Math.max(k, Math.round((k * d.length) / 4 / L)), 6) })) };
+            }
+          });
+          commit();
+        }),
       ]),
       ...body,
       rateNow,
       startCtl,
       solved,
       el('div', { class: 'flex items-center gap-2' }, [
-        toggle('tempo.loop', 'tempo.loop', () => getActiveTempoVoice().loop, () => { editActive((x) => { x.loop = !x.loop; }); commit(); }),
+        lvl(2, toggle('tempo.loop', 'tempo.loop', () => getActiveTempoVoice().loop, () => { editActive((x) => { x.loop = !x.loop; }); commit(); })),
       ]),
     ]);
+  }
+
+  /**
+   * How a tempo-curve slot switches engine: fresh compact parameters, operators kept. Breakpoints (custom) start from
+   * the shape the curve has now, captured as points — edited in the envelope window under the slot.
+   * 엔진 바꾸기: 새 파라미터, 연산자 유지. 꺾은선(custom)은 지금 모양을 점으로 포착해 시작 (슬롯 아래 엔벨로프 창에서 편집).
+   */
+  function swapCurveEngine(c, id) {
+    const ops = c.ops;
+    const pts = id === 'custom' ? envelopePoints(c) : null;
+    for (const k of Object.keys(c)) delete c[k];
+    Object.assign(c, pts ? { engine: 'custom', reverse: false, inverse: false, customPoints: pts } : createTempoCurve(id));
+    if (ops) c.ops = ops;
+  }
+
+  /**
+   * Envelope window of a tempo curve that is drawn points (engine custom); null for a function. `view` maps the
+   * curve's owner to a lane { min, max, scale, curve }, `write` the edited lane back.
+   * 그린 점(custom)인 템포 곡선의 엔벨로프 창; 함수면 null.
+   */
+  function curvePointsWindow({ curve, title, color, def, range, get, write, idKey }) {
+    if (curve?.engine !== 'custom') return null;
+    const w = createEnvelopeWindow({
+      title, color, def, toggle: false, domains: null, id: `tempo-pts-${idKey}`,
+      get: () => { const l = get(); return l && l.curve?.engine === 'custom' ? { on: true, domain: null, dom: null, ...l } : null; },
+      edit: (fn, ck) => write(fn, ck),
+      commit, info: () => ({ range: range() }), toast: (m) => hooks.showToast(m),
+    });
+    // the x range is the piece / the subject's own: no boxes for it / x 범위는 곡·주제 자체의 것 (칸 없음)
+    for (const n of w.root.querySelectorAll('input[data-help="env.xrange"]')) { n.hidden = true; if (n.nextElementSibling?.textContent === '…') n.nextElementSibling.hidden = true; }
+    syncers.push(w.sync);
+    ptWindows.push(w);
+    return el('div', { class: 'rounded-lg border border-slate-800 bg-slate-950/50 p-1.5', dataset: { help: 'tempo.curvePoints' } }, [w.root]);
+  }
+
+  // "Voices together": a setting of every voice as one function over the voices (tempo-voiceset.js, ui/pervoice-lanes.js)
+  // 보이스 함께: 모든 보이스의 설정을 보이스들에 걸친 함수 하나로
+  function buildVoiceSetRack() {
+    const lane = (key) => getTempoParams().voiceSet?.[key] || null;
+    const lineVoices = (d) => { const { line, count } = voiceLines(d.voices); return Array.from({ length: count }, (_, k) => d.voices[line.indexOf(k)]); };
+    lanes?.destroy();
+    lanes = createPerVoiceLanes({
+      keys: VOICE_SET_KEYS, def: (key) => VOICE_SET_TARGETS[key], label: (key) => t(`tempo.vs.${key}`),
+      lane, commit, toast: (m, k) => hooks.showToast(m, k), help: 'tempo.voiceSet', slot: 'tempo.curve', id: 'tempo-vs',
+      on: 'px-2 py-0.5 rounded text-[11px] bg-pink-600 text-white font-semibold', bar: 'bg-pink-400/70', color: '#f472b6', accent: 'accent-pink',
+      editLane: (key, fn, ck = null) => editTempo((d) => {
+        d.voiceSet = d.voiceSet || {};
+        if (!d.voiceSet[key]) d.voiceSet[key] = seedVoiceSetLane(d, key);
+        fn(d.voiceSet[key]);
+        d.preset = 'custom';
+      }, { coalesceKey: ck }),
+      count: () => voiceLines(getTempoParams().voices).count,
+      values: (key) => { const d = getTempoParams(); return voiceSetValues(d, key) || lineVoices(d).map((v) => ownValue(v, key)); },
+      uniformText: () => t('tempo.vs.uniform'),
+      listSeed: (key) => lineVoices(getTempoParams()).map((v) => roundTo(ownValue(v, key), 6)).join(' '),
+      listSeedLabel: t('tempo.vs.fromVoices'),
+      name: (key, i) => String(i + 1),
+      note: (key) => {
+        const d = getTempoParams();
+        const laws = VOICE_SET_TARGETS[key].laws;
+        if (laws && !d.voices.some((v) => laws.includes(v.tempo.mode))) return t('tempo.vs.unused', laws.map((m) => t(`tempo.mode.${m}`)).join(' · '));
+        if (key === 'start' && d.converge.enabled) return t('tempo.vs.startSolved');
+        return null;
+      },
+    });
+    syncers.push(lanes.sync);
+    return el('section', { class: SECTION, dataset: { help: 'tempo.voiceSet' } }, [
+      el('h3', { class: `${H3} text-pink-300`, text: t('tempo.voiceSetTitle'), dataset: { help: 'tempo.voiceSet' } }),
+      el('span', { class: 'text-[10px] text-slate-500', text: t('tempo.voiceSetHint'), dataset: { help: 'tempo.voiceSet' } }),
+      lanes.root,
+    ]);
+  }
+
+  // What this voice does to the subject, and its pitch over time (tempo-subject.js) / 이 보이스가 주제에 하는 일, 시간에 따른 음고
+  function buildVoiceSubjectRack(doc) {
+    const v0 = getActiveTempoVoice(doc);
+    const sj = () => ({ retro: false, scale: 1, axis: 0, ...(getActiveTempoVoice().subj || {}) });
+    const pt = () => ({ on: false, lo: 0, hi: 12, tape: 0, ...(getActiveTempoVoice().pitch || {}) });
+    const editSj = (fn, ck = null) => editActive((x, d) => { x.subj = { retro: false, scale: 1, axis: 0, ...(x.subj || {}) }; fn(x.subj); d.preset = 'custom'; }, ck);
+    const editPt = (fn, ck = null) => editActive((x, d) => { x.pitch = { on: false, lo: 0, hi: 12, tape: 0, curve: createTempoCurve('expo'), ...(x.pitch || {}) }; fn(x.pitch); d.preset = 'custom'; }, ck);
+    const body = [
+      el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
+        toggle('tempo.subj.retro', 'tempo.voiceSubj', () => sj().retro, () => { editSj((q) => { q.retro = !q.retro; }); commit(); }),
+        toggle('tempo.subj.invert', 'tempo.voiceSubj', () => sj().scale < 0, () => { editSj((q) => { q.scale = -(q.scale || 1); }); commit(); }),
+      ]),
+      slider('tempo.subj.scale', 'tempo.voiceSubj', () => sj().scale, (val, ck) => editSj((q) => { q.scale = val; }, ck), { min: -2, max: 2, step: 0.05, unit: '×', accent: 'accent-cyan' }),
+      slider('tempo.subj.axis', 'tempo.voiceSubj', () => sj().axis, (val, ck) => editSj((q) => { q.axis = val; }, ck), { level: 2, min: -24, max: 24, step: 1, unit: 'st', accent: 'accent-cyan' }),
+      slider('tempo.pitch.tape', 'tempo.voicePitch', () => pt().tape, (val, ck) => editPt((q) => { q.tape = val; }, ck), { min: -1, max: 1, step: 0.05, accent: 'accent-cyan' }),
+      el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
+        toggle('tempo.pitch.on', 'tempo.voicePitch', () => pt().on, () => { editPt((q) => { q.on = !q.on; }); commit(); }),
+      ]),
+    ];
+    if (v0.pitch?.on) {
+      body.push(
+        el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
+          slider('tempo.pitch.lo', 'tempo.voicePitch', () => pt().lo, (val, ck) => editPt((q) => { q.lo = val; }, ck), { min: -24, max: 24, step: 0.5, unit: 'st', accent: 'accent-cyan' }),
+          slider('tempo.pitch.hi', 'tempo.voicePitch', () => pt().hi, (val, ck) => editPt((q) => { q.hi = val; }, ck), { min: -24, max: 24, step: 0.5, unit: 'st', accent: 'accent-cyan' }),
+        ]),
+        createCurveSlot({
+          slot: 'tempo.curve', key: 'tempo:pitchfn', help: 'tempo.voicePitch', accent: 'accent-cyan', commit, push: (fn) => syncers.push(fn),
+          get: () => getActiveTempoVoice()?.pitch?.curve || null,
+          edit: (fn, ck) => editPt((q) => { fn(q.curve); }, ck),
+          onEngine: swapCurveEngine,
+        }),
+        curvePointsWindow({
+          curve: v0.pitch.curve, title: t('tempo.pitchPoints'), color: '#22d3ee', def: { unit: 'st', lo: -48, hi: 48 }, idKey: 'pitch',
+          range: () => [0, Math.max(1, num(getTempoParams().length, 30))],
+          get: () => { const p = getActiveTempoVoice()?.pitch; return p?.on ? { min: p.lo, max: p.hi, scale: 'lin', curve: p.curve } : null; },
+          write: (fn, ck) => editPt((q) => { const l = { on: true, domain: null, dom: null, min: q.lo, max: q.hi, scale: 'lin', curve: q.curve }; fn(l); q.lo = Math.min(48, Math.max(-48, l.min)); q.hi = Math.min(48, Math.max(-48, l.max)); q.curve = l.curve; }, ck),
+        }),
+      );
+    }
+    return el('section', { class: SECTION }, [
+      el('h3', { class: `${H3} text-cyan-300`, text: `${t('tempo.voiceSubjTitle')} · ${doc.voices.indexOf(v0) + 1} ${v0.name}`, dataset: { help: 'tempo.voiceSubj' } }),
+      ...body,
+    ]);
+  }
+
+  // Function subject: a curve engine as the melody (tempo-subject.js) / 함수 주제: 곡선 엔진이 선율
+  function buildFnSubjectControls() {
+    const fnNum = (k) => () => num(getTempoParams().subject.fn?.[k]);
+    const setFn = (k) => (val, ck) => editTempo((d) => { if (d.subject.fn) d.subject.fn[k] = val; d.preset = 'custom'; }, { coalesceKey: ck });
+    return [
+      el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
+        slider('tempo.fn.lo', 'tempo.subjFn', fnNum('lo'), setFn('lo'), { min: 24, max: 108, step: 1, accent: 'accent-cyan' }),
+        slider('tempo.fn.hi', 'tempo.subjFn', fnNum('hi'), setFn('hi'), { min: 24, max: 108, step: 1, accent: 'accent-cyan' }),
+      ]),
+      slider('tempo.fn.len', 'tempo.subjFn', fnNum('len'), setFn('len'), { min: 0.25, max: 60, step: 0.05, unit: 's', accent: 'accent-cyan' }),
+      slider('tempo.fn.steps', 'tempo.subjFn', fnNum('steps'), setFn('steps'), { min: 0, max: FN_STEPS_MAX, step: 1, integer: true, accent: 'accent-cyan' }),
+      el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
+        toggle('tempo.fn.snap', 'tempo.subjFn', () => getTempoParams().subject.fn?.snap !== false, () => { editTempo((d) => { if (d.subject.fn) d.subject.fn.snap = d.subject.fn.snap === false; }); commit(); }),
+      ]),
+      createCurveSlot({
+        slot: 'tempo.curve', key: 'tempo:subjfn', help: 'tempo.subjFn', accent: 'accent-cyan', commit, push: (fn) => syncers.push(fn),
+        get: () => getTempoParams().subject.fn?.curve || null,
+        edit: (fn, ck) => editTempo((d) => { if (d.subject.fn) fn(d.subject.fn.curve); d.preset = 'custom'; }, { coalesceKey: ck }),
+        onEngine: swapCurveEngine,
+      }),
+      curvePointsWindow({
+        curve: getTempoParams().subject.fn?.curve, title: t('tempo.subjPoints'), color: '#22d3ee', def: { unit: 'MIDI', lo: 12, hi: 120 }, idKey: 'subj',
+        range: () => [0, Math.max(0.25, num(getTempoParams().subject.fn?.len, 6))],
+        get: () => { const f = getTempoParams().subject.fn; return f ? { min: f.lo, max: f.hi, scale: 'lin', curve: f.curve } : null; },
+        write: (fn, ck) => editTempo((d) => { const f = d.subject.fn; if (!f) return; const l = { on: true, domain: null, dom: null, min: f.lo, max: f.hi, scale: 'lin', curve: f.curve }; fn(l); f.lo = Math.min(120, Math.max(12, l.min)); f.hi = Math.min(120, Math.max(12, l.max)); f.curve = l.curve; d.preset = 'custom'; }, { coalesceKey: ck }),
+      }),
+    ].filter(Boolean);
   }
 
   function buildSoundRack() {
@@ -439,10 +641,10 @@ export function mountTempoWorkspace(root, hooks) {
     return el('section', { class: SECTION }, [
       el('h3', { class: `${H3} text-emerald-300`, text: t('tempo.soundTitle'), dataset: { help: 'tempo.sound' } }),
       el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
-        slider('tempo.transpose', 'tempo.pitchShift', vNum('transpose'), setVNum('transpose'), { min: -24, max: 24, step: 1, unit: 'st' }),
-        slider('tempo.octave', 'tempo.pitchShift', vNum('octaveShift'), setVNum('octaveShift'), { min: -3, max: 3, step: 1 }),
+        driven(slider('tempo.transpose', 'tempo.pitchShift', vNum('transpose'), setVNum('transpose'), { level: 2, min: -24, max: 24, step: 1, unit: 'st' }), 'transpose'),
+        slider('tempo.octave', 'tempo.pitchShift', vNum('octaveShift'), setVNum('octaveShift'), { level: 2, min: -3, max: 3, step: 1 }),
       ]),
-      slider('tempo.baseGain', 'tempo.sound', vNum('baseGain'), setVNum('baseGain'), { min: 0, max: 1.5, step: 0.01, accent: 'accent-emerald' }),
+      driven(slider('tempo.baseGain', 'tempo.sound', vNum('baseGain'), setVNum('baseGain'), { min: 0, max: 1.5, step: 0.01, accent: 'accent-emerald' }), 'gain'),
       el('span', { class: 'text-[11px] text-slate-400', text: t('tempo.timbre'), dataset: { help: 'tempo.sound' } }),
       timbre,
     ]);
@@ -452,6 +654,7 @@ export function mountTempoWorkspace(root, hooks) {
   function build() {
     const doc = getTempoParams();
     syncers = [];
+    ptWindows.splice(0).forEach((w) => w.destroy());
     canvases?.destroy();
     const canvasCol = buildCanvasCol();
     const subject = buildSubjectRack(doc);
@@ -460,7 +663,7 @@ export function mountTempoWorkspace(root, hooks) {
       buildStrip(doc),
       el('div', { class: 'grid grid-cols-1 lg:grid-cols-12 gap-3' }, [
         canvasCol,
-        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildVoiceRack(doc), buildSoundRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getTempoParams, edit: editTempo })), buildPieceRack(), subject, buildConvergeRack(), buildPhasingRack(), buildPulseRack()]),
+        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildVoiceRack(doc), buildVoiceSubjectRack(doc), buildVoiceSetRack(), buildSoundRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getTempoParams, edit: editTempo, studio: 'tempo' })), ((r) => { syncers.push(r.sync); return r.root; })(createLegatoRack({ get: getTempoParams, edit: editTempo, studio: 'tempo' })), buildPieceRack(), subject, buildConvergeRack(), buildPhasingRack(), buildPulseRack()]),
       ]),
     );
   }
@@ -468,7 +671,8 @@ export function mountTempoWorkspace(root, hooks) {
   function structureKey() {
     const p = getTempoParams();
     const v = getActiveTempoVoice(p);
-    return [getLang(), p.activeVoiceId, p.voices.map((x) => x.id).join(','), p.subject.notes.length, p.subject.source, resolveSubject(p).fallback, v.tempo.mode, v.tempo.curve.engine, v.tempo.curve.flowKind].join('|');
+    return [getLang(), p.activeVoiceId, p.voices.map((x) => x.id).join(','), p.subject.notes.length, p.subject.source, resolveSubject(p).fallback, v.tempo.mode, v.tempo.curve.engine, v.tempo.curve.flowKind,
+      p.subject.fn?.curve?.engine, p.subject.fn?.curve?.flowKind, !!v.pitch?.on, v.pitch?.curve?.engine, v.pitch?.curve?.flowKind].join('|');
   }
 
   return {
@@ -481,6 +685,9 @@ export function mountTempoWorkspace(root, hooks) {
     fit: () => canvases?.fit(),
     deleteSelection: deleteActiveVoice, // Delete / Backspace (ui/studio-host.js)
     destroy() {
+      lanes?.destroy();
+      lanes = null;
+      ptWindows.splice(0).forEach((w) => w.destroy());
       canvases?.destroy();
       canvases = null;
       root.replaceChildren();

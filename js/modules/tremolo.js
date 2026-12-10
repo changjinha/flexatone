@@ -16,8 +16,8 @@
 
 import { clamp } from '../core/math-utils.js';
 import { createDefaultCurveParams, registerSelfCheck } from '../core/state.js';
-import { normalizeTremolo, isTremoloOn, tremoloHz, TREMOLO_RATE_MAX } from '../core/tremolo-config.js';
-import { evalSingleEngine, regionRampNorm, regionWindow } from './curve-engine.js';
+import { normalizeTremolo, isTremoloOn, tremoloHz, tremoloRateLimits, TREMOLO_RATE_MAX, TREMOLO_DB_MAX } from '../core/tremolo-config.js';
+import { evalSingleEngine, regionRampNorm, regionWindow, evaluateCurveObjectY } from './curve-engine.js';
 import { compileWaveFormula } from './timbre-synth.js';
 
 const TWO_PI = 2 * Math.PI;
@@ -34,6 +34,27 @@ export function tremoloRateEase(engine, u) {
   const x = clamp(u, 0, 1);
   if (!engine || engine === 'linear') return x;
   return clamp(evalSingleEngine(engine, x, ENGINE_PARAMS), 0, 1);
+}
+
+/**
+ * Value of a tremolo envelope (rateEnv / depthEnv) at u ∈ [0, 1] of the voice, or null when it is off.
+ * 트레몰로 엔벨로프의 값 (u = 보이스 안의 위치), 꺼져 있으면 null
+ */
+export function tremoloEnvFn(env) {
+  if (!env?.on || !env.curve) return null;
+  const N = 256;
+  const tab = new Float64Array(N + 1);
+  const curve = { ...ENGINE_PARAMS, ...env.curve }; // read as the envelope window draws it / 엔벨로프 창과 같은 방식으로
+  for (let i = 0; i <= N; i++) { const y = evaluateCurveObjectY(curve, i / N); tab[i] = clamp(Number.isFinite(y) ? y : 0, 0, 1); }
+  const a = Number(env.min) || 0;
+  const b = Number(env.max) || 0;
+  const log = env.scale === 'log' && a > 0 && b > 0;
+  return (u) => {
+    const x = clamp(u, 0, 1) * N;
+    const i = Math.min(N - 1, Math.floor(x));
+    const y = tab[i] + (tab[i + 1] - tab[i]) * (x - i);
+    return log ? a * Math.pow(b / a, y) : a + (b - a) * y;
+  };
 }
 
 /** Deterministic hash of (seed, n) → [0, 1). / 결정적 해시 */
@@ -112,16 +133,25 @@ export function createTremoloEvaluator(rawCfg, { startTime = 0, duration = 1 } =
   const cfg = normalizeTremolo(rawCfg);
   if (!isTremoloOn(cfg)) return null;
   const dur = Math.max(1e-6, duration);
-  const hz0 = tremoloHz(cfg, 'rate'); // effective Hz (tempo sync resolved) / 실효 Hz
-  const hz1 = tremoloHz(cfg, 'rateEnd');
-  const rateAt = (u) => hz0 + (hz1 - hz0) * tremoloRateEase(cfg.rateEngine, u);
+  const rateEnv = tremoloEnvFn(cfg.rateEnv); // the rate drawn over the voice replaces the sweep / 그린 속도가 스윕을 대신함
+  const [hzLo, hzHi] = tremoloRateLimits(cfg); // ×15 when cfg.wide.rate / ×15이면 넓음
+  const toHz = (v) => clamp(cfg.rateUnit === 'beat' ? (v * cfg.bpm) / 60 : v, hzLo, hzHi);
+  const hz0 = rateEnv ? toHz(rateEnv(0)) : tremoloHz(cfg, 'rate'); // effective Hz (tempo sync resolved) / 실효 Hz
+  const hz1 = rateEnv ? toHz(rateEnv(1)) : tremoloHz(cfg, 'rateEnd');
+  const rateAt = rateEnv ? (u) => toHz(rateEnv(u)) : (u) => hz0 + (hz1 - hz0) * tremoloRateEase(cfg.rateEngine, u);
+  // depth over the voice: the envelope (in the depth unit) or the fixed depth / 보이스에 걸친 깊이
+  const depthEnv = tremoloEnvFn(cfg.depthEnv);
+  const dbUnit = cfg.depthUnit === 'db';
+  const depthAt = depthEnv ? (u) => clamp(depthEnv(u), 0, dbUnit ? TREMOLO_DB_MAX : 1) : () => (dbUnit ? cfg.depthDb : cfg.depth);
 
   // Cumulative phase (cycles) at LUT nodes: φ(u) = ∫ rate dt, trapezoid rule.
   const N = clamp(Math.ceil(dur * 100), 64, 4096);
   const cum = new Float64Array(N + 1);
   let prev = rateAt(0);
+  let rMax = Math.max(hz0, hz1);
   for (let k = 1; k <= N; k++) {
     const r = rateAt(k / N);
+    if (r > rMax) rMax = r;
     cum[k] = cum[k - 1] + 0.5 * (prev + r) * (dur / N);
     prev = r;
   }
@@ -136,10 +166,11 @@ export function createTremoloEvaluator(rawCfg, { startTime = 0, duration = 1 } =
   const gainAtSec = (sec) => {
     const m = 0.5 * (wave(phaseAtSec(sec)) + 1);
     const fade = cfg.fadeIn > 0 ? smoother((sec - startTime) / cfg.fadeIn) : 1;
-    if (cfg.depthUnit === 'db') return Math.pow(10, (-cfg.depthDb * fade * (1 - m)) / 20);
-    return 1 - cfg.depth * fade * (1 - m);
+    const d = depthAt((sec - startTime) / dur);
+    if (dbUnit) return Math.pow(10, (-d * fade * (1 - m)) / 20);
+    return 1 - d * fade * (1 - m);
   };
-  return { cfg, gainAtSec, phaseAtSec, maxRate: Math.max(hz0, hz1) };
+  return { cfg, gainAtSec, phaseAtSec, maxRate: rMax };
 }
 
 /** Region edge fade floor (s), same as the gain regions (modules/gain-bus.js). / 구간 경계 최소 페이드 */
@@ -242,7 +273,9 @@ export function tremoloCurveRate(voices) {
   const consider = (raw) => {
     if (!isTremoloOn(raw)) return;
     const cfg = normalizeTremolo(raw);
-    need = Math.max(need, Math.max(tremoloHz(cfg, 'rate'), tremoloHz(cfg, 'rateEnd')) * (SAMPLES_PER_CYCLE[cfg.shape] || 40));
+    // a drawn rate: its highest value (in Hz) / 그린 속도는 그 최댓값
+    const envHz = cfg.rateEnv?.on ? Math.max(cfg.rateEnv.min, cfg.rateEnv.max) * (cfg.rateUnit === 'beat' ? cfg.bpm / 60 : 1) : 0;
+    need = Math.max(need, Math.min(tremoloRateLimits(cfg)[1], Math.max(tremoloHz(cfg, 'rate'), tremoloHz(cfg, 'rateEnd'), envHz)) * (SAMPLES_PER_CYCLE[cfg.shape] || 40));
   };
   for (const v of voices) {
     consider(v?.tremolo);
@@ -262,6 +295,30 @@ export function sampleTremoloPreview(rawCfg, duration, n = 240) {
 // ==========================================================================
 // Self-checks / 자가진단
 // ==========================================================================
+
+registerSelfCheck('tremolo envelopes: a flat rate / depth envelope = the slider, a drawn rate integrates, a depth ramp swells', (a) => {
+  const flat = (v) => ({ on: true, min: 0, max: 1, curve: { engine: 'custom', customPoints: [{ x: 0, y: v, handles: [] }, { x: 1, y: v, handles: [] }] } });
+  const base = { on: true, shape: 'sine', rate: 4, rateEnd: 4, depth: 0.6 };
+  const plain = createTremoloEvaluator(base, { startTime: 0, duration: 3 });
+  const withFlat = createTremoloEvaluator({ ...base, rateEnv: { ...flat(0.5), min: 2, max: 6 }, depthEnv: flat(0.6) }, { startTime: 0, duration: 3 });
+  let worst = 0;
+  for (let k = 0; k <= 60; k++) worst = Math.max(worst, Math.abs(plain.gainAtSec(k * 0.05) - withFlat.gainAtSec(k * 0.05)));
+  a.ok(worst < 1e-6, `flat envelopes = the sliders (max diff ${worst.toExponential(2)})`);
+  // rate drawn 2 → 10 Hz linearly over 4 s: φ(4) = ∫ (2 + 2t) dt = 8 + 16 = 24 cycles
+  const ramp = { on: true, min: 2, max: 10, curve: { engine: 'custom', customPoints: [{ x: 0, y: 0, handles: [] }, { x: 1, y: 1, handles: [] }] } };
+  const ev = createTremoloEvaluator({ ...base, rateEnv: ramp }, { startTime: 0, duration: 4 });
+  a.near(ev.phaseAtSec(4), 24, 0.05, 'drawn rate: the phase is its integral');
+  a.near(ev.maxRate, 10, 1e-6, 'drawn rate: the highest rate');
+  // depth 0 → 1: no dip at the start, the full dip at the end / 깊이 0 → 1
+  const dEnv = { on: true, min: 0, max: 1, curve: { engine: 'custom', customPoints: [{ x: 0, y: 0, handles: [] }, { x: 1, y: 1, handles: [] }] } };
+  const dv = createTremoloEvaluator({ on: true, shape: 'sine', rate: 1, rateEnd: 1, depth: 0, phase: 0.75, depthEnv: dEnv }, { startTime: 0, duration: 4 });
+  a.ok(!!dv, 'depth 0 with a depth envelope still modulates');
+  a.near(dv.gainAtSec(0), 1, 1e-6, 'depth ramp: nothing at the start');
+  a.near(dv.gainAtSec(4), 0, 1e-3, 'depth ramp: the full dip at the end (trough at phase 0.75 + 4 cycles)');
+  const n = normalizeTremolo({ ...base, rateEnv: { ...ramp, on: false } });
+  a.ok(n.rateEnv && n.rateEnv.on === false, 'an envelope that is off is kept (its drawing is not lost)');
+  a.equal(createTremoloEvaluator({ ...base, rateEnv: { ...ramp, on: false } }, { duration: 4 }).maxRate, 4, 'off → the slider rate');
+}, { group: 'modules' });
 
 registerSelfCheck('Tremolo evaluator (range, rate, depth, fade, sync)', (a) => {
   a.equal(createTremoloEvaluator({ on: false }), null, 'off → null');

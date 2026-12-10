@@ -2,7 +2,7 @@
  * Flexatone — ui/locate-tool.js
  * Shared Locate tool for every studio with time × pitch objects (same behaviour as the Glissando
  * window's ✥ Locate): drag an object's body to move it in time and pitch, drag its start / end dot
- * to move that end. 🧲 Snap rounds to 0.1 s and whole semitones.
+ * to move that end. 🧲 Snap: grid snap (0.1 s, pitch grid) or curve snap (the nearest other object's start / end).
  * 공용 이동(Locate) 도구 — 글리산도 창과 같은 동작: 본체 드래그 = 시간·음고 이동,
  * 시작·끝 점 드래그 = 그 끝을 이동. 🧲 스냅 = 0.1초 / 반음 단위.
  *
@@ -11,7 +11,7 @@
  * 상태는 글리산도 툴바와 같은 appState.locateMode / locateSnap (모든 창에서 동시에 켜고 끔).
  *
  * Use / 사용
- *   const buttons = createLocateButtons();            // [✥ Locate, 🧲 Snap] + buttons.sync()
+ *   const buttons = createLocateButtons();            // [✥ Locate, 🧲 Snap, Grid / Curve snap] + buttons.sync()
  *   const locate = attachLocate(canvas, adapter);     // capture-phase pointer controller
  *   locate.draw(ctx, activeId);                       // start / end dots, at the end of render
  * adapter = {
@@ -34,8 +34,10 @@
  * is hit. / 캡처 단계에서 처리한 이벤트만 가로채므로 스튜디오 자체 도구는 그대로 동작.
  */
 
+import { snapPitchToView, snapIntervalToView } from './pitch-ruler.js';
 import { appState, setPref, endHistoryGesture, setTransport } from '../core/state.js';
 import { t, I18N } from '../core/i18n.js';
+import { curveSnapPrefs, polylineExtrema } from './curve-snap.js';
 
 // Why Locate is off in a studio whose lines are generated (shown on the disabled buttons).
 // 선이 생성되는 스튜디오에서 이동 도구가 꺼져 있는 이유 (비활성 버튼에 표시)
@@ -72,9 +74,54 @@ export function cueOrAudition(e, sec) {
   else setTransport({ cueSec: sec });
 }
 
-/** Snap helpers shared with the Glissando canvas rule (0.1 s, 1 semitone). / 스냅 규칙 */
-export const locateSnapTime = (sec) => (appState.locateSnap ? Math.round(sec * 10) / 10 : sec);
-export const locateSnapSemis = (d) => (appState.locateSnap ? Math.round(d) : d);
+/**
+ * Snap helpers shared with the Glissando canvas rule. Grid snap (appState.locateSnapMode 'grid'): 0.1 s and the
+ * pitch grid of the track on screen (ui/pitch-ruler.js). Curve snap ('curve') is done by the controller below in
+ * screen px — to the start / end of the nearest other object — so these leave values alone then.
+ * 스냅 규칙. 격자 스냅: 0.1초 + 화면 트랙의 음고 격자. 곡선 스냅은 아래 컨트롤러가 화면 px로 처리 (가장 가까운 다른
+ * 대상의 시작·끝) — 그때 이 함수들은 값을 그대로 둠.
+ */
+export const locateCurveSnap = () => !!appState.locateSnap && appState.locateSnapMode === 'curve';
+export const locateSnapTime = (sec) => (appState.locateSnap && !locateCurveSnap() ? Math.round(sec * 10) / 10 : sec);
+export const locateSnapSemis = (d) => (appState.locateSnap && !locateCurveSnap() ? snapIntervalToView(d) : d);
+export const locateSnapMidi = (m) => (appState.locateSnap && !locateCurveSnap() ? snapPitchToView(m) : m);
+
+
+/** An item's two ends on screen: its start / end dots, else the ends of its drawn line. / 대상의 두 끝 */
+function itemEnds(it) {
+  const poly = it?.poly || [];
+  const pieces = Array.isArray(poly[0]) ? poly.filter((pl) => pl.length) : poly.length ? [poly] : [];
+  const first = pieces[0]?.[0];
+  const lastPl = pieces[pieces.length - 1];
+  const last = lastPl?.[lastPl.length - 1];
+  return [it?.start || first, it?.end || last].filter((q) => q && Number.isFinite(q.x) && Number.isFinite(q.y));
+}
+
+/**
+ * Snap points of the other items: their start / end and — when switched on in Settings — their local min / max
+ * (ui/curve-snap.js). / 다른 대상의 스냅 점: 시작·끝, 설정에서 켜면 로컬 최소·최대도.
+ */
+function snapPointsOf(items, skipId) {
+  const pr = curveSnapPrefs();
+  const out = [];
+  for (const it of items) {
+    if (it.id === skipId) continue;
+    out.push(...itemEnds(it));
+    if (pr.extrema) out.push(...polylineExtrema(it.poly, pr.local));
+  }
+  return out;
+}
+
+/** Nearest snap point to screen point q (by x only when byX), within the curve snap reach. / 가장 가까운 스냅 점 */
+function nearestEnd(pts, q, byX = false) {
+  let best = null;
+  let bestD = curveSnapPrefs().px;
+  for (const e of pts) {
+    const d = byX ? Math.abs(e.x - q.x) : Math.hypot(e.x - q.x, e.y - q.y);
+    if (d <= bestD) { bestD = d; best = e; }
+  }
+  return best;
+}
 
 /** Toggle Locate (exclusive with Glissando's Select). / 이동 모드 토글 */
 export function toggleLocateMode(on = !appState.locateMode) {
@@ -119,14 +166,23 @@ export function createLocateButtons({ className = 'px-2 py-1 rounded-lg border t
   const snap = mk('🧲', 'view.snap', 'gliss.snap', () => setPref('locateSnap', !appState.locateSnap, ['view']));
   locate.title = `${t('tip.locateStudio')} · ${t('clip.locateHint')} · ${t('locate.altDbl')}`;
   snap.title = t('tip.snap');
+  // Grid snap / Curve snap — the same pref as the Glissando toolbar / 격자·곡선 스냅 (글리산도와 같은 설정)
+  const mode = document.createElement('select');
+  mode.className = 'bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-slate-200';
+  mode.dataset.help = 'gliss.snapMode';
+  mode.setAttribute('aria-label', t('view.snap'));
+  for (const v of ['grid', 'curve']) mode.append(Object.assign(document.createElement('option'), { value: v, textContent: t(`view.snap.${v}`) }));
+  mode.addEventListener('change', () => setPref('locateSnapMode', mode.value === 'curve' ? 'curve' : 'grid', ['view']));
   const paint = (b, on, tone) => {
     b.className = `${className} ${on ? tone : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white'}`;
     b.setAttribute('aria-pressed', String(on));
   };
-  const buttons = [locate, snap];
+  const buttons = [locate, snap, mode];
   buttons.sync = () => {
     paint(locate, !!appState.locateMode, 'bg-sky-600 border-sky-400 text-white');
     paint(snap, !!appState.locateSnap, 'bg-slate-700 border-slate-500 text-white');
+    if (document.activeElement !== mode) mode.value = appState.locateSnapMode === 'curve' ? 'curve' : 'grid';
+    mode.disabled = !appState.locateSnap;
   };
   buttons.sync();
   return buttons;
@@ -204,7 +260,11 @@ export function attachLocate(canvas, adapter) {
       side = hit.kind !== 'move' ? hit.kind : ends ? (Math.abs(p.x - ends[0]) <= Math.abs(p.x - ends[1]) ? 'start' : 'end') : 'end';
       kind = 'trim';
     }
-    drag = { id: hit.id, kind, side, w0, orig: adapter.begin(hit.id), moved: false, p0: p };
+    // the dragged object's ends at the start of the drag, for curve snap / 곡선 스냅용: 드래그 시작 때 대상의 두 끝
+    const ends0 = itemEnds(items.find((x) => x.id === hit.id));
+    // the other items do not change during the drag: their snap points once / 다른 대상은 드래그 중 그대로: 한 번만 계산
+    const snapPts = locateCurveSnap() ? snapPointsOf(items, hit.id) : null;
+    drag = { id: hit.id, kind, side, w0, orig: adapter.begin(hit.id), moved: false, p0: p, ends0, snapPts };
     try { canvas.setPointerCapture?.(e.pointerId); } catch { /* synthetic pointer */ }
     canvas.style.cursor = hit.kind === 'move' ? 'grabbing' : 'ew-resize';
   };
@@ -223,6 +283,7 @@ export function attachLocate(canvas, adapter) {
     const p = pos(e);
     if (!drag.moved && Math.hypot(p.x - drag.p0.x, p.y - drag.p0.y) < 2) return;
     drag.moved = true;
+    if (locateCurveSnap()) { curveApply(p); return; }
     const w = adapter.toWorld(p);
     if (drag.kind === 'trim') { adapter.trim(drag.id, drag.side, { orig: drag.orig, sec: locateSnapTime(w.sec) }); return; }
     const pitch = w.midi != null && drag.w0.midi != null;
@@ -231,9 +292,48 @@ export function attachLocate(canvas, adapter) {
       dSec: w.sec - drag.w0.sec,
       dSemi: pitch ? locateSnapSemis(w.midi - drag.w0.midi) : 0,
       sec: locateSnapTime(w.sec),
-      midi: pitch ? locateSnapSemis(w.midi) : null,
+      midi: pitch ? locateSnapMidi(w.midi) : null,
       snapTime: locateSnapTime,
     });
+  };
+  /**
+   * Curve snap: the dragged end (or, for a body move, whichever end comes nearer) lands on the nearest snap point
+   * of another object (start / end, local min / max) within the reach set in Settings; time and pitch together. `sec` / `midi` are where it lands, and
+   * dSec / dSemi move the dragged end exactly there, so adapters that work from either agree. Farther away
+   * nothing snaps. / 곡선 스냅: 끄는 끝(몸통 이동이면 더 가까운 끝)이 12 px 안의 다른 대상의 끝에 붙음 (시간·음고 함께).
+   */
+  const curveApply = (p) => {
+    const pts = drag.snapPts || (drag.snapPts = snapPointsOf(adapter.items() || [], drag.id));
+    const off = { x: p.x - drag.p0.x, y: p.y - drag.p0.y };
+    if (drag.kind === 'trim') {
+      const q = nearestEnd(pts, p, true);
+      adapter.trim(drag.id, drag.side, { orig: drag.orig, sec: adapter.toWorld(q ? { x: q.x, y: p.y } : p).sec });
+      return;
+    }
+    // the dragged object's ends, moved with the pointer / 포인터와 함께 옮긴 대상의 끝
+    const own = drag.kind === 'move' ? drag.ends0 : [drag.ends0[drag.kind === 'start' ? 0 : 1] || null].filter(Boolean);
+    let best = null;
+    for (const e of own) {
+      const at = { x: e.x + off.x, y: e.y + off.y };
+      const q = nearestEnd(pts, at);
+      if (!q) continue;
+      const d = Math.hypot(q.x - at.x, q.y - at.y);
+      if (!best || d < best.d) best = { d, e, q };
+    }
+    const w = adapter.toWorld(p);
+    const pitch = w.midi != null && drag.w0.midi != null;
+    let sec = w.sec;
+    let midi = pitch ? w.midi : null;
+    let dSec = w.sec - drag.w0.sec;
+    let dSemi = pitch ? w.midi - drag.w0.midi : 0;
+    if (best) {
+      const wq = adapter.toWorld(best.q);
+      const we = adapter.toWorld(best.e);
+      dSec = wq.sec - we.sec;
+      if (pitch && wq.midi != null && we.midi != null) dSemi = wq.midi - we.midi;
+      if (drag.kind !== 'move') { sec = wq.sec; if (pitch) midi = wq.midi; }
+    }
+    adapter.apply(drag.id, drag.kind, { orig: drag.orig, dSec, dSemi, sec, midi, snapTime: (x) => x });
   };
   const onUp = (e) => {
     if (!drag) return;
@@ -256,7 +356,8 @@ export function attachLocate(canvas, adapter) {
     if (!hit || hit.kind !== 'move') return;
     swallow(e);
     endHistoryGesture();
-    adapter.split(hit.id, locateSnapTime(adapter.toWorld(p).sec));
+    const q = locateCurveSnap() ? nearestEnd(snapPointsOf(adapter.items() || [], hit.id), p, true) : null;
+    adapter.split(hit.id, q ? adapter.toWorld({ x: q.x, y: p.y }).sec : locateSnapTime(adapter.toWorld(p).sec));
     endHistoryGesture();
   };
   canvas.addEventListener('dblclick', onDbl, true);
@@ -274,7 +375,7 @@ export function attachLocate(canvas, adapter) {
         for (const q of [it.start, it.end]) {
           if (!q) continue;
           ctx.save();
-          ctx.fillStyle = '#f8fafc';
+          ctx.fillStyle = '#f5f6f8';
           ctx.strokeStyle = it.color || '#38bdf8';
           ctx.lineWidth = on ? 2.4 : 1.6;
           ctx.globalAlpha = on ? 1 : 0.75;

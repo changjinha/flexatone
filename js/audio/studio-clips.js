@@ -31,9 +31,10 @@ import { getDrawParams } from '../studios/draw-studio.js';
 import { piecePitchAt } from '../studios/draw/draw-engine.js';
 import { BAKE_RATE as CHAOS_RATE } from '../studios/chaos/chaos-engine.js';
 import { getCloudEvents } from '../studios/cloud-studio.js';
+import { eventPitchPoints } from '../studios/cloud/cloud-engine.js';
 import { voicePitchOffset } from '../studios/tempo-studio.js';
 import { BAKE_RATE as TEMPO_RATE } from '../studios/tempo/tempo-engine.js';
-import { getDrawTimeline, renderDrawBuffer } from '../studios/draw/draw-audio.js';
+import { getDrawTimeline, renderDrawBuffer, itemPitchAt } from '../studios/draw/draw-audio.js';
 import { getChaosParams, getChaosBake } from '../studios/chaos-studio.js';
 import { renderChaosBuffer } from '../studios/chaos/chaos-audio.js';
 import { getCloudParams } from '../studios/cloud-studio.js';
@@ -49,6 +50,7 @@ import { waveTimelineEnd } from '../studios/wave/wave-engine.js';
 import { renderWaveBuffer, waveRenderKey } from '../studios/wave/wave-audio.js';
 import { getGridParams, gridMasterLines, gridTimelineEnd } from '../studios/grid-studio.js';
 import { renderGridBuffer, gridRenderKey } from '../studios/grid/grid-audio.js';
+import './legato-checks.js'; // self-checks of Legato Join outside Glissando / 글리산도 밖 레가토 연결 자가진단
 
 const num = (x) => (Number.isFinite(Number(x)) ? Math.max(0, Number(x)) : 0);
 
@@ -76,7 +78,7 @@ function drawLines(p) {
   const out = [];
   getDrawTimeline(p).items.forEach(({ stroke, piece }, k) => {
     const n = Math.max(2, Math.min(MAX_PTS, Math.ceil(piece.dur * 60)));
-    const pts = sampleLine(n, (i) => { const t = piece.t0 + (piece.dur * i) / (n - 1); return { t, m: piecePitchAt(piece, t) }; });
+    const pts = sampleLine(n, (i) => { const t = piece.t0 + (piece.dur * i) / (n - 1); return { t, m: itemPitchAt(piece, t) }; });
     out.push({ key: `${stroke.id}_${k}`, name: stroke.name, pts });
   });
   return out;
@@ -94,7 +96,7 @@ function cloudLines(p) {
   for (let i = 0; i < ev.n; i += step) {
     const t0 = ev.t0[i];
     const t1 = t0 + ev.dur[i];
-    out.push({ key: `g${i}`, name: `Grain ${i + 1}`, pts: [{ t: t0, m: ev.p0[i] }, { t: t1, m: ev.p1[i] }] });
+    out.push({ key: `g${i}`, name: `Grain ${i + 1}`, pts: eventPitchPoints(ev, i).map((q) => ({ t: t0 + (t1 - t0) * q.u, m: q.m })) }); // two ends, more where Doppler bends it / 도플러로 휘면 점 추가
   }
   return out;
 }
@@ -254,7 +256,7 @@ export async function renderClipStudio(studio, params, sampleRate, opts = {}) {
     // 버퍼 (s, f)는 (s/v, f·v)로 들림: 들리는 음고를 휜 뒤 버퍼 음고로 되돌림
     return a.render(params, sampleRate, {
       ampMask: !mask ? null : v === 1 ? mask : (sec, hz) => mask(sec / v, hz * v),
-      pitchWarp: !warp ? null : v === 1 ? warp : (sec, hz) => warp(sec / v, hz * v) / v,
+      pitchWarp: !warp ? null : v === 1 ? warp : Object.assign((sec, hz) => warp(sec / v, hz * v) / v, warp.time ? { time: (sec) => warp.time(sec / v) * v } : {}),
       brightWarp: !bright ? null : v === 1 ? bright : (sec, hz) => bright(sec / v, hz * v),
       importChain: opts.importChain,
     });

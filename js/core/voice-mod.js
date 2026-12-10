@@ -199,7 +199,11 @@ export function lanePhase(L, t) {
  * 커브 기반 렌더러의 보이스 하나용 평가기. index = 보이스 번호(난수), refMidi = 대역 위치를 정하는 음고.
  * @returns {{ gain: (t: number) => number, cents: (t: number) => number, rateMax: number } | null}
  */
+let lastArgs = { index: 0, refMidi: 60 };
+/** The voice of the last createVoiceModEvaluator call (extra vibrato stages of the Signal flow use it). / 마지막 보이스 */
+export const lastVoiceArgs = () => lastArgs;
 export function createVoiceModEvaluator(cfg, index, refMidi = 60) {
+  lastArgs = { index, refMidi };
   const f = voiceModFrame(cfg);
   if (!f) return null;
   const b01 = clamp((Number(refMidi) - 24) / 84, 0, 1);
@@ -210,6 +214,7 @@ export function createVoiceModEvaluator(cfg, index, refMidi = 60) {
     gain: T && T.rate ? (t) => 1 - T.depth * (0.5 - 0.5 * Math.cos(TAU * (lanePhase(T, t) + T.phase))) : () => 1,
     cents: V && V.rate ? (t) => V.depth * Math.sin(TAU * (lanePhase(V, t) + V.phase)) : () => 0,
     rateMax: Math.max(T ? T.rate * (1 + T.drift) : 0, V ? V.rate * (1 + V.drift) : 0),
+    vib: !!(V && V.rate && V.depth), // the voice has a vibrato (pitch) lane / 비브라토(음고) 레인이 있음
   };
 }
 

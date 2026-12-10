@@ -29,7 +29,7 @@ const GROUPS = [
     ['Delete · Backspace', 'Delete what is selected (point, region, object of the studio on screen)', '선택한 것 삭제 (점, 구간, 화면 스튜디오의 대상)'],
     ['← → ↑ ↓', 'Nudge the selected point / handle / Locate end / voice (Glissando)', '선택한 점·핸들·Locate 끝점·보이스 이동 (글리산도)'],
     ['Shift + arrows', 'Coarse nudge', '크게 이동'],
-    ['Shift + R', 'Duplicate the active voice after its end (Glissando)', '활성 보이스를 끝점 뒤에 복제 (글리산도)'],
+    ['Shift + R', 'Duplicate the selected voices after their end (Glissando)', '선택한 보이스들을 끝점 뒤에 복제 (글리산도)'],
   ]],
   ['View · 보기', [
     ['F', 'Fit all', '전체 맞춤'],

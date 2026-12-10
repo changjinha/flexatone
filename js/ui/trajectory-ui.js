@@ -21,7 +21,7 @@ import { listInstances, isFocused, focusInstance, ensureManager, getFocusedId } 
 import {
   getTrajLink, linksOfVoice, linkedVoiceIds, setVoiceLinksLocked, unlinkTrajectory, findLockedViolations, evaluateSends,
   trajectorySignature, isTrajectoryTarget, isTrajectorySource, listSendSources, listSendTargets, listSourceLines, addSend,
-  isEvaluatingSends, buildSendPlan, MASTER, MEAN_LINE, receivedVoiceId,
+  isEvaluatingSends, buildSendPlan, MASTER, MEAN_LINE, ALL_LINES, receivedVoiceIds, nodeKey, nodeStudio, nodeInst,
 } from '../studios/trajectory-link.js';
 import '../studios/trajectory-targets.js'; // registers the receiving studios / 받는 스튜디오 등록
 import '../audio/send-sources.js'; // registers the sending studios / 보내는 스튜디오 등록
@@ -38,6 +38,12 @@ Object.assign(I18N.en, {
   'traj.source': 'From',
   'traj.dest': 'To',
   'traj.mode': 'Combine',
+  'traj.lineAs': 'Line',
+  'traj.lineAs.doc': 'As written',
+  'traj.lineAs.heard': 'As heard',
+  'traj.lineAsHint': 'As heard — the line as its track sounds in the Manager: bent by the Warp tracks aimed at it (and their chains) and stepped by its Discretize. It follows them from then on.',
+  'traj.heardShort': 'as heard',
+  'traj.heardToggle': 'Line as heard in the Manager (with the Warps that bend its track) / as written',
   'traj.mode.replace': 'Replace',
   'traj.mode.add': 'Add',
   'traj.modeHint.replace': 'Replace — the receiving line becomes this line (sends above it in that studio are discarded).',
@@ -48,7 +54,11 @@ Object.assign(I18N.en, {
   'traj.window': 'Monitor',
   'traj.grapher': 'Lines',
   'traj.mean': 'Mean of all lines',
-  'traj.pickHint': 'Pick a line (card or click it in the monitor). Double-click sends it. Order of several sends: ⇄ Sends in the header.',
+  'traj.allLines': 'All lines',
+  'traj.allLinesSub': 'every line of the studio · a one-line studio takes their mean',
+  'traj.pickHint': 'Tick the lines to send (card, or click a line in the monitor) — all are ticked at first. Several lines: a studio that keeps one voice per line (Glissando) gets them all, the Grid carries them all, a one-line studio takes their mean. Double-click a card to send only that line. Order of several sends: ⇄ Sends in the header.',
+  'traj.someLines': (names, n) => (n <= 3 ? names.join(', ') : `${names.slice(0, 2).join(', ')} +${n - 2}`),
+  'traj.checkAll': 'Tick / untick every line',
   'traj.confirm': 'Send',
   'traj.cancel': 'Cancel',
   'traj.none': 'This studio has no line to send.',
@@ -57,7 +67,7 @@ Object.assign(I18N.en, {
   'traj.sentLocked': ' The voice is now locked 🔒 in the Glissando Studio.',
   'traj.loopRefused': (path) => `Not sent: it would make a loop (${path}).`,
   'traj.loopSkipped': (list) => ` Skipped (would loop): ${list}.`,
-  'traj.selfRefused': 'A studio cannot send to itself.',
+  'traj.selfRefused': 'An instance cannot send to itself (another instance of the same studio can receive it).',
   'traj.recvChip': (n, first) => (n === 1 ? `⤵ ${first}` : `⤵ ${n} sends`),
   'traj.chipStage': (k) => `stage ${k}`,
   'traj.linkChipLocked': 'locked',
@@ -88,6 +98,12 @@ Object.assign(I18N.ko, {
   'traj.source': '보내는 곳',
   'traj.dest': '받는 곳',
   'traj.mode': '합치는 방식',
+  'traj.lineAs': '선',
+  'traj.lineAs.doc': '쓰인 그대로',
+  'traj.lineAs.heard': '들리는 대로',
+  'traj.lineAsHint': '들리는 대로 — 매니저에서 그 트랙이 들리는 선: 그 트랙을 겨냥한 곡률 트랙(과 연쇄)에 휘고, 자체 이산화가 적용된 선. 이후에도 계속 따라갑니다.',
+  'traj.heardShort': '들리는 대로',
+  'traj.heardToggle': '매니저에서 들리는 선 (트랙을 휘는 곡률 포함) / 쓰인 그대로',
   'traj.mode.replace': '교체',
   'traj.mode.add': '더하기',
   'traj.modeHint.replace': '교체 — 받는 선이 이 선이 됩니다 (그 스튜디오에서 이보다 위에 있는 보내기는 무시됨).',
@@ -98,7 +114,11 @@ Object.assign(I18N.ko, {
   'traj.window': '모니터',
   'traj.grapher': '선 목록',
   'traj.mean': '모든 선의 평균',
-  'traj.pickHint': '선을 고르세요 (카드 또는 모니터에서 클릭). 더블클릭하면 바로 보냅니다. 여러 보내기의 순서는 헤더의 ⇄ 보내기에서.',
+  'traj.allLines': '모든 선',
+  'traj.allLinesSub': '스튜디오의 모든 선 · 선 하나만 받는 스튜디오는 평균을 받음',
+  'traj.pickHint': '보낼 선을 체크하세요 (카드, 또는 모니터에서 선 클릭) — 처음에는 모두 체크되어 있습니다. 여러 선: 선마다 보이스를 두는 스튜디오(글리산도)는 모두 받고, 그리드는 모두 옮기고, 선 하나만 받는 스튜디오는 평균을 받습니다. 카드를 더블클릭하면 그 선만 보냅니다. 여러 보내기의 순서는 헤더의 ⇄ 보내기에서.',
+  'traj.someLines': (names, n) => (n <= 3 ? names.join(', ') : `${names.slice(0, 2).join(', ')} 외 ${n - 2}개`),
+  'traj.checkAll': '모든 선 체크 / 해제',
   'traj.confirm': '보내기',
   'traj.cancel': '취소',
   'traj.none': '이 스튜디오에는 보낼 선이 없습니다.',
@@ -107,7 +127,7 @@ Object.assign(I18N.ko, {
   'traj.sentLocked': ' 글리산도 스튜디오에서는 이 보이스가 잠금 🔒 상태가 됩니다.',
   'traj.loopRefused': (path) => `보내지 않았습니다: 순환이 생깁니다 (${path}).`,
   'traj.loopSkipped': (list) => ` 순환이 생겨 건너뜀: ${list}.`,
-  'traj.selfRefused': '스튜디오는 자기 자신에게 보낼 수 없습니다.',
+  'traj.selfRefused': '인스턴스는 자기 자신에게 보낼 수 없습니다 (같은 스튜디오의 다른 인스턴스는 받을 수 있음).',
   'traj.recvChip': (n, first) => (n === 1 ? `⤵ ${first}` : `⤵ 보내기 ${n}개`),
   'traj.chipStage': (k) => `${k}단계`,
   'traj.linkChipLocked': '잠금',
@@ -130,8 +150,8 @@ Object.assign(I18N.ko, {
 });
 
 HELP_DB['app.trajImport'] = {
-  en: { title: 'Send / Receive trajectory', summary: 'Use a pitch line of one studio as the base line of another — or of every studio (Master).', detail: 'Receive: pick the source studio (and instance) and one of its lines; the line is highlighted in the monitor. Send: the same window, starting from this studio. To: one studio, or Master = every studio that can receive (except the source). Combine: Replace (the receiving line becomes this line) or Add (this line’s motion — its pitch minus its first pitch — is added on top). What each studio does with it — Cloud: the pitch-centre curve and the length. Tempo: the subject. Fractal: the FIF base line, range and length. Draw: a stroke. Field: the active particle and the guiding curve. Space: the pitch curve of the active source. Glissando: one voice written by the sends. The receiving studio follows its sources from then on; a Glissando voice that is sent is locked 🔒. The chip shows what this studio receives (× stops receiving). When several sends meet, their order is set in ⇄ Sends (header).', formula: '' },
-  ko: { title: '궤적 보내기 / 받기', summary: '한 스튜디오의 음고 선을 다른 스튜디오(또는 마스터 = 모든 스튜디오)의 기본 선으로 씁니다.', detail: '받기: 보내는 스튜디오(와 인스턴스), 그리고 그 선 하나를 고르면 모니터에서 강조됩니다. 보내기: 같은 창을 이 스튜디오에서 시작합니다. 받는 곳: 스튜디오 하나 또는 마스터 = 받을 수 있는 모든 스튜디오(보내는 스튜디오 제외). 합치는 방식: 교체(받는 선이 이 선이 됨) 또는 윤곽 더하기(이 선의 움직임을 위에 더함). 스튜디오별 의미 — 클라우드: 음고 중심 곡선과 길이. 템포: 주제. 프랙탈: FIF 기준선·음역·길이. 드로잉: 스트로크. 필드: 활성 입자와 가이드 곡선. 스페이스: 활성 음원의 음고 곡선. 글리산도: 보내기가 쓰는 보이스 하나. 이후에도 받는 스튜디오가 원본을 따라가며, 보내진 글리산도 보이스는 잠금 🔒 상태가 됩니다. 칩은 이 스튜디오가 받는 것을 보여 줍니다 (×로 해제). 여러 보내기가 만나면 순서는 헤더의 ⇄ 보내기에서 정합니다.', formula: '' },
+  en: { title: 'Send / Receive trajectory', summary: 'Use a pitch line of one studio as the base line of another — or of every studio (Master).', detail: 'Receive: pick the source studio (and instance) and one of its lines; the line is highlighted in the monitor. Send: the same window, starting from this studio. To: one studio, or Master = every studio that can receive (except the source). Combine: Replace (the receiving line becomes this line) or Add (this line’s motion — its pitch minus its first pitch — is added on top). What each studio does with it — Cloud: the pitch-centre curve and the length. Tempo: the subject. Fractal: the FIF base line, range and length. Draw: a stroke. Field: the active particle and the guiding curve. Space: the pitch curve of the active source. Glissando: one voice written by the sends. The receiving studio follows its sources from then on. Lines: tick the lines to send (all at first). A single Glissando voice that is sent is locked 🔒 (its card’s lock switches to linked editing 🔓); several lines are always linked. The chip shows what this studio receives (× stops receiving). When several sends meet, their order is set in ⇄ Sends (header).', formula: '' },
+  ko: { title: '궤적 보내기 / 받기', summary: '한 스튜디오의 음고 선을 다른 스튜디오(또는 마스터 = 모든 스튜디오)의 기본 선으로 씁니다.', detail: '받기: 보내는 스튜디오(와 인스턴스), 그리고 그 선 하나를 고르면 모니터에서 강조됩니다. 보내기: 같은 창을 이 스튜디오에서 시작합니다. 받는 곳: 스튜디오 하나 또는 마스터 = 받을 수 있는 모든 스튜디오(보내는 스튜디오 제외). 합치는 방식: 교체(받는 선이 이 선이 됨) 또는 윤곽 더하기(이 선의 움직임을 위에 더함). 스튜디오별 의미 — 클라우드: 음고 중심 곡선과 길이. 템포: 주제. 프랙탈: FIF 기준선·음역·길이. 드로잉: 스트로크. 필드: 활성 입자와 가이드 곡선. 스페이스: 활성 음원의 음고 곡선. 글리산도: 보내기가 쓰는 보이스 하나. 이후에도 받는 스튜디오가 원본을 따라갑니다. 선: 보낼 선을 체크합니다 (처음엔 전부). 글리산도 보이스 하나만 보내면 잠금 🔒 상태가 되고 (보이스 카드의 자물쇠로 연동 편집 🔓 전환), 여러 선을 보내면 항상 연동됩니다. 칩은 이 스튜디오가 받는 것을 보여 줍니다 (×로 해제). 여러 보내기가 만나면 순서는 헤더의 ⇄ 보내기에서 정합니다.', formula: '' },
 };
 HELP_DB['gliss.trajLock'] = {
   en: { title: 'Sent trajectory lock', summary: 'This voice is sent to another studio. 🔒 protects its shape; 🔓 lets you edit it and the other studio follows.', detail: 'While locked, an edit of the curve, the pitch ends or the timing is taken back and you are asked: Copy (edit a duplicate), Change without copying (switch to linked editing) or Cancel. Name, colour, gain, timbre and tremolo are never locked.', formula: '' },
@@ -141,8 +161,22 @@ HELP_DB['gliss.trajLock'] = {
 let hooks = { showToast: () => {}, requestRender: () => {} };
 
 export const studioLabel = (id) => (id === MASTER ? t('traj.masterShort') : t(`studio.${id}`));
-const studioList = (voiceId) => linksOfVoice(voiceId).map((x) => studioLabel(x.studio)).join(', ');
-export const lineLabel = (line) => (line.key === MEAN_LINE ? t('traj.mean') : line.name || String(line.key));
+/**
+ * Label of a routing node (studios/trajectory-link.js `nodeKey`): the studio, plus the instance name when
+ * the studio has several instances. / 라우팅 노드의 이름: 스튜디오 (+ 인스턴스가 여럿이면 인스턴스 이름)
+ */
+export function nodeLabel(key, { short = false } = {}) {
+  if (key === MASTER) return studioLabel(key);
+  const studio = nodeStudio(key);
+  const same = listInstances().filter((i) => i.studio === studio);
+  const inst = same.find((i) => i.id === nodeInst(key));
+  if (same.length > 1 && inst) return short ? inst.name : `${studioLabel(studio)} · ${inst.name}`; // short: for a box that already shows the studio by colour / 색으로 스튜디오를 알 수 있는 상자용
+  return studioLabel(studio);
+}
+const studioList = (voiceId) => linksOfVoice(voiceId).map((x) => nodeLabel(x.node)).join(', ');
+/** What a send takes, for labels: the mean, every line, the ticked lines or one line. / 보내기가 가져가는 선의 이름 */
+export const sendLineLabel = (send) => (send.from.line === MEAN_LINE ? t('traj.mean') : send.from.line === ALL_LINES ? (send.from.keys?.length && send.from.name ? send.from.name : t('traj.allLines')) : send.from.name || send.from.line);
+export const lineLabel = (line) => (line.key === MEAN_LINE ? t('traj.mean') : line.key === ALL_LINES ? t('traj.allLines') : line.name || String(line.key));
 
 // ==========================================================================
 // 1. Receive / Send buttons + receive chip / 받기·보내기 버튼과 칩
@@ -188,7 +222,7 @@ function updateChip(chip) {
   chip.classList.toggle('inline-flex', !!inbound.length);
   if (!inbound.length) { chip.replaceChildren(); return; }
   const first = inbound[0].send;
-  const name = `${studioLabel(first.from.studio)} ▸ ${first.from.line === MEAN_LINE ? t('traj.mean') : first.from.name || first.from.line}`;
+  const name = `${studioLabel(first.from.studio)} ▸ ${sendLineLabel(first)}`;
   const glissLocked = inbound.filter((e) => e.from === 'glissando');
   const parts = [el('span', { text: t('traj.recvChip', inbound.length, name) })];
   if (glissLocked.length) {
@@ -226,7 +260,7 @@ function closePicker() {
 
 function drawPickerCanvas() {
   if (!picker) return;
-  const { canvas, lines, selectedKey } = picker;
+  const { canvas, lines } = picker;
   const dpr = globalThis.devicePixelRatio || 1;
   const w = canvas.clientWidth;
   const h = canvas.clientHeight;
@@ -234,7 +268,7 @@ function drawPickerCanvas() {
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#020617';
+  ctx.fillStyle = '#0b0d11';
   ctx.fillRect(0, 0, w, h);
   const PAD = { left: 38, right: 10, top: 10, bottom: 18 };
   const pw = w - PAD.left - PAD.right;
@@ -252,18 +286,18 @@ function drawPickerCanvas() {
   ctx.font = '10px ui-monospace, Menlo, monospace';
   for (let m = m0; m <= m1; m++) {
     const pc = ((m % 12) + 12) % 12;
-    if ([1, 3, 6, 8, 10].includes(pc)) { ctx.fillStyle = 'rgba(15,23,42,0.9)'; ctx.fillRect(PAD.left, Y(m + 0.5), pw, Math.max(1, Y(m - 0.5) - Y(m + 0.5))); }
+    if ([1, 3, 6, 8, 10].includes(pc)) { ctx.fillStyle = 'rgba(18,21,27,0.9)'; ctx.fillRect(PAD.left, Y(m + 0.5), pw, Math.max(1, Y(m - 0.5) - Y(m + 0.5))); }
     if (pc === 0) {
       ctx.strokeStyle = 'rgba(56,189,248,0.25)';
       ctx.beginPath(); ctx.moveTo(PAD.left, Y(m)); ctx.lineTo(PAD.left + pw, Y(m)); ctx.stroke();
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = '#939ba8';
       ctx.fillText(midiToNoteName(m), 4, Y(m) + 3);
     }
   }
   const step = [0.25, 0.5, 1, 2, 5, 10, 20, 30, 60].find((s) => (t1 - t0) / s <= 10) || 120;
-  ctx.fillStyle = '#64748b';
+  ctx.fillStyle = '#6b7482';
   for (let s = 0; s <= t1 + 1e-9; s += step) {
-    ctx.strokeStyle = 'rgba(51,65,85,0.4)';
+    ctx.strokeStyle = 'rgba(47,54,65,0.4)';
     ctx.beginPath(); ctx.moveTo(X(s), PAD.top); ctx.lineTo(X(s), PAD.top + ph); ctx.stroke();
     ctx.fillText(`${Number(s.toFixed(2))}s`, X(s) + 2, h - 5);
   }
@@ -271,12 +305,14 @@ function drawPickerCanvas() {
   ctx.beginPath(); ctx.rect(PAD.left, PAD.top, pw, ph); ctx.clip();
   ctx.lineJoin = 'round';
   const PALETTE = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa', '#fb923c', '#22d3ee', '#c084fc'];
-  for (const pass of [0, 1]) { // dimmed first, the chosen one on top / 흐린 선 먼저, 선택한 선을 맨 위에
+  const none = !picker.sel.size;
+  for (const pass of [0, 1]) { // dimmed first, the ticked ones on top / 흐린 선 먼저, 체크한 선을 맨 위에
     lines.forEach((l, k) => {
-      const on = String(l.key) === String(selectedKey);
+      if (l.key === ALL_LINES) return;
+      const on = isTicked(l.key);
       if ((pass === 1) !== on) return;
-      ctx.globalAlpha = on || selectedKey == null ? 1 : 0.22;
-      ctx.strokeStyle = l.key === MEAN_LINE ? '#f8fafc' : l.color || PALETTE[k % PALETTE.length];
+      ctx.globalAlpha = on || none ? 1 : 0.22;
+      ctx.strokeStyle = l.key === MEAN_LINE ? '#f5f6f8' : l.color || PALETTE[k % PALETTE.length];
       ctx.lineWidth = on ? 3.2 : 1.6;
       ctx.setLineDash(l.key === MEAN_LINE ? [6, 4] : []);
       ctx.beginPath();
@@ -291,53 +327,104 @@ function drawPickerCanvas() {
   ctx.setLineDash([]);
   ctx.restore();
   ctx.globalAlpha = 1;
-  ctx.strokeStyle = '#1e293b';
+  ctx.strokeStyle = '#1e232b';
   ctx.strokeRect(PAD.left + 0.5, PAD.top + 0.5, pw - 1, ph - 1);
+}
+
+// Ticked lines / 체크한 선: picker.sel = keys of real lines, or { MEAN_LINE } alone (the mean is a line of its own)
+const realKeys = () => (picker?.lines || []).filter((l) => l.key !== ALL_LINES && l.key !== MEAN_LINE).map((l) => String(l.key));
+const isTicked = (key) => (key === ALL_LINES ? realKeys().length > 0 && realKeys().every((k) => picker.sel.has(k)) : picker.sel.has(String(key)));
+
+/** Tick / untick a card. "All lines" ticks every line; the mean stands alone. / 카드 체크 토글 */
+function toggleLine(key) {
+  if (!picker) return;
+  const k = String(key);
+  if (key === ALL_LINES) picker.sel = isTicked(ALL_LINES) ? new Set() : new Set(realKeys());
+  else if (key === MEAN_LINE) picker.sel = picker.sel.has(k) ? new Set() : new Set([k]);
+  else {
+    picker.sel.delete(MEAN_LINE);
+    if (picker.sel.has(k)) picker.sel.delete(k); else picker.sel.add(k);
+  }
+  refreshPicker();
+}
+
+/** Only this line (double-click). / 이 선만 */
+function only(key) {
+  if (!picker) return;
+  picker.sel = key === ALL_LINES ? new Set(realKeys()) : new Set([String(key)]);
+  refreshPicker();
+}
+
+function refreshPicker() {
+  updateConfirm();
+  renderPickerCards();
+  drawPickerCanvas();
 }
 
 function renderPickerCards() {
   if (!picker) return;
-  const { cards, lines, selectedKey } = picker;
+  const { cards, lines } = picker;
   const linked = picker.studio === 'glissando' ? linkedVoiceIds() : new Set();
   if (!lines.length) { cards.replaceChildren(el('p', { class: 'text-xs text-slate-500', text: t('traj.none') })); return; }
+  const real = realKeys();
+  const nOn = real.filter((k) => picker.sel.has(k)).length;
   cards.replaceChildren(...lines.map((l) => {
-    const on = String(l.key) === String(selectedKey);
+    const on = isTicked(l.key);
     const fin = l.pts.filter((p) => Number.isFinite(p.t) && Number.isFinite(p.m));
     const a = fin[0];
     const b = fin[fin.length - 1];
+    const mixed = l.key === ALL_LINES && nOn > 0 && nOn < real.length;
+    const box = el('span', { class: `fx-traj-check ${on ? 'is-on' : mixed ? 'is-mixed' : ''}`, 'aria-hidden': 'true', text: on ? '✓' : mixed ? '–' : '' });
     return el('button', {
       class: `fx-traj-card ${on ? 'is-on' : ''}`,
+      role: 'checkbox',
+      'aria-checked': mixed ? 'mixed' : String(on),
+      title: l.key === ALL_LINES ? t('traj.checkAll') : '',
       dataset: { key: String(l.key) },
-      on: { click: () => choose(l.key), dblclick: () => { choose(l.key); confirmPick(); } },
+      on: { click: () => toggleLine(l.key), dblclick: () => { only(l.key); confirmPick(); } },
     }, [
-      el('span', { class: 'fx-traj-dot', style: `background:${l.key === MEAN_LINE ? '#f8fafc' : l.color || '#38bdf8'}` }),
+      box,
+      el('span', { class: 'fx-traj-dot', style: `background:${l.key === MEAN_LINE ? '#f5f6f8' : l.key === ALL_LINES ? 'linear-gradient(135deg,#38bdf8,#f472b6,#34d399)' : l.color || '#38bdf8'}` }),
       el('span', { class: 'flex flex-col items-start min-w-0' }, [
         el('span', { class: 'font-semibold truncate max-w-[150px]', text: `${lineLabel(l)}${linked.has(l.key) ? ' 🔗' : ''}` }),
+        l.key === ALL_LINES ? el('span', { class: 'text-[10px] text-slate-400', text: t('traj.allLinesSub') }) : null,
         a && b ? el('span', { class: 'text-[10px] text-slate-400 font-mono', text: `${midiToNoteName(Math.round(a.m))} → ${midiToNoteName(Math.round(b.m))} · ${a.t.toFixed(2)}–${b.t.toFixed(2)} s` }) : null,
       ]),
     ]);
   }));
 }
 
-function choose(key) {
-  if (!picker) return;
-  picker.selectedKey = key;
-  updateConfirm();
-  renderPickerCards();
-  drawPickerCanvas();
-}
-
 function updateConfirm() {
   if (!picker) return;
-  picker.confirm.disabled = picker.selectedKey == null || !picker.destSel.value || picker.destSel.value === picker.studio;
+  picker.confirm.disabled = !picker.sel.size || !picker.destSel.value;
+}
+
+/** Receiving options: Master, then every receiving studio, one entry per Manager instance. / 받는 곳 목록 (인스턴스별) */
+function destOptions(srcStudio, srcInst) {
+  const self = nodeKey(srcStudio, srcInst);
+  const out = [{ value: MASTER, studio: MASTER, inst: null, label: t('traj.master'), focused: true }];
+  for (const studio of listSendTargets()) {
+    const insts = listInstances().filter((i) => i.studio === studio);
+    if (!insts.length) { if (studio !== srcStudio) out.push({ value: `${studio}|`, studio, inst: null, label: studioLabel(studio), focused: true }); continue; }
+    for (const inst of insts) {
+      if (nodeKey(studio, inst.id) === self) continue; // the source itself / 출처 자신
+      out.push({ value: `${studio}|${inst.id}`, studio, inst: inst.id, label: insts.length > 1 ? `${studioLabel(studio)} · ${inst.name}${isFocused(inst) ? ' ●' : ''}` : studioLabel(studio), focused: isFocused(inst) });
+    }
+  }
+  return out;
 }
 
 function fillDest() {
   const { destSel } = picker;
-  const keep = destSel.value || picker.wantTo;
-  const opts = [[MASTER, t('traj.master')], ...listSendTargets().filter((s) => s !== picker.studio).map((s) => [s, studioLabel(s)])];
-  destSel.replaceChildren(...opts.map(([v, label]) => el('option', { value: v, text: label })));
-  destSel.value = opts.some(([v]) => v === keep) ? keep : opts[1]?.[0] || MASTER;
+  const opts = destOptions(picker.studio, picker.inst);
+  picker.dests = opts;
+  const keep = destSel.value;
+  const want = opts.find((o) => o.value === keep) // what was chosen stays / 고른 것은 유지
+    || opts.find((o) => o.studio === picker.wantTo && o.inst === picker.wantInst)
+    || opts.find((o) => o.studio === picker.wantTo && o.focused) || opts.find((o) => o.studio === picker.wantTo)
+    || opts.find((o) => o.studio !== MASTER && o.studio !== picker.studio) || opts[1] || opts[0]; // another studio first / 다른 스튜디오 먼저
+  destSel.replaceChildren(...opts.map((o) => el('option', { value: o.value, text: o.label })));
+  destSel.value = want.value;
 }
 
 function setSource(value) {
@@ -346,38 +433,59 @@ function setSource(value) {
   picker.studio = opt.studio;
   picker.inst = opt.inst;
   picker.focusedSrc = opt.focused;
-  picker.lines = listSourceLines(opt.studio, opt.inst);
+  picker.lines = listSourceLines(opt.studio, opt.inst, { heard: !!picker.heard });
+  // "All lines": one send for the whole studio (the Grid carries them all) / 스튜디오 전체를 한 번에 보내기
+  if (picker.lines.filter((l) => l.key !== MEAN_LINE).length >= 2) picker.lines = [{ key: ALL_LINES, name: '', pts: [], all: true }, ...picker.lines];
   fillDest();
-  const active = opt.studio === 'glissando' && opt.focused ? appState.activeVoiceId : null;
-  const pick = picker.lines.find((l) => l.key === active) || picker.lines[0];
-  choose(pick ? pick.key : null);
+  // every line ticked at first (the whole studio); a studio with only a mean-less single line ticks that one
+  // 처음에는 모든 선을 체크 (스튜디오 전체)
+  const keys = realKeys();
+  picker.sel = new Set(keys.length ? keys : picker.lines.filter((l) => l.key !== ALL_LINES).slice(0, 1).map((l) => String(l.key)));
+  refreshPicker();
+}
+
+/** What the ticked lines send: { line, keys?, name }. / 체크한 선 → 보내기의 선 지정 */
+function pickedSpec() {
+  const { sel, lines } = picker;
+  if (sel.has(MEAN_LINE)) return { line: MEAN_LINE, name: t('traj.mean') };
+  const real = realKeys();
+  const keys = real.filter((k) => sel.has(k));
+  if (!keys.length) return null;
+  if (keys.length === 1) { const l = lines.find((x) => String(x.key) === keys[0]); return { line: keys[0], name: l ? lineLabel(l) : keys[0] }; }
+  if (keys.length === real.length) return { line: ALL_LINES, name: t('traj.allLines') }; // the whole studio: lines added later come too / 스튜디오 전체
+  const names = keys.map((k) => { const l = lines.find((x) => String(x.key) === k); return l ? lineLabel(l) : k; });
+  return { line: ALL_LINES, keys, name: t('traj.someLines', names, names.length) };
 }
 
 function confirmPick() {
-  if (!picker || picker.selectedKey == null || picker.confirm.disabled) return;
-  const { studio, inst, focusedSrc, selectedKey, lines } = picker;
-  const to = picker.destSel.value;
+  if (!picker || !picker.sel.size || picker.confirm.disabled) return;
+  const { studio, inst, focusedSrc, heard } = picker;
+  const dest = (picker.dests || []).find((o) => o.value === picker.destSel.value);
+  const spec = pickedSpec();
+  if (!dest || !spec) return;
+  const to = dest.studio;
   const mode = picker.mode;
-  const line = lines.find((l) => String(l.key) === String(selectedKey));
+  const selectedKey = spec.line;
   closePicker();
   // A Glissando voice of another instance: bring that instance into the editor first, so its lock
   // refers to the document on screen. / 다른 글리산도 인스턴스의 보이스면 먼저 에디터로 가져옴 (잠금 대상)
   if (studio === 'glissando' && !focusedSrc && inst) focusInstance(inst);
-  const res = addSend({ from: { studio, line: selectedKey, name: line ? lineLabel(line) : String(selectedKey), inst: studio === 'glissando' ? getFocusedId('glissando') : inst }, to, mode });
+  const res = addSend({ from: { studio, line: selectedKey, name: spec.name, ...(spec.keys ? { keys: spec.keys } : {}), inst: studio === 'glissando' ? getFocusedId('glissando') : inst, heard: !!heard }, to, toInst: dest.inst, mode });
   if (!res.ok) {
-    if (res.reason === 'loop') hooks.showToast(t('traj.loopRefused', (res.path || []).map(studioLabel).join(' → ')), 'error');
+    if (res.reason === 'loop') hooks.showToast(t('traj.loopRefused', (res.path || []).map(nodeLabel).join(' → ')), 'error');
     else if (res.reason === 'self') hooks.showToast(t('traj.selfRefused'), 'error');
     return;
   }
-  const locked = studio === 'glissando' && selectedKey !== receivedVoiceId();
-  hooks.showToast(t('traj.sent', line ? lineLabel(line) : selectedKey, studioLabel(to)) + (locked ? t('traj.sentLocked') : '') + (res.loops?.length ? t('traj.loopSkipped', res.loops.map(studioLabel).join(', ')) : ''));
+  const locked = studio === 'glissando' && selectedKey !== ALL_LINES && selectedKey !== MEAN_LINE && !receivedVoiceIds().has(selectedKey);
+  hooks.showToast(t('traj.sent', spec.name, to === MASTER ? studioLabel(to) : nodeLabel(nodeKey(to, dest.inst))) + (locked ? t('traj.sentLocked') : '') + (res.loops?.length ? t('traj.loopSkipped', res.loops.map(nodeLabel).join(', ')) : ''));
 }
 
 /**
- * Open the Send window. `from` = source studio (Send button), `to` = receiving studio (Receive button).
- * 보내기 창 열기 (from = 보내는 스튜디오, to = 받는 스튜디오).
+ * Open the Send window. `from` = source studio (Send button), `to` = receiving studio (Receive button),
+ * `toInst` = its instance (default: the one in the editor).
+ * 보내기 창 열기 (from = 보내는 스튜디오, to = 받는 스튜디오, toInst = 그 인스턴스).
  */
-export function openSendWindow({ from = null, to = null } = {}) {
+export function openSendWindow({ from = null, to = null, toInst = null } = {}) {
   if (to && !isTrajectoryTarget(to)) return;
   if (from && !isTrajectorySource(from)) { hooks.showToast(t('traj.noSourceHere')); return; }
   closePicker();
@@ -393,6 +501,17 @@ export function openSendWindow({ from = null, to = null } = {}) {
     for (const b of modeBtns) b.classList.toggle('is-on', b.dataset.mode === m);
     modeHint.textContent = t(`traj.modeHint.${m}`);
   };
+  // the line as written in the document (default) or as its track sounds in the Manager / 쓰인 그대로(기본) 또는 들리는 대로
+  const heardBtns = ['doc', 'heard'].map((k) => el('button', { class: 'fx-traj-seg', dataset: { as: k }, text: t(`traj.lineAs.${k}`), title: t('traj.lineAsHint'), on: { click: () => setHeard(k === 'heard') } }));
+  const setHeard = (on) => {
+    picker.heard = on;
+    for (const b of heardBtns) b.classList.toggle('is-on', (b.dataset.as === 'heard') === on);
+    const keep = picker.sel;
+    setSource(select.value); // the picture shows the lines that will be sent / 그림은 보내질 선을 보여줌
+    const have = new Set(picker.lines.map((l) => String(l.key)));
+    const kept = [...keep].filter((k) => have.has(k));
+    if (kept.length) { picker.sel = new Set(kept); refreshPicker(); }
+  };
   const canvas = el('canvas', { class: 'w-full h-full block rounded-lg' });
   const cards = el('div', { class: 'fx-traj-cards' });
   const confirm = el('button', { class: 'fx-traj-btn primary', text: `⤴ ${t('traj.confirm')}`, on: { click: confirmPick } });
@@ -407,6 +526,7 @@ export function openSendWindow({ from = null, to = null } = {}) {
       el('span', { class: 'text-slate-500', text: '→' }),
       el('label', { class: 'flex items-center gap-2' }, [t('traj.dest'), destSel]),
       el('span', { class: 'flex items-center gap-1' }, [t('traj.mode'), el('span', { class: 'fx-traj-segs' }, modeBtns)]),
+      el('span', { class: 'flex items-center gap-1' }, [t('traj.lineAs'), el('span', { class: 'fx-traj-segs' }, heardBtns)]),
     ]),
     modeHint,
     el('div', { class: 'fx-traj-body' }, [
@@ -431,11 +551,12 @@ export function openSendWindow({ from = null, to = null } = {}) {
     let best = null;
     let bestD = 14;
     for (const l of picker.lines) for (const p of l.pts) { if (!Number.isFinite(p.m)) continue; const d = Math.hypot(m.X(p.t) - x, m.Y(p.m) - y); if (d < bestD) { bestD = d; best = l.key; } }
-    if (best != null) choose(best);
+    if (best != null) toggleLine(best);
   });
   document.body.append(root);
-  picker = { root, canvas, cards, confirm, destSel, wantTo: to, studio: null, inst: null, focusedSrc: true, lines: [], selectedKey: null, map: null, mode: 'replace' };
+  picker = { root, canvas, cards, confirm, destSel, wantTo: to, wantInst: toInst, dests: [], heard: false, studio: null, inst: null, focusedSrc: true, lines: [], sel: new Set(), map: null, mode: 'replace' };
   setMode('replace');
+  heardBtns[0].classList.add('is-on');
   select.value = start.value;
   setSource(start.value);
   requestAnimationFrame(drawPickerCanvas);
@@ -453,15 +574,15 @@ function decorateVoiceCards() {
   const box = document.getElementById('voiceCardsContainer');
   if (!box) return;
   const linked = linkedVoiceIds();
-  const managed = receivedVoiceId();
+  const managed = receivedVoiceIds();
   for (const card of box.querySelectorAll('[data-id]')) {
     const id = card.dataset.id;
     let btn = card.querySelector('.fx-traj-lock');
-    const isManaged = id === managed;
+    const isManaged = managed.has(id);
     if (!linked.has(id) && !isManaged) { btn?.remove(); continue; }
     const links = linksOfVoice(id);
     const locked = !isManaged && links.some((x) => x.link.locked);
-    const key = `${isManaged}|${locked}|${links.map((x) => x.studio).join()}|${appState.lang}`;
+    const key = `${isManaged}|${locked}|${links.map((x) => x.node).join()}|${appState.lang}`;
     if (btn && btn.dataset.key === key) continue;
     btn?.remove();
     btn = el('button', {

@@ -28,7 +28,7 @@ import './wave/wave-i18n.js'; // merges the EN/KO keys before any tab is drawn /
 import {
   createDefaultWaveParams,
   createWavePreset,
-  sanitizeWaveParams,
+  sanitizeWaveParams, wavePhysics,
   bakeWave,
   bakeWaveDetached,
   simulateWave,
@@ -40,17 +40,33 @@ import {
   createGsSim,
   createSchrodSim,
   createDiffSim,
+  WAVE_EQS,
+  WAVE_FAMILIES,
+  WAVE_EQ_FAMILY,
+  waveEqsByFamily,
+  createBurgersSim,
+  createKdvSim,
+  kdvSoliton,
   harmonicLength,
   hermiteFunction,
   buildInitialState,
   mediumProfile,
   waveTimelineEnd,
   retimeWaveBake,
+  waveEdgeExtent,
+  waveEdgeAt,
+  waveEdgeActive,
+  applyWaveEdge,
+  createWaveEdge,
   WAVE_PRESET_IDS,
   WAVE_MAX_TRACKS,
 } from './wave/wave-engine.js';
 import { WaveSpectralBank } from './wave/wave-bank.js';
+import { createFhnSim, createFputSim, createTrafficSim, FPUT_MODES, TRAFFIC_VMAX } from './wave/wave-models.js';
 import { timbreSpecToVoiceFields } from '../modules/timbre-spec.js';
+import './wave/wave-extra-checks.js'; // self-checks of the media added in 0.135 / 0.135 매질의 자가진단
+import './wave/wave-compose-checks.js'; // self-checks of composing media (0.136) / 매질 합성 자가진단
+import { pickWaveMedium } from './wave/wave-compose.js';
 
 export const WAVE_ID = 'wave';
 
@@ -129,12 +145,19 @@ export function waveMasterLines(doc) {
 
 /** View that shows the whole piece and pitch range (with a margin for the t = 0 editor). */
 export function fitWaveView(p) {
-  return { tMin: roundTo(-0.028 * p.length, 3), tMax: roundTo(p.length * 1.02, 3), midiMin: p.pLo - 4, midiMax: p.pHi + 4 };
+  const r = waveEdgeExtent(p); // a moving range is shown over its whole excursion / 움직이는 음역은 닿는 범위 전체
+  return { tMin: roundTo(-0.028 * p.length, 3), tMax: roundTo(p.length * 1.02, 3), midiMin: roundTo(r.lo - 4, 3), midiMax: roundTo(r.hi + 4, 3) };
 }
 
 /** Replace the document by a preset (undoable). / 프리셋 적용 (실행 취소 가능) */
 export function applyWavePreset(id) {
   const doc = createWavePreset(id);
+  const cur = getWaveParams();
+  // While media are being composed, a single-medium preset fills the medium being edited only (grid, range and
+  // length are shared and stay); a composed preset replaces everything. / 합성 중에는 프리셋이 편집 중인 매질만 채움
+  if (cur.compose.media.length > 1 && !(doc.compose?.media?.length > 1)) {
+    return StudioRegistry.setParams(WAVE_ID, sanitizeWaveParams({ ...deepClone(cur), ...pickWaveMedium(sanitizeWaveParams(doc)), preset: id }));
+  }
   Object.assign(doc.view, fitWaveView(doc));
   return StudioRegistry.setParams(WAVE_ID, sanitizeWaveParams(doc));
 }
@@ -310,6 +333,95 @@ function peakPos(fn, lo, hi) {
   const den = l - 2 * s + r;
   return den < 0 ? best + clamp((0.5 * (l - r)) / den, -0.5, 0.5) : best;
 }
+
+registerSelfCheck('Wave: the medium c(x) is an envelope — more than 12 points and curvature handles are kept and change the physics', (a) => {
+  const pts = Array.from({ length: 30 }, (_, i) => ({ x: i / 29, y: 0.5 + 0.4 * Math.sin(i), handles: [] }));
+  pts[3].handles = [{ u: 0.5, y: 0.95 }];
+  const p = sanitizeWaveParams({ c: { engine: 'custom', customPoints: pts } });
+  a.equal(p.c.customPoints.length, 30, 'thirty points kept');
+  a.equal(p.c.customPoints[3].handles.length, 1, 'a curvature handle kept');
+  a.equal(p.c.customPoints[29].handles.length, 0, 'the last point starts no segment');
+  const many = sanitizeWaveParams({ c: { engine: 'custom', customPoints: Array.from({ length: 200 }, (_, i) => ({ x: i / 199, y: 0.5 })) } });
+  a.ok(many.c.customPoints.length <= 64 && many.c.customPoints[many.c.customPoints.length - 1].x === 1, 'at most 64 points, the end kept');
+  const bent = sanitizeWaveParams({ c: { engine: 'custom', customPoints: pts.map((q, i) => (i === 3 ? { ...q, handles: [{ u: 0.5, y: 0.1 }] } : q)) } });
+  a.ok(JSON.stringify(wavePhysics(p)) !== JSON.stringify(wavePhysics(bent)), 'a handle is part of the simulation signature');
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: every equation belongs to a family; the families cover the whole list once', (a) => {
+  const listed = waveEqsByFamily().flatMap((g) => g.eqs);
+  a.equal(listed.slice().sort().join(), WAVE_EQS.slice().sort().join(), 'every equation is listed once');
+  for (const eq of WAVE_EQS) a.ok(WAVE_FAMILIES.includes(WAVE_EQ_FAMILY[eq]), `${eq} has a family`);
+  for (const id of WAVE_PRESET_IDS) a.ok(WAVE_EQS.includes(createWavePreset(id).eq), `preset ${id} uses a known equation`);
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: range over time — envelope and shake spread the baked field, nothing is simulated again', (a) => {
+  const base = doc({ length: 4 });
+  a.ok(!waveEdgeActive(base), 'default document: the range does not move');
+  const N = 64;
+  const frames = 201;
+  // a made-up bake: one bump in the middle of the string, the same in every frame / 가짜 베이킹: 줄 가운데의 혹 하나
+  const U = new Float32Array(frames * N);
+  for (let f = 0; f < frames; f++) for (let i = 0; i < N; i++) U[f * N + i] = Math.exp(-(((i - (N - 1) / 2) / 3) ** 2));
+  const raw = { sig: 'test', N, frames, rate: 50, U, W: Float32Array.from(U, (v) => v * v), uMax: 1, wMax: 1, pLo: base.pLo, pHi: base.pHi, dp: (base.pHi - base.pLo) / (N - 1) };
+  a.ok(applyWaveEdge(raw, base) === raw, 'no moving edge → the bake itself is returned');
+  const edge = (over) => sanitizeWaveParams({ ...base, edge: { link: 'off', lo: createWaveEdge(), hi: createWaveEdge(), ...over } });
+  const peakMidi = (b, f) => b.pLo + peakPos((i) => Math.abs(b.U[f * b.N + i]), 0, b.N - 1) * b.dp;
+
+  const glide = edge({ lo: createWaveEdge({ env: 'linear', pts: [{ x: 0, d: 0 }, { x: 1, d: 24 }] }) });
+  const g = applyWaveEdge(raw, glide);
+  a.ok(g !== raw && g.edge && applyWaveEdge(raw, glide) === g, 'a moving edge gives a new bake, cached');
+  a.near(g.pLo, base.pLo, 1e-6, 'grid starts at the lowest pitch reached');
+  a.near(g.pHi, base.pHi, 1e-6, 'grid ends at the highest pitch reached');
+  a.near(g.edge.lo[frames - 1], base.pLo + 24, 1e-3, 'lowest pitch ends 24 st up');
+  a.near(g.edge.lo[100], base.pLo + 12, 1e-3, 'half-way: 12 st up');
+  for (const f of [0, 100, 200]) a.near(peakMidi(g, f), 0.5 * (g.edge.lo[f] + g.edge.hi[f]), g.dp, `the middle of the string sits in the middle of the range (frame ${f})`);
+  let below = 0;
+  for (let i = 0; i < N; i++) if (g.pLo + i * g.dp < g.edge.lo[200] - 1e-3) below = Math.max(below, Math.abs(g.U[200 * N + i]));
+  a.equal(below, 0, 'silent below the raised lowest pitch');
+  a.ok(g.U.every((v) => Math.abs(v) <= raw.uMax + 1e-6), 'never louder than the bake');
+  a.near(waveEdgeAt(edge({ lo: createWaveEdge({ env: 'step', pts: [{ x: 0, d: 0 }, { x: 0.5, d: 7 }, { x: 1, d: 7 }] }) }), 1.9).lo, base.pLo, 1e-9, 'steps: holds until the point');
+  a.near(waveEdgeAt(edge({ lo: createWaveEdge({ env: 'smooth', pts: [{ x: 0, d: 0 }, { x: 1, d: 8 }] }) }), 1).lo, base.pLo + 1.25, 1e-6, 'smooth: eased (smoothstep at 1/4 = 5/32)');
+
+  const shake = edge({ lo: createWaveEdge({ shake: 'sine', depth: 2, rate: 1 }) });
+  a.near(waveEdgeAt(shake, 0.25).lo, base.pLo + 2, 1e-6, 'sine shake: +depth at a quarter period');
+  a.near(waveEdgeAt(shake, 0.75).lo, base.pLo - 2, 1e-6, 'sine shake: −depth at three quarters');
+  const sh = applyWaveEdge(raw, shake);
+  a.near(sh.pLo, base.pLo - 2, 0.01, 'the grid reaches down to the lowest excursion (frame-sampled)');
+  a.near(waveEdgeAt(edge({ lo: createWaveEdge({ shake: 'sine', depth: 2, rate: 1, fade: 'in' }) }), 0.25).lo, base.pLo + 2 * (0.25 / 4), 1e-6, 'depth grows over the piece');
+  for (const w of ['random', 'steps', 'tri', 'square']) {
+    const q = edge({ hi: createWaveEdge({ shake: w, depth: 3, rate: 2 }) });
+    let worst = 0;
+    for (let s2 = 0; s2 <= 4; s2 += 0.01) worst = Math.max(worst, Math.abs(waveEdgeAt(q, s2).hi - base.pHi));
+    a.ok(worst <= 3 + 1e-9 && worst > 0.5, `${w}: stays within its depth (${worst.toFixed(2)} st)`);
+    a.equal(waveEdgeAt(q, 1.234).hi, waveEdgeAt(q, 1.234).hi, `${w}: the same every time`);
+  }
+  const par = edge({ link: 'parallel', lo: createWaveEdge({ shake: 'sine', depth: 5, rate: 0.7 }) });
+  const mir = edge({ link: 'mirror', lo: createWaveEdge({ shake: 'sine', depth: 5, rate: 0.7 }) });
+  for (const s2 of [0.3, 1.1, 2.9]) {
+    a.near(waveEdgeAt(par, s2).hi - waveEdgeAt(par, s2).lo, base.pHi - base.pLo, 1e-9, 'parallel: the width stays');
+    a.near(waveEdgeAt(mir, s2).hi + waveEdgeAt(mir, s2).lo, base.pHi + base.pLo, 1e-9, 'mirror: the middle stays');
+  }
+  const crush = edge({ lo: createWaveEdge({ env: 'linear', pts: [{ x: 0, d: 0 }, { x: 1, d: 60 }] }), hi: createWaveEdge({ env: 'linear', pts: [{ x: 0, d: 0 }, { x: 1, d: -60 }] }) });
+  a.ok(waveEdgeAt(crush, 4).hi - waveEdgeAt(crush, 4).lo >= 1 - 1e-9, 'edges that cross are kept 1 st apart');
+  const cb = applyWaveEdge(raw, crush);
+  a.ok(Math.max(...cb.U.subarray(200 * N, 201 * N)) > 0.95, 'a squeezed string keeps its peak (no cancelling)'); // the bump peaks between two cells: 0.973 / 혹의 꼭대기가 두 격자 사이
+  a.equal(JSON.stringify(sanitizeWaveParams(glide)), JSON.stringify(glide), 'sanitize is idempotent with a moving range');
+  a.near(fitWaveView(shake).midiMin, base.pLo - 6, 0.01, 'Fit shows the whole excursion');
+
+  withIsolatedWaveCache(() => {
+    const p1 = doc({ length: 2 });
+    const n0 = getWaveBakeCount();
+    const b1 = bakeWave(p1);
+    const b2 = bakeWave(sanitizeWaveParams({ ...p1, edge: { ...p1.edge, lo: createWaveEdge({ shake: 'sine', depth: 3, rate: 1 }) } }));
+    a.equal(getWaveBakeCount() - n0, 1, 'moving the range does not simulate again');
+    a.ok(b2 !== b1 && b2.sig !== b1.sig && b2.N === b1.N && b2.frames === b1.frames && !b1.edge, 'same shape, own signature');
+    const r = extractRidges(b2, p1.sonify).tracks[0];
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const v of r.pitch.subarray(0, 40)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    a.ok(r && hi - lo > 0.5, `ridges follow the moving range (${(hi - lo).toFixed(2)} st in the first 0.4 s)`);
+  });
+}, { group: 'studio' });
 
 registerSelfCheck('Wave: registered, deterministic defaults, CFL violation clamped → finite', (a) => {
   a.ok(StudioRegistry.has(WAVE_ID), 'registered');
@@ -687,6 +799,199 @@ registerSelfCheck('Wave: Schrödinger — tunnelling splits the packet; a lower 
   const lo = frac(1.6);
   a.ok(lo.T > 0.02 && lo.T < 0.6, `partial transmission T = ${lo.T.toFixed(3)}`);
   a.ok(lo.T > hi.T * 2, `lower barrier transmits more (${lo.T.toFixed(3)} vs ${hi.T.toFixed(3)})`);
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: telegraph equation — Heaviside\'s line (m = γ/2) keeps the pulse shape, a plain lossy line leaves a wake', (a) => {
+  const N = 512;
+  const dx = 0.25;
+  const c0 = 4;
+  const gam = 0.4;
+  const x0 = 64;
+  const f = (x) => Math.exp(-0.5 * ((x - x0) / 2) ** 2);
+  const runLine = (mass) => {
+    const c = new Float64Array(N).fill(c0);
+    const u0 = Float64Array.from({ length: N }, (_, i) => f(i * dx));
+    const v0 = Float64Array.from(u0, (v) => (-gam / 2) * v); // so that u = e^(−γt/2)·w with w at rest / w가 정지 상태에서 출발하도록
+    const sim = createWaveSim({ eq: 'kg', N, dx, c, boundary: 'fixed', cfl: 0.9, damping: gam, mass, u0, v0 });
+    const T = 8;
+    const steps = Math.round(T / sim.dt);
+    for (let k = 0; k < steps; k++) sim.step();
+    return { u: sim.u.subarray(sim.G, sim.G + N), T: steps * sim.dt }; // the solver keeps ghost cells at both ends / 양 끝의 유령 셀 제외
+  };
+  const hv = runLine(gam / 2);
+  // exact: e^(−γT/2)·½·(f(x − cT) + f(x + cT)) / 정확해
+  let worst = 0;
+  for (let i = 0; i < N; i++) {
+    const x = i * dx;
+    const exact = Math.exp((-gam * hv.T) / 2) * 0.5 * (f(x - c0 * hv.T) + f(x + c0 * hv.T));
+    worst = Math.max(worst, Math.abs(hv.u[i] - exact));
+  }
+  a.ok(worst < 0.004, `distortionless: the two halves keep the shape (max error ${worst.toFixed(5)})`);
+  const mid = Math.round(x0 / dx);
+  a.ok(Math.abs(hv.u[mid]) < 0.002, 'nothing is left behind where the pulse started');
+  const lossy = runLine(0);
+  a.ok(lossy.u[mid] > 0.01, `plain lossy line: a wake stays behind (${lossy.u[mid].toFixed(4)})`);
+  for (const id of ['telegraph', 'heaviside']) {
+    const b = bakeWave(sanitizeWaveParams({ ...createWavePreset(id), length: 4 }));
+    a.ok(b.finite !== false && b.U.every(Number.isFinite), `${id} preset bakes finite`);
+  }
+  a.near(createWavePreset('heaviside').mass, createWavePreset('heaviside').damping / 2, 1e-12, 'the preset meets m = γ/2');
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: polarised wave — Ω = 0 is the plain wave; a standing mode follows the exact turning solution', (a) => {
+  const doc = (over) => sanitizeWaveParams({ ...createDefaultWaveParams(), boundary: 'fixed', Nx: 128, length: 3, damping: 0, init: [{ kind: 'standing', x: 0.5, width: 2, amp: 1, mode: 1, velocity: 0 }], ...over });
+  const plain = bakeWave(doc({ eq: 'wave' }));
+  const zero = bakeWave(doc({ eq: 'polar', nl: { rot: 0 } }));
+  let d0 = 0;
+  for (let j = 0; j < plain.U.length; j++) d0 = Math.max(d0, Math.abs(plain.U[j] - zero.U[j]));
+  a.ok(d0 < 1e-6, `Ω = 0: the same field as the wave equation (max difference ${d0.toExponential(1)})`);
+  const Om = 2;
+  const b = bakeWave(doc({ eq: 'polar', nl: { rot: Om } }));
+  const N = b.N;
+  const L = (N - 1) * b.dp;
+  const k = Math.PI / L;
+  const w = Math.sqrt(b.c[0] * b.c[0] * k * k + Om * Om);
+  const mid = Math.round((N - 1) / 2);
+  const amp0 = b.U[mid]; // the mode's own height at t = 0 / t = 0에서의 높이
+  let worst = 0;
+  let iMin = Infinity;
+  let iMax = 0;
+  for (let f = 0; f < b.frames; f += 5) {
+    const tau = f / b.rate; // simSpeed 1 / 모델 시간
+    const exact = amp0 * (Math.cos(Om * tau) * Math.cos(w * tau) + (Om / w) * Math.sin(Om * tau) * Math.sin(w * tau));
+    worst = Math.max(worst, Math.abs(b.U[f * N + mid] - exact));
+    let tot = 0;
+    for (let i = 0; i < N; i++) tot += b.W[f * N + i];
+    iMin = Math.min(iMin, tot);
+    iMax = Math.max(iMax, tot);
+  }
+  a.ok(worst < 0.02 * Math.abs(amp0), `u at the middle follows cos Ωt·cos ωt + (Ω/ω)·sin Ωt·sin ωt (max error ${worst.toFixed(4)})`);
+  let dif = 0;
+  for (let j = 0; j < plain.U.length; j++) dif = Math.max(dif, Math.abs(plain.U[j] - b.U[j]));
+  a.ok(dif > 0.2, 'with Ω the heard component is not the plain wave');
+  a.ok(iMin > 0 && b.U.every(Number.isFinite), 'finite');
+  const pre = bakeWave(sanitizeWaveParams({ ...createWavePreset('polarised'), length: 4 }));
+  a.ok(pre.finite !== false && pre.U.every(Number.isFinite), 'preset bakes finite');
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: excitable medium — a small push fades, a pulse travels at a steady speed, two pulses that meet annihilate', (a) => {
+  const N = 256;
+  const dx = 0.25;
+  const gauss = (x0, amp) => Float64Array.from({ length: N }, (_, i) => amp * Math.exp(-0.5 * ((i * dx - x0) / 1) ** 2));
+  const mk = (u0) => createFhnSim({ N, dx, D: 1.5, eps: 0.08, cur: 0, rate: 6, boundary: 'periodic', u0, dtReq: 0.01 });
+  const live = (sim) => { let n = 0; for (let i = 0; i < N; i++) if (sim.u[i] - sim.rest.v > 1) n++; return n; };
+  const runTo = (sim, T) => { while (sim.t < T - 1e-9) sim.step(); };
+  const weak = mk(gauss(32, 0.4));
+  runTo(weak, 4);
+  a.equal(live(weak), 0, 'a push under the threshold fades');
+  // one push → two pulses; follow the right-going front / 자극 하나 → 펄스 둘, 오른쪽 전면 추적
+  const one = mk(gauss(16, 2));
+  const front = (sim) => { let f = -1; for (let i = 0; i < N / 2 + 40; i++) if (sim.u[i] - sim.rest.v > 1) f = i; return f * dx; };
+  runTo(one, 2); const x2 = front(one);
+  runTo(one, 3); const x3 = front(one);
+  runTo(one, 4); const x4 = front(one);
+  a.ok(x3 - x2 > 1, `the pulse travels (${(x3 - x2).toFixed(2)} st in 1 s)`);
+  a.near(x4 - x3, x3 - x2, 3 * dx, 'at a steady speed');
+  // two pushes on a ring: every pulse meets one coming the other way → nothing is left / 고리 위의 두 자극: 모든 펄스가 마주 오는 것과 만남
+  const two = mk(Float64Array.from(gauss(16, 2), (v, i) => v + gauss(48, 2)[i]));
+  runTo(two, 2);
+  a.ok(live(two) > 0, 'pulses are under way');
+  runTo(two, 30);
+  a.equal(live(two), 0, 'after they met: silence (they do not pass through each other)');
+  let dev = 0;
+  for (let i = 0; i < N; i++) dev = Math.max(dev, Math.abs(two.u[i] - two.rest.v));
+  a.ok(dev < 0.05, `the medium is back at rest (max ${dev.toFixed(4)})`);
+  const pre = bakeWave(sanitizeWaveParams({ ...createWavePreset('excitable'), length: 4 }));
+  a.ok(pre.U.every(Number.isFinite) && pre.uMax > 1, 'preset bakes and fires');
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: FPUT — energy leaves the first mode and comes back; ideal springs keep it there; total energy conserved', (a) => {
+  const shape = (x) => Math.sin(Math.PI * x);
+  const sim = createFputSim({ alpha: 0.25, shape });
+  const e0 = sim.energy();
+  const E = sim.modeEnergies();
+  const tot0 = E.reduce((s, x) => s + x, 0);
+  a.near(E[0] / tot0, 1, 1e-6, 'all the energy starts in mode 1');
+  let low = 1;
+  let lowAt = 0;
+  let back = 0;
+  let backAt = 0;
+  for (let k = 1; k <= 130; k++) { // steps of 100 time units up to 13 000 / 100 단위씩 13 000까지
+    sim.advance(100);
+    const share = sim.modeEnergies(E)[0] / tot0;
+    if (share < low) { low = share; lowAt = sim.t; }
+    if (sim.t > lowAt + 1500 && share > back) { back = share; backAt = sim.t; }
+  }
+  a.ok(low < 0.35, `mode 1 drops to ${(100 * low).toFixed(0)} % of the energy (t ≈ ${lowAt.toFixed(0)})`);
+  a.ok(back > 0.9, `and returns to ${(100 * back).toFixed(0)} % (t ≈ ${backAt.toFixed(0)})`);
+  a.near(sim.energy(), e0, 2e-4 * e0, 'total energy conserved over 13 000 time units');
+  const ideal = createFputSim({ alpha: 0, shape });
+  ideal.advance(5000);
+  a.near(ideal.modeEnergies(E)[0] / tot0, 1, 1e-3, 'α = 0: nothing leaves mode 1');
+  a.equal(FPUT_MODES, 16, 'sixteen modes are shown');
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: traffic — free flow when sparse, jams when dense, cars are never lost, same seed = same road', (a) => {
+  const mean = (density, brake, seed = 3) => {
+    const sim = createTrafficSim({ N: 400, density, brake, seed });
+    for (let k = 0; k < 400; k++) sim.step();
+    let s = 0;
+    for (let k = 0; k < 400; k++) { sim.step(); s += sim.meanSpeed; }
+    let n = 0;
+    for (const v of sim.occupancy()) n += v;
+    return { v: s / 400, cars: n, count: sim.count, pos: Array.from(sim.positions) };
+  };
+  const sparse = mean(0.05, 0.25);
+  const dense = mean(0.4, 0.25);
+  a.near(sparse.v, TRAFFIC_VMAX - 0.25, 0.1, `sparse: everyone near top speed (${sparse.v.toFixed(2)})`);
+  a.ok(dense.v < 1.5, `dense: stop and go (${dense.v.toFixed(2)})`);
+  a.equal(sparse.cars, sparse.count, 'no car lost, no two in one cell (sparse)');
+  a.equal(dense.cars, dense.count, 'no car lost, no two in one cell (dense)');
+  a.equal(mean(0.3, 0.3, 7).pos.join(), mean(0.3, 0.3, 7).pos.join(), 'deterministic for a seed');
+  a.near(mean(0.3, 0).v, TRAFFIC_VMAX > 2 ? (1 - 0.3) / 0.3 : 0, 0.05, 'perfect drivers at density 0.3: speed = free space per car');
+  const pre = bakeWave(sanitizeWaveParams({ ...createWavePreset('trafficJam'), length: 4 }));
+  a.ok(pre.U.every(Number.isFinite) && pre.uMax > 0.5, 'preset bakes');
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: KdV — a soliton keeps its height and travels at aA/3; mass conserved', (a) => {
+  const N = 256;
+  const L = 40;
+  const dx = L / N;
+  const nl = { adv: 6, disp: 1 };
+  const A = 2;
+  const kap = Math.sqrt((nl.adv * A) / (12 * nl.disp));
+  const u0 = Float64Array.from({ length: N }, (_, i) => A / Math.cosh(kap * (i * dx - 10)) ** 2);
+  const sim = createKdvSim({ N, dx, adv: nl.adv, disp: nl.disp, u0, dtReq: 0.01 });
+  const m0 = sim.mass();
+  const T = 3;
+  for (let k = 0; k < Math.round(T / sim.dt); k++) sim.step();
+  let peak = 0;
+  let at = 0;
+  for (let i = 0; i < N; i++) if (sim.u[i] > peak) { peak = sim.u[i]; at = i; }
+  a.near(peak, A, 0.06, `height kept (${peak.toFixed(3)})`);
+  a.near(at * dx, 10 + kdvSoliton(nl, A).speed * T, 2 * dx, `moved ${(at * dx - 10).toFixed(2)} st (aA/3·T = ${(kdvSoliton(nl, A).speed * T).toFixed(2)})`);
+  a.near(sim.mass(), m0, 1e-6 * Math.abs(m0) + 1e-9, 'mass conserved');
+  a.near(kdvSoliton(nl, A).width, 1 / kap, 1e-9, 'width = 1/κ');
+}, { group: 'studio' });
+
+registerSelfCheck('Wave: Burgers — a sine steepens into a shock, never overshoots, mass conserved', (a) => {
+  const N = 256;
+  const L = 2 * Math.PI;
+  const dx = L / N;
+  const u0 = Float64Array.from({ length: N }, (_, i) => Math.sin(i * dx));
+  const sim = createBurgersSim({ N, dx, adv: 1, nu: 0.01, boundary: 'periodic', u0, dtReq: 0.01 });
+  const slope = () => { let s = 0; for (let i = 0; i < N; i++) s = Math.max(s, Math.abs(sim.u[(i + 1) % N] - sim.u[i]) / dx); return s; };
+  const s0 = slope();
+  const m0 = sim.mass();
+  for (let k = 0; k < Math.round(1.5 / sim.dt); k++) sim.step(); // the shock forms at t = 1 / 충격파는 t = 1에 생김
+  let hi = 0;
+  for (let i = 0; i < N; i++) hi = Math.max(hi, Math.abs(sim.u[i]));
+  a.ok(slope() > 8 * s0, `front steepened ${(slope() / s0).toFixed(1)}×`);
+  a.ok(hi <= 1 + 1e-9, `no overshoot (max |u| = ${hi.toFixed(4)})`);
+  a.near(sim.mass(), m0, 1e-9, 'mass conserved');
+  const shock = bakeWave(sanitizeWaveParams({ ...createWavePreset('shock'), length: 4 }));
+  const sol = bakeWave(sanitizeWaveParams({ ...createWavePreset('solitons'), length: 4 }));
+  a.ok(shock.finite !== false && sol.finite !== false && shock.U.every(Number.isFinite) && sol.U.every(Number.isFinite), 'both presets bake finite');
 }, { group: 'studio' });
 
 registerSelfCheck('Wave: diffusion — Stokes layer decays as e^(−y/δ); Poiseuille start-up → parabola G·y(L−y)/2ν', (a) => {

@@ -15,10 +15,67 @@
  */
 
 import { clamp, roundTo, uid } from '../../core/math-utils.js';
+import { rotationMatrix } from '../../core/view-rotation.js';
 import { buildSpline, effectiveHandles, insertSplineNode, splineTangents, SPLINE_MAX_NODES } from '../../modules/spline3d.js';
 
 export const VIEW_PLANES = Object.freeze({ top: ['x', 'y'], front: ['x', 'z'], side: ['y', 'z'] });
 export const VIEW_IDS = Object.freeze(['top', 'front', 'side', 'persp']);
+
+/**
+ * Size of one view: view3d.vz[id] multiplies that view's scale (1 = the shared span; 2 = twice as large).
+ * view3d.vsel[id] = the view's checkbox: the toolbar's − / + / Fit All act on the checked views.
+ * 뷰별 크기: vz[id] = 그 뷰의 배율 (1 = 공용 span). vsel[id] = 체크박스 — 툴바의 − / + / 맞춤은 체크한 뷰에만 적용.
+ */
+export const VIEW_ZOOM = Object.freeze({ min: 0.05, max: 40 });
+export const viewZoomOf = (doc, id) => { const v = Number(doc?.view3d?.vz?.[id]); return Number.isFinite(v) && v > 0 ? clamp(v, VIEW_ZOOM.min, VIEW_ZOOM.max) : 1; };
+export const viewChecked = (doc, id) => doc?.view3d?.vsel?.[id] !== false;
+/**
+ * Zoom by factor f (> 1 = out) — the toolbar's − / + and the mouse wheel over any view. Quad layout: the checked
+ * views (all four checked = the shared span); one view: the shared span. Mutates a document draft; false when
+ * no view is checked. / 배율 f로 확대·축소 (툴바 − / + 와 휠): quad에서는 체크한 뷰만 (모두 체크 = 공용 폭)
+ */
+export function zoomCheckedViews(d, f) {
+  const ids = d.view3d?.layout === 'quad' ? VIEW_IDS.filter((id) => viewChecked(d, id)) : VIEW_IDS;
+  if (!ids.length) return false;
+  if (ids.length === VIEW_IDS.length) { d.view.span = roundTo(clamp(d.view.span * f, 10, 3000), 2); return true; }
+  for (const id of ids) setViewZoom(d, id, viewZoomOf(d, id) / f);
+  return true;
+}
+
+/** Metres across a view's canvas width. / 그 뷰의 가로 폭(미터) */
+export const viewSpanOf = (doc, id) => doc.view.span / viewZoomOf(doc, id);
+/**
+ * A view's own centre: view3d.vo[id] = [da, db] metres added to the shared centre along the view's two axes
+ * (top x / y, front x / z, side y / z). Views are linked — one centre, one span, as before — only while every
+ * view is checked (or in the single-view layout); otherwise a drag pans the dragged view alone.
+ * 뷰 자체 중심: vo[id] = 공용 중심에 더하는 [da, db] (m). 모든 뷰를 체크했을 때만 연동(공용 중심·폭), 아니면 끈 뷰만 이동.
+ */
+export const viewOffsetOf = (doc, id) => { const o = doc?.view3d?.vo?.[id]; return [Number(o?.[0]) || 0, Number(o?.[1]) || 0]; };
+export const viewsLinked = (doc) => doc?.view3d?.layout !== 'quad' || VIEW_IDS.every((id) => viewChecked(doc, id));
+/** Set a view's own centre offset on a document draft. / 뷰 자체 중심 설정 */
+export function setViewOffset(d, id, da, db) {
+  d.view3d.vo = { ...(d.view3d.vo || {}), [id]: [R(da), R(db)] };
+}
+/**
+ * The perspective view's own centre: view3d.vo.persp = [dx, dy, dz] metres added to the point it looks at
+ * (axis scroll sliders, ui/view-scroll.js). / 원근 뷰 자체 중심: 바라보는 점에 더하는 [dx, dy, dz] (축 스크롤 슬라이더)
+ */
+export const perspOffsetOf = (doc) => { const o = doc?.view3d?.vo?.persp; return [0, 1, 2].map((i) => Number(o?.[i]) || 0); };
+export function setPerspOffset(d, o) {
+  d.view3d.vo = { ...(d.view3d.vo || {}), persp: [0, 1, 2].map((i) => R(Number(o?.[i]) || 0)) };
+}
+/** Set a view's own size on a document draft. / 뷰 자체 크기 설정 */
+export function setViewZoom(d, id, z) {
+  d.view3d.vz = { ...(d.view3d.vz || {}), [id]: roundTo(clamp(z, VIEW_ZOOM.min, VIEW_ZOOM.max), 4) };
+}
+/** The top view's { cx, cy, span } with its own centre and size. / 상단 뷰의 보기 (자체 중심·크기 적용) */
+export const topViewOf = (doc) => { const [ox, oy] = viewOffsetOf(doc, 'top'); return { ...doc.view, cx: doc.view.cx + ox, cy: doc.view.cy + oy, span: viewSpanOf(doc, 'top') }; };
+/** Centre of an orthographic view: the shared centre plus the view's own offset. / 정사영 뷰의 중심 */
+export function orthoCentre(doc, plane, shared) {
+  const [a, b] = VIEW_PLANES[plane] || VIEW_PLANES.top;
+  const [oa, ob] = viewOffsetOf(doc, plane);
+  return { ...shared, [a]: shared[a] + oa, [b]: shared[b] + ob };
+}
 const AX = { x: 0, y: 1, z: 2 };
 const R = (v) => roundTo(v, 2);
 
@@ -40,18 +97,31 @@ export function orthoView(plane, w, h, centre, span) {
 /**
  * Perspective view from an orbit camera (azimuth / elevation in degrees around `centre`).
  * project(p) → { x, y, depth } (depth grows away from the camera). / 궤도 카메라 원근 투영
+ * `rot` (degrees { x, y, z }, core/view-rotation.js) turns the scene about `centre` before the camera looks at it.
+ * rot: 카메라 앞에서 장면을 centre 중심으로 회전 (시점 회전).
+ * `lock` { m, pivot } (listener lock): before that the scene is turned about `pivot` by the 3×3 matrix m (rows).
+ * lock: 그보다 먼저 pivot(청취자) 중심으로 m 회전 (청취자 고정).
  */
-export function perspView(w, h, centre, span, cam = {}) {
+export function perspView(w, h, centre, span, cam = {}, rot = null, scale = 1, lock = null) {
   const az = (Number(cam.az) || 0) * Math.PI / 180;
   const elv = clamp(Number(cam.el) || 0, -89, 89) * Math.PI / 180;
   const zoom = clamp(Number(cam.dist) || 1, 0.2, 8);
-  const k = (w / Math.max(1, span)) / zoom;
+  const k = ((w / Math.max(1, span)) / zoom) * scale; // scale = the view's own size (screen only, the perspective stays) / 뷰 자체 배율 (화면 크기만)
   const eye = 2.2 * span * zoom; // camera distance in metres / 카메라 거리
   const ca = Math.cos(az), sa = Math.sin(az), ce = Math.cos(elv), se = Math.sin(elv);
+  const M = rot ? rotationMatrix(rot) : null;
+  const Lm = lock?.m || null;
+  const pv = lock?.pivot || centre;
   const project = (p) => {
-    const x = p.x - centre.x;
-    const y = p.y - centre.y;
-    const z = (p.z || 0) - centre.z;
+    let x = p.x;
+    let y = p.y;
+    let z = p.z || 0;
+    if (Lm) {
+      const dx = x - pv.x, dy = y - pv.y, dz = z - pv.z;
+      x = pv.x + Lm[0] * dx + Lm[1] * dy + Lm[2] * dz; y = pv.y + Lm[3] * dx + Lm[4] * dy + Lm[5] * dz; z = pv.z + Lm[6] * dx + Lm[7] * dy + Lm[8] * dz;
+    }
+    x -= centre.x; y -= centre.y; z -= centre.z;
+    if (M) { const x0 = x, y0 = y; x = M[0] * x0 + M[1] * y0 + M[2] * z; y = M[3] * x0 + M[4] * y0 + M[5] * z; z = M[6] * x0 + M[7] * y0 + M[8] * z; }
     // yaw around z, then tilt: right = (ca, −sa, 0), forward (into the screen) = (sa·ce, ca·ce, −se), up = (sa·se, ca·se, ce)
     const rx = x * ca - y * sa;
     const fy = x * sa + y * ca;

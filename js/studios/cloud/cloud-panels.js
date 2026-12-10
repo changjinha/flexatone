@@ -15,18 +15,22 @@ import { clamp, roundTo } from '../../core/math-utils.js';
 import { t, getLang } from '../../core/i18n.js';
 import { endHistoryGesture } from '../../core/state.js';
 import { PARAM_SCHEMAS, schemaVisible, getEngineLabel, captureCurveToCustomPoints } from '../../modules/curve-engine.js';
+import { createCurveSlot } from '../../ui/curve-slot.js';
 import { StudioRegistry } from '../registry.js';
 import { el, num, setToggle } from '../../ui/panels.js';
-import { createStudioControls, STUDIO_BTN as BTN } from '../../ui/studio-controls.js';
+import { createStudioControls, STUDIO_BTN as BTN, lvl } from '../../ui/studio-controls.js';
+import { setModuleActive } from '../../ui/rack-layout.js';
 import { createLocateButtons } from '../../ui/locate-tool.js';
 import { createTrajectoryImportButton } from '../../ui/trajectory-ui.js';
 import { createStudioTremoloRack } from '../../ui/studio-tremolo.js';
+import { createLegatoRack } from '../../ui/legato-rack.js'; // Legato Join toolbox (① Generate) / 레가토 연결 툴박스
 import { createZoomBar, zoomViewPitch, zoomViewTime } from '../../ui/view-nav.js';
 import { createTimbreEditor } from '../../ui/timbre-editor.js';
 import { HELP_DB } from '../../ui/option-inspector.js';
 import {
-  CLOUD_DISTS, DUR_DISTS, ENVELOPES, GLIDE_MODES, PITCH_COMPS, SIEVE_OPS, SIEVE_GRIDS, CURVE_ENGINES, CURVE_KEYS, CURVE_RANGES,
+  CLOUD_DISTS, DUR_DISTS, ENVELOPES, GLIDE_MODES, PITCH_COMPS, SIEVE_OPS, SIEVE_GRIDS, CURVE_ENGINES, CURVE_KEYS, CURVE_RANGES, THIRD_MODES, THIRD_DISTS,
   MAX_EVENTS_LIMIT, MAX_POLY_LIMIT, MAX_LENGTH_SEC, getCurve, getBakeCount,
+  EXTRA_CURVES, MASK_KEYS, isShapeKey, storedCurve, curveMoves, dropCurve,
 } from './cloud-engine.js';
 import { CLOUD_ID, CLOUD_PRESETS, getCloudParams as getCloudDoc, editCloud as editCloudDoc, getCloudEvents as getCloudEventsOf, applyCloudPreset, getLastVoiceReport } from '../cloud-studio.js';
 import { MAX_MODULES, MODULE_COLORS, MODULE_LAYOUTS, MODULE_OWN_KEYS, moduleView, moduleBand, moduleAudible, addModuleTo } from './cloud-modules.js';
@@ -36,6 +40,7 @@ import { midiToNoteName } from '../../core/units.js';
 import { I18N } from '../../core/i18n.js';
 import { CLOUD_HELP } from './cloud-i18n.js';
 import { createCloudCanvases } from './cloud-canvases.js';
+import { CLOUD_WHOLE_FORMULA, cloudFormulaSections, cloudFormulaText } from './cloud-formula.js';
 import { exportCloudJson, exportCloudWav, syncCloudLive, isCloudPlaying, getCloudAudioStats, getCloudRenderState, onCloudRenderProgress } from './cloud-audio.js';
 
 // Multi-module strings and help (the same model as the Risset region modules) / 다중 모듈 문자열·도움말
@@ -205,6 +210,43 @@ export function mountCloudWorkspace(root, hooks) {
   const sl = (labelKey, help, p, opts) => { const a = path(p); return slider(labelKey, help, a.get, a.set, opts); };
   const intSl = (labelKey, help, p, opts) => { const a = path(p); return slider(labelKey, help, a.get, (v, ck) => a.set(Math.round(v), ck), opts); };
   const setView = (fn) => editCloud((d) => fn(d.view), { history: false });
+  /** Show a curve in the curve editor (and bring the editor into view). / 곡선 편집기에서 이 곡선을 엶 */
+  const openCurve = (k) => {
+    setView((vw) => { vw.curveTab = k; });
+    // after the editor has been rebuilt for this curve: switch its toolbox on, unfold it, bring it into view
+    // 편집기가 이 곡선으로 다시 만들어진 뒤: 툴박스를 켜고, 펼치고, 보이게
+    setTimeout(() => { const rack = document.querySelector('[data-rack="cloud-curves"]'); if (rack) setModuleActive(rack, true); }, 80);
+  };
+  /** A control with a ∿ button beside it: the number can follow a time curve. / 옆에 ∿ 버튼: 숫자가 시간 곡선을 따를 수 있음 */
+  const curvable = (node, k) => {
+    const base = 'shrink-0 px-1.5 py-0.5 rounded border text-[11px] font-mono leading-none';
+    const b = el('button', { class: base, text: '∿', title: t('cloud.toCurve'), dataset: { help: 'cloud.curveNum' }, on: { click: () => openCurve(k) } });
+    syncers.push(() => {
+      const on = curveMoves(getCloudParams(), k);
+      b.className = `${base} ${on ? 'bg-sky-600 border-sky-400 text-white' : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-100'}`;
+      b.title = on ? t('cloud.toCurveOn') : t('cloud.toCurve');
+      node.style.opacity = on ? '0.5' : ''; // the curve decides, not this number / 숫자가 아니라 곡선이 정함
+    });
+    return el('div', { class: 'flex items-end gap-1 min-w-0' }, [el('div', { class: 'flex-1 min-w-0' }, [node]), b]);
+  };
+  /** Slider of a number that may have a time curve; moving it makes the curve flat at that value. / 시간 곡선이 될 수 있는 숫자의 슬라이더 */
+  const numSl = (labelKey, help, k, opts) => {
+    const [h, f] = EXTRA_CURVES[k].at;
+    return curvable(slider(labelKey, help, () => num(getCloudParams()[h][f]), (v, ck) => editCloud((d) => {
+      d[h][f] = v;
+      const c = storedCurve(d, k);
+      if (c) { c.lo = v; c.hi = v; }
+    }, { coalesceKey: ck }), opts), k);
+  };
+  const editBtn = (labelKey, k, help) => el('button', { class: BTN, text: `✎ ${t(labelKey)}`, dataset: { help }, on: { click: () => openCurve(k) } });
+  /** The curves beyond the six: what the current settings make available. / 여섯 개 밖의 곡선: 지금 설정에서 쓸 수 있는 것 */
+  const moreCurveGroups = (p) => {
+    const d = p.pitch.dist;
+    const nums = ['timeShape', 'burstAmount', 'plasmaAmount', d === 'levy' && 'levyAlpha', d === 'brownian' && 'brownStep', d === 'markov' && 'markovStep', d === 'markov' && 'markovStay', d === 'ou' && 'ouPull', d === 'ou' && 'ouStep',
+      p.glide.mode === 'slope' && 'slopeMean', p.glide.mode === 'slope' && 'slopeSpread', 'upBias', p.duration.dist !== 'uniform' && 'durMean', 'gainBase', 'gainSpread'].filter(Boolean);
+    const shapes = [d === 'custom' && 'pdf', d === 'custom' && p.pitch.pdfMorph && 'pdfEnd', p.glide.shapeOn && 'grain', p.gain.envelope === 'curve' && 'env'].filter(Boolean);
+    return [['cloud.curveGroup.mask', p.pitch.mask.enabled ? [...MASK_KEYS] : []], ['cloud.curveGroup.num', nums], ['cloud.curveGroup.shape', shapes]];
+  };
 
   // ------------------------------------------------------------------ header
   function buildHeader() {
@@ -326,18 +368,30 @@ export function mountCloudWorkspace(root, hooks) {
     const getC = () => getCurve(getCloudParams(), tab);
     const editC = (fn, ck = null) => editCloud((d) => fn(getCurve(d, tab), d), { coalesceKey: ck });
     const tabs = seg('cloud.strip', CURVE_KEYS.map((k) => [k, `cloud.curve.${k}`]), () => getCloudParams().view.curveTab, (k) => setView((vw) => { vw.curveTab = k; }), 'sky');
-    const engineSel = select('cloud.curveEngine', CURVE_ENGINES.map((id) => [id, id === 'custom' ? t('cloud.curve.customLinear') : getEngineLabel(id)]), () => getC().engine, (val) => editC((c) => { c.engine = val; }));
-    const parts = [];
-    for (const s of PARAM_SCHEMAS[curve.engine] || []) {
-      if (!schemaVisible(s, curve)) continue;
-      if (s.type === 'range') {
-        parts.push(slider(s.labelKey, `engine.${curve.engine}`, () => num(getC()[s.key], s.default), (val, ck) => editC((c) => { c[s.key] = s.integer ? Math.round(val) : val; }, ck), { min: s.softMin, max: s.softMax, step: s.step, accent: 'accent-sky' }));
-      } else if (s.type === 'toggle') {
-        parts.push(toggle(s.labelKey, `engine.${curve.engine}`, () => !!(getC()[s.key] ?? s.default), () => { editC((c) => { c[s.key] = !(c[s.key] ?? s.default); }); commit(); }));
-      } else if (s.type === 'select') {
-        parts.push(labelled(s.labelKey, select(`engine.${curve.engine}`, s.options.map((o) => [o.value, t(o.labelKey)]), () => getC()[s.key] ?? s.default, (val) => editC((c) => { c[s.key] = val; })), `engine.${curve.engine}`));
-      }
-    }
+    // the other curves: tendency mask, numbers turned into curves, shapes / 그 밖의 곡선: 경향 마스크, 곡선이 된 숫자, 모양
+    const groups = moreCurveGroups(params);
+    if (!CURVE_KEYS.includes(tab) && !groups.some(([, ks]) => ks.includes(tab))) groups.push(['cloud.curveGroup.other', [tab]]);
+    const moreOpts = [];
+    const more = el('select', { class: 'bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-[11px] max-w-[14rem]', dataset: { help: 'cloud.curveMore' }, on: { change: (e) => { if (e.target.value) setView((vw) => { vw.curveTab = e.target.value; }); } } }, [
+      el('option', { value: '', text: t('cloud.curve.more') }),
+      ...groups.filter(([, ks]) => ks.length).map(([g, ks]) => el('optgroup', { label: t(g) }, ks.map((k) => { const o = el('option', { value: k, text: t(`cloud.curve.${k}`) }); moreOpts.push([k, o]); return o; }))),
+    ]);
+    syncers.push(() => {
+      const p = getCloudParams();
+      for (const [k, o] of moreOpts) o.textContent = `${t(`cloud.curve.${k}`)}${EXTRA_CURVES[k] && curveMoves(p, k) ? ' ∿' : ''}`;
+      const now = p.view.curveTab;
+      more.value = CURVE_KEYS.includes(now) ? '' : now;
+      more.classList.toggle('border-sky-500', !CURVE_KEYS.includes(now));
+    });
+    const shapeTab = isShapeKey(tab);
+    const numTab = !!EXTRA_CURVES[tab];
+    const rangeHelp = numTab ? 'cloud.curveNum' : MASK_KEYS.includes(tab) ? 'cloud.mask' : `cloud.curve.${tab}`;
+    // function list, parameters, line picker and operators: the shared curve slot / 공용 곡선 슬롯
+    const slotBox = createCurveSlot({
+      slot: 'cloud.curve', key: `cloud:curve:${tab}`, help: 'cloud.curveEngine', accent: 'accent-sky', commit, push: (fn) => syncers.push(fn),
+      get: () => getC() || null,
+      edit: (fn, ck) => editC((c) => { fn(c); }, ck),
+    });
     const toCustom = () => {
       editC((c) => {
         const pts = captureCurveToCustomPoints(c, { tolerance: 0.003, maxAnchors: 24, includeTransforms: true });
@@ -345,27 +399,31 @@ export function mountCloudWorkspace(root, hooks) {
       });
       commit();
     };
-    return el('section', { class: SECTION }, [
+    return el('section', { class: SECTION, dataset: { rack: 'cloud-curves' } }, [
       el('div', { class: 'flex flex-wrap items-center gap-2' }, [
         H3('cloud.curvesTitle', 'text-sky-300', 'cloud.strip'),
         tabs,
-        el('span', { class: 'text-[11px] font-mono text-slate-400', dataset: { help: 'cloud.strip' } }, [`${t('cloud.curve.now')} `, hud.curveVal]),
-      ]),
+        more,
+        shapeTab ? null : el('span', { class: 'text-[11px] font-mono text-slate-400', dataset: { help: 'cloud.strip' } }, [`${t('cloud.curve.now')} `, hud.curveVal]),
+      ].filter(Boolean)),
+      CURVE_KEYS.includes(tab) ? null : el('div', { class: 'text-[11px] text-sky-200', text: `${t(`cloud.curve.${tab}`)} — ${t(shapeTab ? `cloud.shapeHint.${tab}` : numTab ? 'cloud.numHint' : 'cloud.maskHint')}` }),
       strip,
       el('span', { class: 'text-[11px] text-slate-500', text: curve.engine === 'custom' ? t('cloud.stripHint') : t('cloud.stripHintEngine') }),
       el('div', { class: 'grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-1.5' }, [
-        labelled('cloud.curve.engine', engineSel, 'cloud.curveEngine'),
+        slotBox,
         el('div', { class: 'flex flex-wrap gap-1 justify-end' }, [
-          toggle('cloud.curve.reverse', 'cloud.curveEngine', () => !!getC().reverse, () => { editC((c) => { c.reverse = !c.reverse; }); commit(); }),
-          toggle('cloud.curve.inverse', 'cloud.curveEngine', () => !!getC().inverse, () => { editC((c) => { c.inverse = !c.inverse; }); commit(); }),
+          lvl(2, toggle('cloud.curve.reverse', 'cloud.curveEngine', () => !!getC().reverse, () => { editC((c) => { c.reverse = !c.reverse; }); commit(); })),
+          lvl(2, toggle('cloud.curve.inverse', 'cloud.curveEngine', () => !!getC().inverse, () => { editC((c) => { c.inverse = !c.inverse; }); commit(); })),
           curve.engine !== 'custom' ? el('button', { class: BTN, text: t('cloud.curve.toCustom'), dataset: { help: 'cloud.curveEngine' }, on: { click: toCustom } }) : null,
-          el('button', { class: BTN, text: t('cloud.curve.flat'), dataset: { help: 'cloud.curveRange' }, on: { click: () => { editC((c) => { c.hi = c.lo; }); commit(); } } }),
-        ]),
-        slider('cloud.curve.lo', `cloud.curve.${tab}`, () => num(getC().lo), (v, ck) => editC((c) => { c.lo = v; }, ck), { min: r.min, max: r.max, step: r.step, unit: r.unit }),
-        slider('cloud.curve.hi', `cloud.curve.${tab}`, () => num(getC().hi), (v, ck) => editC((c) => { c.hi = v; }, ck), { min: r.min, max: r.max, step: r.step, unit: r.unit }),
-        ...parts,
-      ]),
-    ]);
+          shapeTab ? null : el('button', { class: BTN, text: t('cloud.curve.flat'), dataset: { help: 'cloud.curveRange' }, on: { click: () => { editC((c) => { c.hi = c.lo; }); commit(); } } }),
+          // a number that became a curve can go back to being a number / 곡선이 된 숫자는 다시 숫자로
+          numTab ? el('button', { class: BTN, text: t('cloud.curve.toNumber'), dataset: { help: 'cloud.curveNum' }, on: { click: () => { editCloud((d) => dropCurve(d, tab)); commit(); } } }) : null,
+        ].filter(Boolean)),
+        // a shape is read as drawn (0 … 1): no range / 모양은 그린 그대로 읽음: 범위 없음
+        shapeTab ? null : slider('cloud.curve.lo', rangeHelp, () => num(getC().lo), (v, ck) => editC((c) => { c.lo = v; }, ck), { min: r.min, max: r.max, step: r.step, unit: r.unit }),
+        shapeTab ? null : slider('cloud.curve.hi', rangeHelp, () => num(getC().hi), (v, ck) => editC((c) => { c.hi = v; }, ck), { min: r.min, max: r.max, step: r.step, unit: r.unit }),
+      ].filter(Boolean)),
+    ].filter(Boolean));
   }
 
   function fitCloud() {
@@ -518,7 +576,7 @@ export function mountCloudWorkspace(root, hooks) {
     const tabs = el('div', { class: 'flex flex-wrap items-center gap-1' }, [
       ...d0.modules.map((_, i) => {
         const b = el('button', { class: 'px-2 py-0.5 rounded text-[11px] font-mono font-semibold border transition', text: `M${i + 1}`, on: { click: () => selectModule(i) } });
-        syncers.push(() => { const d = getCloudDoc(); const on = d.activeModule === i; b.style.borderColor = modColor(i); b.style.background = on ? modColor(i) : 'transparent'; b.style.color = on ? '#020617' : modColor(i); b.style.opacity = d.modules[i]?.enabled ? '1' : '0.45'; });
+        syncers.push(() => { const d = getCloudDoc(); const on = d.activeModule === i; b.style.borderColor = modColor(i); b.style.background = on ? modColor(i) : 'transparent'; b.style.color = on ? '#0b0d11' : modColor(i); b.style.opacity = d.modules[i]?.enabled ? '1' : '0.45'; });
         return b;
       }),
       d0.modules.length < MAX_MODULES ? el('button', { class: BTN, text: t('cloud.mod.add'), dataset: { help: 'cloud.modules' }, on: { click: addModule } }) : null,
@@ -565,7 +623,7 @@ export function mountCloudWorkspace(root, hooks) {
       syncers.push(() => { const d = getCloudDoc(); const mod = G(); if (!mod) return; const { b0, b1 } = moduleBand(d, mod); info.textContent = `${midiToNoteName(Math.round(b0))}–${midiToNoteName(Math.round(b1))} · ${t(`cloud.mod.layout.${mod.layout}`)}`; });
       const row = el('div', { class: 'flex items-center gap-1.5 rounded-lg px-1.5 py-1 border cursor-pointer', dataset: { help: 'cloud.modGrapher' }, on: { click: () => selectModule(i) } }, [
         on,
-        el('span', { class: 'px-1.5 rounded font-mono text-[11px] font-bold', style: `background:${modColor(i)};color:#020617`, text: `M${i + 1}` }),
+        el('span', { class: 'px-1.5 rounded font-mono text-[11px] font-bold', style: `background:${modColor(i)};color:#0b0d11`, text: `M${i + 1}` }),
         info,
         voiceGainControl({ get: () => G()?.gain ?? 1, set: (val, ck) => editCloudDoc((d) => { const mod = d.modules[i]; if (mod) mod.gain = val; }, { coalesceKey: `${ck}:${mod0.id}` }), commit, push: (fn) => syncers.push(fn), def: 1, max: 2 }),
         sm('solo', 'S', 'bg-amber-500 text-slate-950 border-amber-400', 'cloud.mod.solo'),
@@ -598,7 +656,7 @@ export function mountCloudWorkspace(root, hooks) {
     if (!scoped()) return null;
     const d = getCloudDoc();
     const i = d.activeModule;
-    return el('div', { class: 'rounded-xl border px-3 py-2 text-[11px] flex flex-wrap items-center gap-2', style: `border-color:${modColor(i)};background:rgba(2,6,23,.9)`, dataset: { help: 'cloud.modules' } }, [
+    return el('div', { class: 'rounded-xl border px-3 py-2 text-[11px] flex flex-wrap items-center gap-2', style: `border-color:${modColor(i)};background:rgba(11,13,17,.9)`, dataset: { help: 'cloud.modules' } }, [
       el('span', { class: 'font-mono font-bold', style: `color:${modColor(i)}`, text: `M${i + 1}` }),
       el('span', { class: 'text-slate-200', text: t('cloud.mod.banner') }),
       el('span', { class: 'text-slate-500', text: t('cloud.mod.shared') }),
@@ -607,21 +665,97 @@ export function mountCloudWorkspace(root, hooks) {
   }
 
   // ------------------------------------------------------------------ racks
+  /**
+   * Function: the cloud written out as functions (cloud-formula.js), the pitch law first — general form and the form
+   * with the current values (blue). Rewritten on every render, so it follows the sliders.
+   * 함수: 구름을 함수로 적은 칸 (음고 법칙부터) — 일반식과 지금 값을 넣은 식 (파란색). 렌더마다 다시 써서 슬라이더를 따라감.
+   */
+  function buildFunctionRack() {
+    const GEN = 'block font-mono text-[11px] leading-snug text-slate-300 whitespace-pre-wrap break-words';
+    const FIN = 'block font-mono text-[11px] leading-snug text-sky-200 whitespace-pre-wrap break-words';
+    const body = el('div', { class: 'flex flex-col gap-1.5 min-w-0 max-h-[24rem] overflow-y-auto pr-1' });
+    let last = null;
+    syncers.push(() => {
+      const p = getCloudParams();
+      const secs = cloudFormulaSections(p);
+      const sig = `${getLang()}\n${secs.map((s) => `${s.title}\n${s.general.join('\n')}\n${s.final.join('\n')}`).join('\n\n')}`;
+      if (sig === last) return;
+      last = sig;
+      const keep = body.scrollTop;
+      body.replaceChildren(
+        el('div', { class: 'rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 min-w-0' }, [
+          el('span', { class: 'text-[9px] uppercase tracking-wider text-slate-400', text: t('cloud.fx.whole') }),
+          el('code', { class: GEN.replace('text-slate-300', 'text-amber-200'), text: CLOUD_WHOLE_FORMULA.join('\n') }),
+        ]),
+        ...secs.map((s) => el('div', { class: 'rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1.5 min-w-0 flex flex-col gap-0.5', dataset: { fx: s.id } }, [
+          el('span', { class: 'text-[9px] uppercase tracking-wider text-slate-400', text: s.group ? `${t(s.group)} · ${t(s.title)}` : t(s.title) }),
+          el('code', { class: GEN, text: s.general.join('\n') }),
+          el('code', { class: FIN, text: s.final.join('\n'), dataset: { finalFormula: '1' } }),
+        ])),
+      );
+      body.scrollTop = keep;
+    });
+    const copy = el('button', { class: BTN, text: t('cloud.fx.copy'), dataset: { help: 'cloud.fx' }, on: { click: () => {
+      const txt = cloudFormulaText(getCloudParams());
+      Promise.resolve(navigator.clipboard?.writeText(txt)).then(() => { copy.textContent = t('cloud.fx.copied'); setTimeout(() => { copy.textContent = t('cloud.fx.copy'); }, 1200); }).catch(() => {});
+    } } });
+    return el('section', { class: SECTION, dataset: { help: 'cloud.fx', rack: 'cloud-function', toolCat: 'top' } }, [ // a read-out, shown at every view level / 읽기 전용 칸: 모든 표시 단계에서 보임
+      el('div', { class: 'flex items-center justify-between gap-2' }, [H3('cloud.fxTitle', 'text-amber-300', 'cloud.fx'), copy]),
+      body,
+      el('p', { class: 'text-[10px] text-slate-500 leading-snug', text: t('cloud.fx.legend') }),
+    ]);
+  }
+
   function buildTimeRack() {
     return el('section', { class: SECTION }, [
       H3('cloud.timeTitle', 'text-sky-300', 'cloud.length'),
       sl('cloud.length', 'cloud.length', 'length', { min: 1, max: MAX_LENGTH_SEC, step: 0.5, unit: 's' }),
+      numSl('cloud.timeShape', 'cloud.timing', 'timeShape', { min: 0.1, max: 20, step: 0.05, accent: 'accent-sky', def: 1 }),
+      ((grid) => { syncers.push(() => { const g = getCloudEvents().stats.timeGrid; grid.textContent = g > 0 ? t('cloud.timeGrid', roundTo(g * 1000, g < 0.1 ? 1 : 0)) : ''; }); return el('div', { class: 'flex flex-wrap items-center gap-2', dataset: { help: 'cloud.timeExact' } }, [
+        toggle('cloud.timeExact', 'cloud.timeExact', () => { const tm = getCloudDoc().timing; return tm.exact || tm.shape !== 1 || curveMoves(getCloudDoc(), 'timeShape'); }, () => { editCloudDoc((d) => { d.timing.exact = !d.timing.exact; }); commit(); }),
+        grid,
+      ]); })(el('span', { class: 'text-[11px] font-mono text-amber-300' })),
+      lvl(2, numSl('cloud.burstAmount', 'cloud.burst', 'burstAmount', { min: 0, max: 0.9, step: 0.01, accent: 'accent-sky' })),
+      lvl(2, sl('cloud.burstDecay', 'cloud.burst', 'burst.decay', { min: 0.005, max: 2, step: 0.005, unit: 's', accent: 'accent-sky' })),
+      lvl(2, sl('cloud.avalancheAmount', 'cloud.avalanche', 'avalanche.amount', { min: 0, max: 1, step: 0.01, accent: 'accent-sky' })),
+      lvl(2, sl('cloud.avalancheSpacing', 'cloud.avalanche', 'avalanche.spacing', { min: 0.005, max: 0.5, step: 0.005, unit: 's', accent: 'accent-sky' })),
+      lvl(2, sl('cloud.avalancheSpread', 'cloud.avalanche', 'avalanche.spread', { min: 0, max: 6, step: 0.05, unit: 'st', accent: 'accent-sky' })),
     ]);
   }
 
+  const plasmaOn = (p) => p.plasma.amount > 0 || curveMoves(p, 'plasmaAmount');
   function buildPitchRack(params) {
     const dist = params.pitch.dist;
     return el('section', { class: SECTION }, [
       H3('cloud.pitchTitle', 'text-violet-300', 'cloud.dist'),
       labelled('cloud.dist', select('cloud.dist', CLOUD_DISTS.map((d) => [d, t(`cloud.dist.${d}`)]), () => getCloudParams().pitch.dist, (val) => editCloud((d) => { d.pitch.dist = val; })), 'cloud.dist'),
-      dist === 'levy' ? sl('cloud.levyAlpha', 'cloud.levyAlpha', 'pitch.levyAlpha', { min: 1, max: 2, step: 0.01, accent: 'accent-violet' }) : null,
-      dist === 'brownian' ? sl('cloud.brownStep', 'cloud.brown', 'pitch.brownStep', { min: 0, max: 12, step: 0.05, unit: 'st', accent: 'accent-violet' }) : null,
+      dist === 'levy' ? numSl('cloud.levyAlpha', 'cloud.levyAlpha', 'levyAlpha', { min: 1, max: 2, step: 0.01, accent: 'accent-violet' }) : null,
+      dist === 'brownian' ? numSl('cloud.brownStep', 'cloud.brown', 'brownStep', { min: 0, max: 12, step: 0.05, unit: 'st', accent: 'accent-violet' }) : null,
+      dist === 'ou' ? numSl('cloud.ouPull', 'cloud.ou', 'ouPull', { min: 0, max: 1, step: 0.01, accent: 'accent-violet' }) : null,
+      dist === 'ou' ? numSl('cloud.ouStep', 'cloud.ou', 'ouStep', { min: 0, max: 12, step: 0.05, unit: 'st', accent: 'accent-violet' }) : null,
+      dist === 'pink' ? el('p', { class: 'text-[11px] text-slate-500', dataset: { help: 'cloud.pink' }, text: t('cloud.pinkNote') }) : null,
+      dist === 'custom' ? el('div', { class: 'flex flex-wrap items-center gap-1.5', dataset: { help: 'cloud.pdf' } }, [
+        editBtn('cloud.pdfEdit', 'pdf', 'cloud.pdf'),
+        toggle('cloud.pdfMorph', 'cloud.pdf', () => getCloudParams().pitch.pdfMorph, () => { editCloud((d) => { d.pitch.pdfMorph = !d.pitch.pdfMorph; }); commit(); }),
+        params.pitch.pdfMorph ? editBtn('cloud.pdfEditEnd', 'pdfEnd', 'cloud.pdf') : null,
+      ].filter(Boolean)) : null,
       dist === 'brownian' ? sl('cloud.brownDrift', 'cloud.brown', 'pitch.brownDrift', { min: -2, max: 2, step: 0.01, unit: 'st', accent: 'accent-violet' }) : null,
+      dist === 'markov' ? numSl('cloud.markovStep', 'cloud.markov', 'markovStep', { min: 0.05, max: 12, step: 0.05, unit: 'st', accent: 'accent-violet' }) : null,
+      dist === 'markov' ? numSl('cloud.markovStay', 'cloud.markov', 'markovStay', { min: 0, max: 1, step: 0.01, accent: 'accent-violet' }) : null,
+      dist === 'ising' ? sl('cloud.isingTemp', 'cloud.ising', 'pitch.isingTemp', { min: 0.1, max: 6, step: 0.05, accent: 'accent-violet' }) : null,
+      dist === 'ising' ? sl('cloud.isingTempEnd', 'cloud.ising', 'pitch.isingTempEnd', { min: 0.1, max: 6, step: 0.05, accent: 'accent-violet' }) : null,
+      dist === 'ising' ? sl('cloud.isingFill', 'cloud.ising', 'pitch.isingFill', { min: 0.05, max: 0.9, step: 0.01, accent: 'accent-violet' }) : null,
+      lvl(2, numSl('cloud.plasmaAmount', 'cloud.plasma', 'plasmaAmount', { min: 0, max: 12, step: 0.05, unit: 'st', accent: 'accent-violet' })),
+      plasmaOn(params) ? lvl(2, sl('cloud.plasmaRate', 'cloud.plasma', 'plasma.rate', { min: 0.05, max: 12, step: 0.05, unit: 'Hz', accent: 'accent-violet' })) : null,
+      plasmaOn(params) ? lvl(2, sl('cloud.plasmaDamp', 'cloud.plasma', 'plasma.damp', { min: 0.01, max: 0.95, step: 0.01, accent: 'accent-violet' })) : null,
+      // Tendency mask: two boundary lines instead of centre ± width / 경향 마스크: 중심 ± 폭 대신 두 경계선
+      el('div', { class: 'flex flex-wrap items-center gap-1.5 border-t border-slate-800 pt-2', dataset: { help: 'cloud.mask' } }, [
+        toggle('cloud.mask', 'cloud.mask', () => getCloudParams().pitch.mask.enabled, () => { editCloud((d) => { d.pitch.mask.enabled = !d.pitch.mask.enabled; }); commit(); }),
+        params.pitch.mask.enabled ? editBtn('cloud.curve.maskLo', 'maskLo', 'cloud.mask') : null,
+        params.pitch.mask.enabled ? editBtn('cloud.curve.maskHi', 'maskHi', 'cloud.mask') : null,
+      ].filter(Boolean)),
+      params.pitch.mask.enabled ? el('div', { class: 'grid grid-cols-2 gap-x-3' }, ['lo', 'hi'].map((k) => slider(`cloud.maskFlat.${k}`, 'cloud.mask', () => num(getCloudParams().pitch.mask[k].lo), (v, ck) => editCloud((d) => { d.pitch.mask[k].lo = v; d.pitch.mask[k].hi = v; }, { coalesceKey: ck }), { min: 12, max: 120, step: 0.5, unit: 'MIDI', accent: 'accent-violet' }))) : null,
+      params.pitch.mask.enabled ? el('p', { class: 'text-[11px] text-slate-500', text: t('cloud.maskNote') }) : null,
       rangeGuard(el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
         sl('cloud.pitchMin', 'cloud.pitchRange', 'pitch.min', { min: 12, max: 120, step: 0.5, unit: 'MIDI', accent: 'accent-violet' }),
         sl('cloud.pitchMax', 'cloud.pitchRange', 'pitch.max', { min: 12, max: 120, step: 0.5, unit: 'MIDI', accent: 'accent-violet' }),
@@ -664,12 +798,12 @@ export function mountCloudWorkspace(root, hooks) {
       el('div', { class: 'flex flex-wrap items-center gap-2' }, [
         H3('cloud.sieveTitle', 'text-amber-300', 'cloud.sieve'),
         toggle('cloud.sieve.enabled', 'cloud.sieve', () => getCloudParams().pitch.sieve.enabled, () => { editCloud((d) => { d.pitch.sieve.enabled = !d.pitch.sieve.enabled; }); commit(); }),
-        toggle('cloud.sieve.snap', 'cloud.sieveSnap', () => getCloudParams().pitch.snapSieve, () => { editCloud((d) => { d.pitch.snapSieve = !d.pitch.snapSieve; }); commit(); }),
+        lvl(2, toggle('cloud.sieve.snap', 'cloud.sieveSnap', () => getCloudParams().pitch.snapSieve, () => { editCloud((d) => { d.pitch.snapSieve = !d.pitch.snapSieve; }); commit(); })),
         size,
       ]),
       el('div', { class: 'grid grid-cols-2 gap-2' }, [
-        labelled('cloud.sieve.op', select('cloud.sieve', SIEVE_OPS.map((o) => [o, t(`cloud.sieve.op.${o}`)]), () => getCloudParams().pitch.sieve.op, (val) => editCloud((d) => { d.pitch.sieve.op = val; })), 'cloud.sieve'),
-        labelled('cloud.sieve.grid', select('cloud.sieve', Object.keys(SIEVE_GRIDS).map((g) => [g, t(`cloud.sieve.grid.${g}`)]), () => getCloudParams().pitch.sieve.grid, (val) => editCloud((d) => { d.pitch.sieve.grid = val; })), 'cloud.sieve'),
+        lvl(2, labelled('cloud.sieve.op', select('cloud.sieve', SIEVE_OPS.map((o) => [o, t(`cloud.sieve.op.${o}`)]), () => getCloudParams().pitch.sieve.op, (val) => editCloud((d) => { d.pitch.sieve.op = val; })), 'cloud.sieve')),
+        lvl(2, labelled('cloud.sieve.grid', select('cloud.sieve', Object.keys(SIEVE_GRIDS).map((g) => [g, t(`cloud.sieve.grid.${g}`)]), () => getCloudParams().pitch.sieve.grid, (val) => editCloud((d) => { d.pitch.sieve.grid = val; })), 'cloud.sieve')),
       ]),
       ...terms,
       el('button', { class: `${BTN} self-start`, text: `+ ${t('cloud.sieve.addTerm')}`, dataset: { help: 'cloud.sieveTerm' }, on: { click: () => { editCloud((d) => { d.pitch.sieve.terms.push({ mod: 12, residues: [0, 4, 7], shift: 0 }); }); commit(); } } }),
@@ -682,17 +816,61 @@ export function mountCloudWorkspace(root, hooks) {
         H3('cloud.glideTitle', 'text-emerald-300', 'cloud.glide'),
         seg('cloud.glide', GLIDE_MODES.map((m) => [m, `cloud.glide.${m}`]), () => getCloudParams().glide.mode, (val) => editCloud((d) => { d.glide.mode = val; }), 'emerald'),
       ]),
-      params.glide.mode === 'slope' ? sl('cloud.slopeMean', 'cloud.glide', 'glide.slopeMean', { min: 0, max: 48, step: 0.1, unit: 'st/s', accent: 'accent-emerald' }) : null,
-      params.glide.mode === 'slope' ? sl('cloud.slopeSpread', 'cloud.glide', 'glide.slopeSpread', { min: 0, max: 48, step: 0.1, unit: 'st/s', accent: 'accent-emerald' }) : null,
-      sl('cloud.upBias', 'cloud.upBias', 'glide.upBias', { min: 0, max: 1, step: 0.01, accent: 'accent-emerald' }),
+      params.glide.mode === 'slope' ? numSl('cloud.slopeMean', 'cloud.glide', 'slopeMean', { min: 0, max: 48, step: 0.1, unit: 'st/s', accent: 'accent-emerald' }) : null,
+      params.glide.mode === 'slope' ? numSl('cloud.slopeSpread', 'cloud.glide', 'slopeSpread', { min: 0, max: 48, step: 0.1, unit: 'st/s', accent: 'accent-emerald' }) : null,
+      numSl('cloud.upBias', 'cloud.upBias', 'upBias', { min: 0, max: 1, step: 0.01, accent: 'accent-emerald' }),
+      // Grain path: the way from the start pitch to the end pitch (off = a straight line) / 그레인 궤적 (끔 = 직선)
+      el('div', { class: 'flex flex-wrap items-center gap-1.5', dataset: { help: 'cloud.grainShape' } }, [
+        toggle('cloud.grainShape', 'cloud.grainShape', () => getCloudParams().glide.shapeOn, () => { editCloud((d) => { d.glide.shapeOn = !d.glide.shapeOn; }); commit(); if (getCloudParams().glide.shapeOn) openCurve('grain'); }),
+        params.glide.shapeOn ? editBtn('cloud.grainEdit', 'grain', 'cloud.grainShape') : null,
+      ].filter(Boolean)),
     ]);
+  }
+
+  /** Third axis: what the third coordinate of a grain is (timbre / space / 3-D cloud). Shared by the modules. / 세 번째 축 */
+  function buildThirdRack() {
+    const T = () => getCloudDoc().third;
+    const set = (k) => (val, ck) => editCloudDoc((d) => { d.third[k] = val; }, { coalesceKey: ck });
+    const num3 = (labelKey, k, opts) => slider(labelKey, 'cloud.third', () => num(T()[k]), set(k), opts);
+    const flat = (k, labelKey, opts) => slider(labelKey, `cloud.curve.${k === 'center' ? 'third' : 'thirdW'}`, () => num(T()[k].lo), (v, ck) => editCloudDoc((d) => { d.third[k].lo = v; d.third[k].hi = v; }, { coalesceKey: ck }), opts);
+    const mode = T().mode;
+    const curveMoves = (c) => Number(c.lo) !== Number(c.hi);
+    const idle = el('p', { class: 'text-[11px] text-slate-500', text: t('cloud.third.idle') });
+    syncers.push(() => { const th = T(); idle.classList.toggle('hidden', !(th.mode === 'timbre' && !curveMoves(th.center) && !curveMoves(th.width) && Number(th.width.lo) === 0 && Math.abs(Number(th.center.lo) - 0.5) < 1e-9)); });
+    return el('section', { class: SECTION, dataset: { help: 'cloud.third', rack: 'cloud-third' } }, [
+      el('div', { class: 'flex items-center justify-between gap-2' }, [
+        H3('cloud.thirdTitle', 'text-sky-300', 'cloud.third'),
+        seg('cloud.third', THIRD_MODES.map((m) => [m, `cloud.third.${m}`]), () => T().mode, (val) => { editCloudDoc((d) => { d.third.mode = val; }); commit(); }, 'sky'),
+      ]),
+      // centre / width of z: one number here; the time-curve editor makes them move / z의 중심·폭: 여기서는 숫자 하나, 시간 곡선 편집기에서 움직이게
+      el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
+        flat('center', 'cloud.third.center', { min: 0, max: 1, step: 0.01 }),
+        flat('width', 'cloud.third.width', { min: 0, max: 1, step: 0.01 }),
+      ]),
+      lvl(2, labelled('cloud.third.dist', select('cloud.third', THIRD_DISTS.map((d) => [d, t(`cloud.dist.${d}`)]), () => T().dist, (val) => editCloudDoc((d) => { d.third.dist = val; })), 'cloud.third')),
+      mode === 'timbre' ? num3('cloud.third.brightDb', 'brightDb', { min: 0, max: 36, step: 0.5, unit: 'dB' }) : null,
+      mode === 'space' ? num3('cloud.third.azRange', 'azRange', { min: 10, max: 360, step: 1, unit: '°' }) : null,
+      mode === 'space' ? el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
+        num3('cloud.third.distance', 'distance', { min: 0.5, max: 50, step: 0.1, unit: 'm' }),
+        num3('cloud.third.distSpread', 'distSpread', { level: 2, min: 0, max: 0.95, step: 0.01 }),
+      ]) : null,
+      mode === 'physical' ? num3('cloud.third.room', 'room', { min: 1, max: 200, step: 0.5, unit: 'm' }) : null,
+      mode === 'physical' ? el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
+        num3('cloud.third.depth', 'depth', { min: -50, max: 50, step: 0.5, unit: 'm' }),
+        num3('cloud.third.depthSpread', 'depthSpread', { min: 0, max: 50, step: 0.5, unit: 'm' }),
+        num3('cloud.third.speed', 'speed', { min: 0, max: 60, step: 0.5, unit: 'm/s' }),
+        num3('cloud.third.doppler', 'doppler', { level: 2, min: 0, max: 4, step: 0.05, unit: '×' }),
+      ]) : null,
+      idle,
+      el('p', { class: 'text-[11px] text-slate-500', dataset: { lvl: '2' }, text: t('cloud.third.curveHint') }),
+    ].filter(Boolean));
   }
 
   function buildDurRack(params) {
     return el('section', { class: SECTION }, [
       H3('cloud.durTitle', 'text-sky-300', 'cloud.duration'),
-      labelled('cloud.durDist', select('cloud.duration', DUR_DISTS.map((d) => [d, t(`cloud.dur.${d}`)]), () => getCloudParams().duration.dist, (val) => editCloud((d) => { d.duration.dist = val; })), 'cloud.duration'),
-      params.duration.dist !== 'uniform' ? sl('cloud.durMean', 'cloud.duration', 'duration.mean', { min: 0.02, max: 8, step: 0.01, unit: 's' }) : null,
+      lvl(2, labelled('cloud.durDist', select('cloud.duration', DUR_DISTS.map((d) => [d, t(`cloud.dur.${d}`)]), () => getCloudParams().duration.dist, (val) => editCloud((d) => { d.duration.dist = val; })), 'cloud.duration')),
+      params.duration.dist !== 'uniform' ? numSl('cloud.durMean', 'cloud.duration', 'durMean', { min: 0.02, max: 8, step: 0.01, unit: 's' }) : null,
       el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
         sl('cloud.durMin', 'cloud.duration', 'duration.min', { min: 0.03, max: 4, step: 0.01, unit: 's' }),
         sl('cloud.durMax', 'cloud.duration', 'duration.max', { min: 0.05, max: 12, step: 0.01, unit: 's' }),
@@ -704,16 +882,17 @@ export function mountCloudWorkspace(root, hooks) {
     return el('section', { class: SECTION }, [
       el('div', { class: 'flex items-center justify-between gap-2' }, [
         H3('cloud.gainTitle', 'text-rose-300', 'cloud.gain'),
-        toggle('cloud.autoLevel', 'cloud.autoLevel', () => getCloudParams().gain.autoLevel, () => { editCloud((d) => { d.gain.autoLevel = !d.gain.autoLevel; }); commit(); }),
+        lvl(2, toggle('cloud.autoLevel', 'cloud.autoLevel', () => getCloudParams().gain.autoLevel, () => { editCloud((d) => { d.gain.autoLevel = !d.gain.autoLevel; }); commit(); })),
       ]),
       el('div', { class: 'grid grid-cols-2 gap-x-3' }, [
-        sl('cloud.gainBase', 'cloud.gain', 'gain.base', { min: 0, max: 1, step: 0.01, accent: 'accent-rose' }),
-        sl('cloud.gainSpread', 'cloud.gain', 'gain.spread', { min: 0, max: 1, step: 0.01, accent: 'accent-rose' }),
+        numSl('cloud.gainBase', 'cloud.gain', 'gainBase', { min: 0, max: 1, step: 0.01, accent: 'accent-rose' }),
+        numSl('cloud.gainSpread', 'cloud.gain', 'gainSpread', { min: 0, max: 1, step: 0.01, accent: 'accent-rose' }),
       ]),
       el('div', { class: 'grid grid-cols-2 gap-2' }, [
-        labelled('cloud.pitchComp', select('cloud.pitchComp', PITCH_COMPS.map((c) => [c, t(`cloud.pitchComp.${c}`)]), () => getCloudParams().gain.pitchComp, (val) => editCloud((d) => { d.gain.pitchComp = val; })), 'cloud.pitchComp'),
-        labelled('cloud.envelope', select('cloud.envelope', ENVELOPES.map((e) => [e, t(`cloud.env.${e}`)]), () => getCloudParams().gain.envelope, (val) => editCloud((d) => { d.gain.envelope = val; })), 'cloud.envelope'),
+        lvl(3, labelled('cloud.pitchComp', select('cloud.pitchComp', PITCH_COMPS.map((c) => [c, t(`cloud.pitchComp.${c}`)]), () => getCloudParams().gain.pitchComp, (val) => editCloud((d) => { d.gain.pitchComp = val; })), 'cloud.pitchComp')),
+        lvl(2, labelled('cloud.envelope', select('cloud.envelope', ENVELOPES.map((e) => [e, t(`cloud.env.${e}`)]), () => getCloudParams().gain.envelope, (val) => editCloud((d) => { d.gain.envelope = val; })), 'cloud.envelope')),
       ]),
+      params.gain.envelope === 'curve' ? editBtn('cloud.envEdit', 'env', 'cloud.envelope') : null,
       params.gain.envelope !== 'hann' ? sl('cloud.attack', 'cloud.envelope', 'gain.attack', { min: 0.002, max: 0.5, step: 0.001, unit: 's', accent: 'accent-rose' }) : null,
     ]);
   }
@@ -740,7 +919,7 @@ export function mountCloudWorkspace(root, hooks) {
         sl('cloud.lookahead', 'cloud.sched', 'sched.lookahead', { min: 0.05, max: 3, step: 0.05, unit: 's' }),
         intSl('cloud.interval', 'cloud.sched', 'sched.interval', { min: 5, max: 200, step: 1, unit: 'ms' }),
       ]),
-      slider('cloud.histWin', 'cloud.histWin', () => num(getCloudParams().view.histWin, 4), (v) => setView((vw) => { vw.histWin = v; }), { min: 0.5, max: 60, step: 0.5, unit: 's' }),
+      slider('cloud.histWin', 'cloud.histWin', () => num(getCloudParams().view.histWin, 4), (v) => setView((vw) => { vw.histWin = v; }), { level: 3, min: 0.5, max: 60, step: 0.5, unit: 's' }),
     ]);
   }
 
@@ -754,7 +933,7 @@ export function mountCloudWorkspace(root, hooks) {
       el('div', { class: 'grid grid-cols-1 lg:grid-cols-12 gap-3' }, [
         buildCanvasCol(params),
         el('div', { class: 'lg:col-span-4 flex flex-col gap-3 min-w-0' }, [
-          buildScopeBanner(), buildModuleRack(), shared(buildTimeRack()), buildPitchRack(params), buildSieveRack(params), buildGlideRack(params), buildDurRack(params), buildGainRack(params), shared(buildTimbreRack()), shared(((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getCloudParams, edit: editCloud }))), buildAdvRack(),
+          buildScopeBanner(), buildModuleRack(), buildFunctionRack(), shared(buildTimeRack()), buildPitchRack(params), buildSieveRack(params), buildGlideRack(params), buildDurRack(params), buildGainRack(params), shared(buildTimbreRack()), shared(buildThirdRack()), shared(((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getCloudParams, edit: editCloud, studio: 'cloud' })), ((r) => { syncers.push(r.sync); return r.root; })(createLegatoRack({ get: getCloudParams, edit: editCloud, studio: 'cloud' }))), buildAdvRack(),
         ].filter(Boolean)),
       ]),
     );
@@ -764,7 +943,7 @@ export function mountCloudWorkspace(root, hooks) {
     const p = getCloudParams();
     const tab = p.view.curveTab;
     const d = getCloudDoc();
-    return [getLang(), tab, getCurve(p, tab).engine, getCurve(p, tab).flowKind, p.pitch.dist, p.glide.mode, p.duration.dist, p.gain.envelope, (p.pitch.sieve.terms || []).length, d.modules.length, d.activeModule, scoped()].join('|');
+    return [getLang(), tab, getCurve(p, tab).engine, getCurve(p, tab).flowKind, p.pitch.dist, p.third.mode, p.glide.mode, p.duration.dist, p.gain.envelope, (p.pitch.sieve.terms || []).length, d.modules.length, d.activeModule, scoped(), p.pitch.mask.enabled, p.pitch.pdfMorph, p.glide.shapeOn, plasmaOn(p)].join('|');
   }
 
   return {

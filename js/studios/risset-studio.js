@@ -13,6 +13,7 @@
  */
 
 import { deepClone } from '../core/math-utils.js';
+import { lanesWriter } from '../core/automation.js';
 import { registerSelfCheck, withIsolatedState, appState } from '../core/state.js';
 import { StudioRegistry } from './registry.js';
 import {
@@ -31,6 +32,9 @@ import {
   RISSET_STAGES,
   getDynBakeCount,
   bakeDynamics,
+  createBakedRuntime,
+  phaseToMidi,
+  sanitizeFollow,
 } from './risset/risset-core.js';
 import { createDynState, resetDynState, stepDynamics, kineticEnergy, createDefaultDynamics } from './risset/dynamics.js';
 import { signalInRange } from './risset/signal-graph.js';
@@ -352,6 +356,50 @@ registerSelfCheck('Risset A-5: viscosity ⇒ kinetic energy decays monotonically
   }
 }, { group: 'studio' });
 
+registerSelfCheck('Risset: duration (whole playing time) — default 8 s, clamped, old files keep 8 s', (a) => {
+  a.equal(sanitizeRissetParams({}).durationSec, 8, 'default = the former Timeline length');
+  a.equal(sanitizeRissetParams({ exportSec: 30 }).durationSec, 8, 'an old file (WAV 30 s, no duration) keeps the 8 s Timeline');
+  a.equal(sanitizeRissetParams({ durationSec: 9999 }).durationSec, 600, 'at most 600 s');
+  a.equal(sanitizeRissetParams({ durationSec: 0.2 }).durationSec, 1, 'at least 1 s');
+  a.equal(sanitizeRissetParams({ durationSec: 42.5 }).durationSec, 42.5, 'kept as set');
+}, { group: 'studio' });
+
+registerSelfCheck('Risset A-5: max speed caps |ẋ| (1st / 2nd order); max acceleration slows the speed-up', (a) => {
+  const N = 4;
+  const run = (over, steps) => {
+    const d = { ...createDefaultDynamics(), gravity: 2, dragUp: 0, dragDown: 0, ...over };
+    const st = createDynState(8);
+    resetDynState(st, Float64Array.from({ length: N }, (_, i) => i / N), N);
+    const env = { mass: new Float64Array(N).fill(1), buoy: null, grid: st.grid, cbw: null }; // gravity pulls every voice down / 중력이 모두를 아래로
+    for (let k = 0; k < steps; k++) stepDynamics(d, st, env, 0.05, 0.01);
+    return Math.max(...Array.from(st.u.subarray(0, N), Math.abs));
+  };
+  for (const order of ['first', 'second']) {
+    const v = run({ order, vMax: 0.2 }, 300);
+    a.ok(v <= 0.2 + 1e-9, `${order}: |ẋ| ${v.toFixed(4)} ≤ vMax 0.2`);
+    a.ok(v > 0.15, `${order}: a strong force reaches the cap (${v.toFixed(4)})`);
+  }
+  const slow = run({ order: 'second', aMax: 0.5 }, 20); // 0.2 s: |u| ≤ aMax · t = 0.1
+  const fast = run({ order: 'second', aMax: 40 }, 20);
+  a.ok(slow <= 0.1 + 1e-6, `aMax 0.5 ⇒ |u| ${slow.toFixed(4)} ≤ 0.1 after 0.2 s`);
+  a.ok(fast > slow * 3, `a higher aMax speeds up faster (${fast.toFixed(3)} vs ${slow.toFixed(3)})`);
+  const legacy = createDefaultDynamics();
+  a.ok(legacy.vMax === 1.5 && legacy.aMax === 40, 'defaults = the former fixed limits (1.5 cycle/s, 40 cycle/s²)');
+}, { group: 'studio' });
+
+registerSelfCheck('Risset: WAV / video renders follow the Timeline automation of the dynamics (mode off → first)', (a) => {
+  const p = sanitizeRissetParams({ ...createDefaultRissetParams(), voiceCount: 6, rateHz: 0.05, dyn: { ...createDefaultDynamics(), order: 'off', K: 2, noise: 0.2, repulsion: 0.3 } });
+  const auto = lanesWriter([{ id: 'm', tool: 'dyn', pid: 'c0|Mode', path: ['dyn', 'order'], choices: [{ v: 'off' }, { v: 'first' }], nodes: [{ t: 0, v: 0 }, { t: 1, v: 1 }] }]);
+  a.equal(createBakedRuntime(p, 2), null, 'without lanes, dynamics off → no pre-integration');
+  const rt = createBakedRuntime(auto.apply(deepClone(p), 0), 2, auto);
+  a.ok(rt?.dynBake, 'a lane that turns the dynamics on → pre-integrated with the lanes');
+  const b = rt.dynBake;
+  const moved = (k) => { let m = 0; for (let i = 0; i < b.N; i++) m = Math.max(m, Math.abs(b.data[k * b.N + i] - b.data[(k - 1) * b.N + i])); return m; };
+  a.ok(moved(50) < 1e-12, 'still while the lane says off (0.5 s)');
+  a.ok(moved(150) > 1e-6, `moving once the lane says first (1.5 s: ${moved(150).toExponential(2)})`);
+  a.equal(p.dyn.order, 'off', 'the document itself is not written');
+}, { group: 'studio' });
+
 registerSelfCheck('Risset A-5: 0 bakes during playback; deterministic cached bake; Kuramoto spacing', (a) => {
   const p = sanitizeRissetParams({ ...createDefaultRissetParams(), voiceCount: 6, rateHz: 0.05, dyn: { ...createDefaultDynamics(), order: 'first', K: 2, noise: 0.05, repulsion: 0.3 } });
   const c0 = getDynBakeCount();
@@ -380,4 +428,23 @@ registerSelfCheck('Risset A-5: 0 bakes during playback; deterministic cached bak
     err = Math.max(err, Math.abs(d - Math.round(d)));
   }
   a.ok(err < 2e-3, `spacing error ${err.toExponential(2)}`);
+}, { group: 'studio' });
+
+registerSelfCheck('Risset: a received line leads the place on the circle (or the bell centre); off = the usual rotation', (a) => {
+  const line = { on: true, mode: 'position', after: 'hold', start: 1, pts: [{ s: 0, midi: 48 }, { s: 4, midi: 60 }] };
+  const base = { ...createDefaultRissetParams(), rateHz: 0.05 };
+  const run = (p, sec) => { const rt = createRissetRuntime(p, () => 0.5); const n = Math.round(sec * 50); for (let k = 0; k <= n; k++) stepRuntime(p, rt, k ? 0.02 : 0, { running: true, rng: () => 0.5 }); return rt; };
+  const pos = sanitizeRissetParams({ ...base, follow: line });
+  a.near(phaseToMidi(pos, run(pos, 0.5).slots[0].s), 48, 0.01, 'before its start the first pitch holds');
+  a.near(phaseToMidi(pos, run(pos, 3).slots[0].s), 54, 0.05, 'voice 1 sits on the line (48 → 60 over 4 s, at 2 s)');
+  a.near(run(pos, 3).frameVel * pos.spanSemitones, 3, 0.01, 'speed = the slope of the line (3 st/s)');
+  a.near(phaseToMidi(pos, run(pos, 8).slots[0].s), 60, 0.01, 'after its end the last pitch holds');
+  a.equal(run(pos, 8).frameVel, 0, 'and the field stands still');
+  const loop = sanitizeRissetParams({ ...base, follow: { ...line, after: 'loop' } });
+  a.near(phaseToMidi(loop, run(loop, 7).slots[0].s), 54, 0.05, 'loop: the line repeats (at 6 s of its own time = 2 s)');
+  const cen = sanitizeRissetParams({ ...base, follow: { ...line, mode: 'center' } });
+  const rc = run(cen, 3);
+  a.near(rc.eff.envCenter, (54 - cen.baseMidi) / cen.spanSemitones, 1e-3, 'centre: the bell centre follows the line');
+  a.near(rc.masterPhase, run(sanitizeRissetParams(base), 3).masterPhase, 1e-9, 'centre: the rotation is the studio\'s own');
+  a.ok(!sanitizeFollow({ on: true, pts: [{ s: 0, midi: 60 }] }).on, 'a line needs two points to lead');
 }, { group: 'studio' });

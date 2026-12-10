@@ -15,6 +15,7 @@
  * 재생 중 프랙탈 연산 없음: 곡선은 캐시된 베이킹 배열의 부분 배열.
  */
 
+import { holdSeries, focusedPitchHook, eachBranch, vibratoFirst, vibThenDiscretize } from '../../modules/discretize.js';
 import { applyAdsrToCurve } from '../../core/adsr.js';
 import { timbreSpecAdsr } from '../../modules/timbre-spec.js';
 import { lineMixGain } from '../../core/line-mix.js';
@@ -29,6 +30,7 @@ import { getFractalParams, getFractalBake } from '../fractal-studio.js';
 import { retimeFractalBake } from './fractal-engine.js';
 import { applyTempoToVoices } from '../../modules/tempo-manager.js';
 import { createToneSource } from '../../audio/sample-voice.js'; // the shared voice-source seam (D-1) / 공용 음원 이식점
+import { legatoOf, buildChains, joinSampledChain, registerLegatoSource } from '../../core/legato.js';
 
 const MASTER = 0.42;
 const START_LEAD_SEC = 0.03;
@@ -65,13 +67,20 @@ export function scheduleBakedFractalVoice(ctx, dest, v, wave, nowTime, cueSec, n
   const env = ctx.createGain();
   const fade = ctx.createGain();
   // Manager Warp: a warped copy (the cached bake stays untouched) / 매니저 곡률: 복사본만 휨 (베이크 캐시는 그대로)
-  const hz = pitchWarp ? Float32Array.from(v.hz.subarray(i0), (f, k) => pitchWarp(v.startSec + (i0 + k) / v.rate, f)) : v.hz.subarray(i0);
+  // Signal flow vibrato → Discretize: build without the discretization, finish with vibThenDiscretize / 비브라토 → 이산화
+  const refOf = (f) => 69 + 12 * Math.log2(Math.max(10, f) / 440);
+  const vf = vibratoFirst('fractal', pitchWarp, createVoiceModEvaluator(voiceMod, voiceIndex, refOf(v.hz[i0])));
+  const warp = vf ? vf.base : pitchWarp;
+  const read = holdSeries(v.hz.subarray(i0), v.startSec + i0 / v.rate, 1 / v.rate, warp?.time); // Discretize time axis / 이산화 시간 축
+  const hz = warp ? Float32Array.from(read, (f, k) => warp(v.startSec + (i0 + k) / v.rate, f)) : read;
   // Per-voice tremolo / vibrato (core/voice-mod.js), on voice time / 보이스별 트레몰로·비브라토
-  const vm = createVoiceModEvaluator(voiceMod, voiceIndex, 69 + 12 * Math.log2(Math.max(10, hz[0]) / 440));
+  const vm = createVoiceModEvaluator(voiceMod, voiceIndex, refOf(hz[0]));
   const vt = i0 / v.rate;
   // Tempo Manager: vibrato / tremolo run on document time, so they speed up with the tempo / 문서 시간 기준 → 템포와 함께 빨라짐
   const k = v.timeScale || 1;
-  osc.frequency.setValueCurveAtTime(voiceModFreqCurve(vm, hz, vt * k, dur * k), t0, dur);
+  osc.frequency.setValueCurveAtTime(vf
+    ? vibThenDiscretize(hz, vm, { vt0: vt * k, vdur: dur * k, real0: v.startSec + i0 / v.rate, realDur: dur, disc: vf.disc })
+    : voiceModFreqCurve(vm, hz, vt * k, dur * k), t0, dur);
   // no other event inside the curve span (the fade gain is 0 before t0) / 곡선 구간에 다른 이벤트 없음
   let gc = v.gain.subarray(i0);
   if (ampMask) {
@@ -98,18 +107,54 @@ export function scheduleBakedFractalVoice(ctx, dest, v, wave, nowTime, cueSec, n
 }
 
 /** Schedule every baked voice (live or offline). / 모든 베이킹 보이스 스케줄 */
-export function scheduleFractal(ctx, dest, { params = getFractalParams(), nowTime, cueSec, nodeList, ampMask = null, pitchWarp = null, brightWarp = null, timeScale = 1 }) {
+/** scheduleFractal once per branch of the Signal flow (modules/discretize.js eachBranch: parallel patches are heard). / 시그널 플로우 가지마다 */
+export function scheduleFractal(ctx, dest, opts) {
+  return eachBranch('fractal', ctx, dest, (d) => scheduleFractalBranch(ctx, d, opts), opts?.nodeList);
+}
+
+function scheduleFractalBranch(ctx, dest, { params = getFractalParams(), nowTime, cueSec, nodeList, ampMask = null, pitchWarp = null, brightWarp = null, timeScale = 1 }) {
   // memoised: no re-bake unless the shape changed; timeScale = Tempo Manager rate (pitch kept) / 캐시 사용, timeScale = 템포 배속 (음고 유지)
   const bake = retimeFractalBake(getFractalBake(params), timeScale);
   const wave = createTimbreWave(ctx, params.timbre); // Mix or ƒ(x) (shared timbre synthesis) / 믹스 또는 ƒ(x)
   let count = 0;
-  bake.voices.forEach((v, i) => {
-    const mix = lineMixGain(params, v.id ?? `f${i}`); // S / M / gain of this line (core/line-mix.js) / 선별 S·M·게인
-    if (!(mix > 0)) return;
-    const vv = mix === 1 ? v : { ...v, gain: Float32Array.from(v.gain, (g) => g * mix) };
-    if (scheduleBakedFractalVoice(ctx, dest, vv, wave, nowTime, cueSec, nodeList, ampMask, pitchWarp, brightWarp, params.voiceMod, i, timbreSpecAdsr(params.timbre))) count++;
-  });
+  for (const { v, i } of fractalPlayVoices(params, bake)) {
+    if (scheduleBakedFractalVoice(ctx, dest, v, wave, nowTime, cueSec, nodeList, ampMask, pitchWarp, brightWarp, params.voiceMod, i, timbreSpecAdsr(params.timbre))) count++;
+  }
   return count;
+}
+
+/**
+ * The voices as they play: line mix (S / M / gain) applied, and with Legato Join (core/legato.js,
+ * `params.legato`) the branches that continue where another ends joined into one voice — one
+ * oscillator, no fade at the join; where several branches start at one end, the one nearest in
+ * pitch continues the line. `i` = the index of the (first) bake voice.
+ * 재생할 보이스: 선 믹스 적용, 레가토 연결이면 끝에서 이어지는 가지를 보이스 하나로 (끝 음고에 가장 가까운 가지가 이어감).
+ */
+export function fractalPlayVoices(params, bake) {
+  const { items: list, fns } = fractalLegatoSource(params, bake);
+  const cfg = legatoOf(params);
+  if (!cfg) return list;
+  return buildChains(list, cfg, fns).map((ch) => (ch.length < 2 ? ch[0] : { v: joinSampledChain(ch.map((x) => x.v), cfg.glideSec), i: ch[0].i, id: ch.map((x) => x.id).join('+') }));
+}
+
+const hzToMidi = (f) => 69 + 12 * Math.log2(Math.max(1e-6, f) / 440);
+/** The sounding voices (line mix applied) as legato pieces: id = the line id. / 레가토 조각 (선 id) */
+export function fractalLegatoSource(params = getFractalParams(), bake = getFractalBake(params)) {
+  const items = [];
+  bake.voices.forEach((v, i) => {
+    const id = v.id ?? `f${i}`;
+    const mix = lineMixGain(params, id); // S / M / gain of this line (core/line-mix.js) / 선별 S·M·게인
+    if (!(mix > 0)) return;
+    items.push({ v: mix === 1 ? v : { ...v, gain: Float32Array.from(v.gain, (g) => g * mix) }, i, id });
+  });
+  const fns = {
+    idOf: (it) => it.id,
+    spanOf: ({ v }) => [v.startSec, v.startSec + v.durSec],
+    keyOf: () => 'fractal', // one studio timbre; each piece is read at its own rate / 스튜디오 음색 하나, 조각마다 자기 간격으로 읽음
+    pitchOf: ({ v }, end) => hzToMidi(end ? v.hz[v.hz.length - 1] : v.hz[0]),
+  };
+  const pitchAt = ({ v }, sec) => hzToMidi(v.hz[Math.max(0, Math.min(v.hz.length - 1, Math.round((sec - v.startSec) * v.rate)))]);
+  return { items, fns, pitchAt };
 }
 
 // --------------------------------------------------------------------------
@@ -124,7 +169,7 @@ const transport = createLiveTransport({
   plan: () => { const params = getFractalParams(); const bake = getFractalBake(params); return { params, bake, endSec: bake.endSec }; },
   masterGain: ({ bake }) => masterFor(bake),
   output: (ctx) => studioLiveOutput(ctx, 'fractal', () => getFractalParams().tremolo, getOutputBus(ctx)), // → studio output tremolo → bus / 스튜디오 출력 트레몰로 경유
-  schedule: (ctx, master, { params }, { when, fromSec, nodes }) => { scheduleFractal(ctx, master, { params, nowTime: when, cueSec: fromSec, nodeList: nodes }); },
+  schedule: (ctx, master, { params }, { when, fromSec, nodes }) => { scheduleFractal(ctx, master, { params, nowTime: when, cueSec: fromSec, nodeList: nodes, pitchWarp: focusedPitchHook('fractal') }); },
 });
 
 export const isFractalPlaying = transport.isPlaying;
@@ -199,3 +244,5 @@ export function exportFractalJson({ download = true } = {}) {
   if (download) triggerDownload(blob, `Fractal_${params.mode}_baked.json`);
   return payload;
 }
+
+registerLegatoSource('fractal', (params) => fractalLegatoSource(params));

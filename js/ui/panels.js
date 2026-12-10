@@ -57,17 +57,23 @@ import {
   evaluateCurveObjectY,
   mapNormYToFreq,
 } from '../modules/curve-engine.js';
+import { createCurveSlot, createFinalFormula } from './curve-slot.js';
+import { buildGlissandoTools } from './glissando-tools.js';
+import { buildGlissandoPerVoice } from './glissando-pervoice.js';
+import { mountGlissandoCurveTarget } from './curve-target.js';
 import { previewTimbreCycle, getTimbreCoefficientsCached } from '../modules/timbre-synth.js';
+import { TIMBRE_PRESETS, matchTimbrePreset } from '../modules/timbre-spec.js';
 import { normalizeSampleSpec } from '../modules/sample-source.js';
 import { createSampleEditor } from './sample-editor.js';
 import { sampleReadSecAt } from '../audio/audio-engine.js';
 import { openTimbreGroupDialog } from './timbre-group-dialog.js';
-import { compileCurveFormula, analyzeRegionEdge, regionEdgeRamped } from '../modules/curve-engine.js';
-import { nextFormulaVarName, MAX_FORMULA_VARS } from '../core/formula.js';
+import { compileCurveFormula, setCurveFormulaExpr, pruneCurveFormulaVars, curveFormulaVarsStale, analyzeRegionEdge, regionEdgeRamped } from '../modules/curve-engine.js';
+import { createFormulaInput, formulaVarRange } from './formula-input.js';
 import { StudioRegistry } from '../studios/registry.js';
 import { uiState, captureOptions, fitOptions } from './ui-state.js';
 import { setSliderDefault } from './slider-reset.js';
 import { voiceGainControl } from './voice-gain.js';
+import { createLengthScale, scaleLengths } from './length-scale.js';
 
 let hooks = { showToast: () => {}, fitAll: () => {}, requestRender: () => {} };
 const $ = (id) => document.getElementById(id);
@@ -301,6 +307,13 @@ function bindClipControls() {
   });
 }
 
+// Length scale (timing rack) and its targets: the selected voices (at least the active one). / 길이 배율 대상
+let glissLengthScale = null;
+function glissScaleIds() {
+  const ids = appState.voices.filter((v) => appState.selectedVoiceIds.includes(v.id)).map((v) => v.id);
+  return ids.length ? ids : (appState.activeVoiceId ? [appState.activeVoiceId] : []);
+}
+
 function renderVoiceCards() {
   renderClipControls();
   const box = $('voiceCardsContainer');
@@ -418,8 +431,14 @@ function renderGrapherHeader() {
   const multi = n > 1;
   const badge = $('voiceSelBadge');
   if (badge) { badge.classList.toggle('hidden', !multi); setText(badge, t('grapher.selectedCount', n)); }
+  // Every voice selected → the button deselects (only the active voice stays) / 모두 선택됨 → 모두 해제
   const all = $('btnSelectAllVoices');
-  if (all) all.title = t('grapher.tip.selectAll');
+  if (all) {
+    const key = allVoicesSelected() ? 'deselectAll' : 'selectAll';
+    all.title = t(`grapher.tip.${key}`);
+    const label = all.querySelector('[data-i18n]');
+    if (label) { label.dataset.i18n = `grapher.${key}`; setText(label, t(`grapher.${key}`)); }
+  }
   const cur = appState.groupApplyMode ? (['ratio', 'offset'].includes(appState.groupEditMode) ? appState.groupEditMode : 'sync') : 'off';
   const seg = $('groupEditSeg');
   if (!seg) return;
@@ -430,6 +449,12 @@ function renderGrapherHeader() {
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
     b.title = `${t(`grapher.tip.edit.${b.dataset.mode}`)}${multi ? '' : ` — ${t('ui.groupNeedsMulti')}`}`;
   }
+}
+
+/** 2+ voices, all of them selected. / 보이스 2개 이상이 모두 선택됨 */
+function allVoicesSelected() {
+  const sel = new Set(appState.selectedVoiceIds);
+  return appState.voices.length > 1 && appState.voices.every((v) => sel.has(v.id));
 }
 
 const GROUP_SCOPE = ['panels', 'selection', 'canvas'];
@@ -518,6 +543,9 @@ function renderMatrix() {
 // Engine tabs & parameter rack / 엔진 탭과 파라미터 랙
 // ==========================================================================
 
+/** View level of a curve engine tab (none = Basic). / 곡선 엔진 탭의 표시 단계 */
+const ENGINE_LEVEL = Object.freeze({ anticipation: 2, ratchet: 2, chirp: 2, bounce: 2, plateau: 2, polynomial: 2, trig: 2, morph: 3, formula: 3, flow: 3, line: 3 });
+
 function renderEngineTabs() {
   const box = $('engineTabs');
   const v = getActiveVoice();
@@ -542,6 +570,9 @@ function renderEngineTabs() {
     const on = b.dataset.engine === current;
     b.className = `px-1.5 py-1 rounded-md border text-[11px] truncate transition ${on ? 'bg-sky-600 border-sky-500 text-white font-semibold' : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white hover:border-slate-600 font-medium'}`;
     b.setAttribute('aria-selected', on ? 'true' : 'false');
+    // view level (shell): the common curves first; the one in use is always shown / 표시 단계: 자주 쓰는 곡선 먼저, 쓰는 중인 것은 항상 표시
+    const lvl = on ? 0 : ENGINE_LEVEL[b.dataset.engine] || 0;
+    if (lvl) b.dataset.lvl = String(lvl); else delete b.dataset.lvl;
   }
 }
 
@@ -601,35 +632,20 @@ function schemaControl(s, getObj, applyEdit, compact = false) {
 }
 
 /**
- * 14. User formula: expression input with live validation, and variables a, b, c … each with
- * value slider + min/max (“+ Variable” adds the next letter). / 사용자 수식 편집기
+ * 14. User formula: expression input with live validation; its variables are found in the text (every letter
+ * other than t / x / e), each with a value slider + min/max. / 사용자 수식 편집기 — 변수는 수식에서 자동 인식
  */
 function formulaEditor(getObj, applyEdit) {
-  const status = el('div', { class: 'text-[10px] font-mono' });
-  const input = el('input', {
-    type: 'text',
-    spellcheck: false,
-    value: getObj()?.formulaExpr ?? '',
-    class: 'w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 font-mono text-[12px] text-sky-200',
-  });
-  input.addEventListener('keydown', (e) => e.stopPropagation()); // no global shortcuts while typing
-  input.addEventListener('input', () => applyEdit((o) => { o.formulaExpr = input.value; }, 'formula-expr'));
-  input.addEventListener('change', commitGesture);
-  const errText = (err) => {
-    if (!err) return t('formula.ok');
-    if (err.code === 'unknown') return t('formula.err.unknown', err.arg);
-    if (err.code === 'arity') return t('formula.err.arity', err.arg, err.arg2);
-    if (err.code === 'empty') return t('formula.err.empty');
-    return t('formula.err.syntax', err.pos);
-  };
-  rackSyncers.push(() => {
-    const o = getObj();
-    if (!o) return;
-    syncValue(input, o.formulaExpr ?? '');
-    const c = compileCurveFormula(o);
-    setText(status, errText(c.error));
-    status.className = `text-[10px] font-mono ${c.ok ? 'text-emerald-400' : 'text-rose-400'}`;
-    input.classList.toggle('border-rose-500', !c.ok);
+  const fi = createFormulaInput({
+    key: 'rack:formula',
+    get: () => getObj()?.formulaExpr ?? '',
+    set: (text, ck) => applyEdit((o) => setCurveFormulaExpr(o, text), ck),
+    commit: () => {
+      if (curveFormulaVarsStale(getObj())) applyEdit((o) => { pruneCurveFormulaVars(o); });
+      commitGesture();
+    },
+    check: () => { const o = getObj(); return o ? compileCurveFormula(o) : { ok: true, error: null }; },
+    push: (fn) => rackSyncers.push(fn),
   });
   const vars = getObj()?.formulaVars || [];
   const varRows = vars.map((fv, i) => {
@@ -638,49 +654,19 @@ function formulaEditor(getObj, applyEdit) {
       label: fv.name, value: num(fv.value), min: fv.min, max: fv.max, step: Math.max(0.001, roundTo((fv.max - fv.min) / 200, 4)), compact: true,
       key: `fvar:${i}`, onInput: (val, key) => applyEdit((o) => { if (o.formulaVars[i]) o.formulaVars[i].value = val; }, key),
     });
-    const bound = (field) => {
-      const b = el('input', { type: 'number', step: 'any', value: fv[field], title: t(`formula.${field}`), class: 'w-14 px-1 py-0.5 rounded bg-slate-950 border border-slate-700 text-right font-mono text-[10px]' });
-      b.addEventListener('change', () => {
-        applyEdit((o) => {
-          const x = o.formulaVars[i];
-          if (!x) return;
-          const val = num(b.value, x[field]);
-          if (field === 'min' && val < x.max) x.min = val;
-          if (field === 'max' && val > x.min) x.max = val;
-          x.value = clamp(x.value, x.min, x.max);
-        });
-        commitGesture();
-      });
-      return b;
-    };
     rackSyncers.push(() => { const x = getVar(); if (x) row.sync(num(x.value)); });
     return el('div', { class: 'flex flex-col gap-0.5 rounded border border-slate-800 p-1.5' }, [
       row.root,
-      el('div', { class: 'flex items-center justify-end gap-1 text-[10px] text-slate-500' }, [
-        t('formula.min'), bound('min'), t('formula.max'), bound('max'),
-        el('button', { class: 'text-slate-500 hover:text-rose-400 px-1', text: '✕', on: { click: () => { applyEdit((o) => { o.formulaVars.splice(i, 1); }); commitGesture(); } } }),
-      ]),
+      formulaVarRange({ get: getVar, edit: (fn) => applyEdit((o) => { if (o.formulaVars[i]) fn(o.formulaVars[i]); }), commit: commitGesture, push: (fn) => rackSyncers.push(fn) }),
     ]);
   });
-  const canAdd = vars.length < MAX_FORMULA_VARS && nextFormulaVarName(vars);
   return el('div', { class: 'flex flex-col gap-1.5' }, [
     el('label', { class: 'text-[11px] text-slate-300', text: t('param.formulaExpr') }),
-    input,
-    status,
+    fi.root,
     el('p', { class: 'text-[10px] text-slate-500', text: t('formula.hint') }),
+    el('p', { class: 'text-[10px] text-slate-500', text: t(vars.length ? 'formula.autoVars' : 'formula.noVars') }),
     ...varRows,
-    canAdd && el('button', {
-      class: 'self-start px-2 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 border border-sky-500/30 text-[11px] font-semibold',
-      text: `${t('formula.addVar')} (${nextFormulaVarName(vars)})`,
-      on: { click: () => {
-        applyEdit((o) => {
-          const name = nextFormulaVarName(o.formulaVars || []);
-          if (name) (o.formulaVars ||= []).push({ name, value: 1, min: -2, max: 2 });
-        });
-        commitGesture();
-      } },
-    }),
-  ].filter(Boolean));
+  ]);
 }
 
 function polynomialEditor(getObj, applyEdit) {
@@ -843,6 +829,9 @@ function morphEditor(getObj) {
         else if (s.type === 'spline') {
           parts.push(el('p', { class: 'text-[10px] text-fuchsia-300', text: t('hint.custom') }));
           parts.push(customPointsTable(getNode, nodeEdit));
+        } else if (s.type === 'line') {
+          // engine 16 in a node: the shared line picker (follow / update included) / 노드의 16번 엔진: 공용 선 고르기
+          parts.push(createCurveSlot({ slot: 'glissando.voice', key: `gliss:node:${n.id}`, help: '', engine: false, params: false, ops: false, traits: false, get: getNode, edit: (fn, k) => nodeEdit(fn, k), commit: commitGesture, push: (fn) => rackSyncers.push(fn) }));
         } else {
           const c = schemaControl(s, getNode, nodeEdit, true);
           if (c) parts.push(c);
@@ -953,6 +942,7 @@ function renderParamRack() {
         region && el('span', { class: 'px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-semibold', text: `⬚ ${t('region.rackTag')}` }),
       ]),
       el('code', { class: 'font-mono text-[10px] text-slate-400 break-words', text: def.formula }),
+      createFinalFormula(getObj, (fn) => rackSyncers.push(fn)), // the function as it plays now / 지금 연주되는 최종 함수
     ];
     for (const s of PARAM_SCHEMAS[obj.engine] || []) {
       if (!schemaVisible(s, obj)) continue;
@@ -962,6 +952,8 @@ function renderParamRack() {
       else if (s.type === 'spline') children.push(customEditor(getObj));
       else children.push(schemaControl(s, getObj, applyEdit));
     }
+    // line picker (engine 16), function operators and measured properties: the shared curve slot / 공용 곡선 슬롯
+    children.push(createCurveSlot({ slot: 'glissando.voice', key: 'gliss:curve', help: '', engine: false, params: false, get: getObj, edit: (fn, k) => applyEdit(fn, k), commit: commitGesture, push: (fn) => rackSyncers.push(fn) }));
     box.replaceChildren(...children.filter(Boolean));
   }
   rackSyncers.forEach((fn) => fn());
@@ -985,6 +977,7 @@ function renderEngineHeader() {
     syncValue($('inputAmpMax'), roundTo(num(v.gainEngineObj.ampMax, 1), 3));
     setToggle($('btnAmpAutoFit'), v.gainEngineObj.autoFit !== false);
   }
+  mountGlissandoCurveTarget(); // the target button: pitch / amplitude or any module's curve (ui/curve-target.js) / 대상 버튼
 }
 
 // ==========================================================================
@@ -1010,6 +1003,7 @@ function renderPitchTiming() {
   syncValue($('sliderDuration'), dv);
   syncValue($('inputBaseGain'), roundTo(v.baseGain, 3));
   syncValue($('sliderBaseGain'), v.baseGain);
+  glissLengthScale?.sync();
   const multi = appState.selectedVoiceIds.length > 1;
   const groupBtn = $('btnGroupApply');
   setToggle(groupBtn, appState.groupApplyMode && multi);
@@ -1053,6 +1047,19 @@ function bindPitchTiming() {
   $('sliderDuration').addEventListener('input', (e) => timing(Number(e.target.value), 'duration'));
   $('sliderDuration').addEventListener('change', commitGesture);
   $('btnToggleDurMode').addEventListener('click', () => setPref('durEditMode', appState.durEditMode === 'end' ? 'duration' : 'end', 'panels'));
+  // Length scale under the timing row: the selected voices' lengths × one factor (ui/length-scale.js, shared with Field)
+  // 타이밍 줄 아래 길이 배율: 선택된 보이스 길이 × 배율 (필드와 공용)
+  glissLengthScale = createLengthScale({
+    count: () => glissScaleIds().length,
+    apply: (f, { starts }) => {
+      const ids = glissScaleIds();
+      const res = scaleLengths(ids.map(getVoiceById).filter(Boolean).map((v) => ({ id: v.id, start: v.startTime, duration: v.duration })), f, { starts, min: 0.05, max: MAX_TIME });
+      updateVoices((v) => { const r = res.get(v.id); if (r) setVoiceTiming(v, { start: r.start, duration: r.duration }); }, { ids, coalesceKey: null });
+      commitGesture();
+    },
+  });
+  glissLengthScale.root.classList.add('sm:col-span-3', 'pt-1.5', 'border-t', 'border-slate-800');
+  $('inputDuration').closest('.grid')?.append(glissLengthScale.root);
   const gain = (val, key) => editTargets((v) => { v.baseGain = clamp(val, 0, 1.5); }, key);
   $('inputBaseGain').addEventListener('change', (e) => { gain(num(e.target.value, 0.85)); commitGesture(); });
   $('sliderBaseGain').addEventListener('input', (e) => gain(Number(e.target.value), 'gain'));
@@ -1099,6 +1106,7 @@ function renderTimbre() {
     gb.classList.toggle('opacity-40', !multi);
     gb.title = multi ? t('timbreGroup.tip', appState.selectedVoiceIds.length) : t('ui.groupNeedsMulti');
   }
+  syncTimbrePresetRow(v);
   for (const w of TIMBRE_WAVES) {
     const S = w[0].toUpperCase() + w.slice(1);
     syncValue($(`sliderTimbre${S}`), v.timbre[w]);
@@ -1149,7 +1157,7 @@ function renderAdsr(v) {
   const ctx = c.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  ctx.strokeStyle = a.on ? '#a78bfa' : '#475569';
+  ctx.strokeStyle = a.on ? '#a78bfa' : '#4a5361';
   ctx.lineWidth = 1.4;
   ctx.beginPath();
   const dur = Math.max(0.05, v.duration);
@@ -1185,9 +1193,9 @@ function drawTimbrePreview(v) {
   if (c.width !== Math.round(w * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
   const ctx = c.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#020617';
+  ctx.fillStyle = '#0b0d11';
   ctx.fillRect(0, 0, w, h);
-  ctx.strokeStyle = 'rgba(148,163,184,0.2)';
+  ctx.strokeStyle = 'rgba(147,155,168,0.2)';
   ctx.beginPath();
   ctx.moveTo(0, h / 2);
   ctx.lineTo(w, h / 2);
@@ -1205,6 +1213,35 @@ function drawTimbrePreview(v) {
   ctx.stroke();
 }
 
+/** Mix preset chips: one click sets the five weights (switches to Mix), nothing else changes. / 믹스 프리셋 칩 */
+function buildTimbrePresetRow() {
+  const row = $('timbrePresetRow');
+  if (!row) return;
+  row.replaceChildren(
+    el('span', { class: 'text-[10px] text-slate-500 mr-0.5', text: t('timbre.preset') }),
+    ...TIMBRE_PRESETS.map((p) => el('button', {
+      class: 'px-1.5 py-0.5 rounded border text-[10px] transition',
+      dataset: { timbrePreset: p.id },
+      title: t('timbre.presetTip'),
+      text: t(`timbre.preset.${p.id}`),
+      on: { click: () => { editTargets((v) => { v.timbreMode = 'mix'; v.timbre = { ...v.timbre, ...p.mix }; }); commitGesture(); } },
+    })),
+  );
+  row.dataset.lang = getLang();
+}
+
+function syncTimbrePresetRow(v) {
+  const row = $('timbrePresetRow');
+  if (!row) return;
+  if (row.dataset.lang !== getLang()) buildTimbrePresetRow();
+  const on = v.timbreMode === 'func' || v.timbreMode === 'sample' ? '' : matchTimbrePreset(v.timbre);
+  for (const b of row.querySelectorAll('[data-timbre-preset]')) {
+    const hit = b.dataset.timbrePreset === on;
+    b.className = `px-1.5 py-0.5 rounded border text-[10px] transition ${hit ? 'bg-violet-600 border-violet-500 text-white font-semibold' : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white hover:border-slate-600'}`;
+    b.setAttribute('aria-pressed', hit ? 'true' : 'false');
+  }
+}
+
 function bindTimbre() {
   $('btnTimbreMix').addEventListener('click', () => editTargets((v) => { v.timbreMode = 'mix'; }));
   $('btnTimbreFunc').addEventListener('click', () => editTargets((v) => { v.timbreMode = 'func'; }));
@@ -1216,6 +1253,7 @@ function bindTimbre() {
   });
   // Group Apply: pick one of the selected voices' timbres (or import a file) for all of them
   // 그룹 적용: 선택된 보이스들의 음색 중 하나(또는 새 파일)를 모두에게
+  buildTimbrePresetRow();
   $('btnTimbreGroup')?.addEventListener('click', () => openTimbreGroupDialog({ toast: (m, k) => hooks.showToast(m, k) }));
   const mount = $('timbreSamplePanel');
   if (mount) {
@@ -1424,8 +1462,20 @@ function renderStudioPanel() {
         studioSyncers.push(() => syncValue(inp, params()[s.key]));
         return el('label', { class: 'flex items-center justify-between gap-2 text-[11px] text-slate-300', 'data-help': `gen.${id}.${s.key}` }, [t(s.labelKey), inp]);
       }
+      if (s.type === 'text') {
+        const inp = el('input', { type: 'text', spellcheck: false, class: 'w-40 max-w-full px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-xs', on: { change: (e) => { set({ [s.key]: e.target.value.trim() }); commitGesture(); } } });
+        inp.addEventListener('keydown', (e) => e.stopPropagation());
+        studioSyncers.push(() => syncValue(inp, params()[s.key] ?? s.default));
+        return el('label', { class: 'flex items-center justify-between gap-2 text-[11px] text-slate-300', 'data-help': `gen.${id}.${s.key}` }, [t(s.labelKey), inp]);
+      }
       return null;
     }).filter(Boolean);
+    // a setting the chosen preset does not read stays in place, dimmed (schema `showFor`) / 프리셋이 읽지 않는 설정은 흐리게
+    plugin.schema.filter((s) => ['range', 'select', 'note', 'text'].includes(s.type)).forEach((s, i) => {
+      if (!Array.isArray(s.showFor) || !controls[i]) return;
+      const node = controls[i];
+      studioSyncers.push(() => { const on = s.showFor.includes(params().preset); node.classList.toggle('opacity-30', !on); node.classList.toggle('pointer-events-none', !on); });
+    });
     // ☑ toolboxes (plugin.toolboxes): the checked ones are copied from the active voice as it is at
     // the moment of generation (params.toolSource) / 체크한 툴박스 = 생성 직전의 활성 보이스 설정 그대로
     const toolList = Array.isArray(plugin.toolboxes) ? plugin.toolboxes : [];
@@ -1441,19 +1491,27 @@ function renderStudioPanel() {
     const bake = (mode) => {
       const p = params();
       const useTools = toolList.some((tb) => p.tools?.[tb.key]);
-      StudioRegistry.bakeVoices(id, { mode, params: useTools ? { ...p, toolSource: deepClone(getActiveVoice()) } : undefined });
+      // Append (default 'voice'): the new voices start from the active voice's start time, not 0 s / 추가: 활성 보이스 시작 시간에서
+      const src = getActiveVoice();
+      const timeOrigin = mode === 'append' && p.appendAt !== 'zero' && Number.isFinite(src?.startTime) ? src.startTime : 0;
+      const extra = { ...(useTools ? { toolSource: deepClone(src) } : {}), ...(timeOrigin > 0 ? { timeOrigin } : {}) };
+      StudioRegistry.bakeVoices(id, { mode, params: Object.keys(extra).length ? { ...p, ...extra } : undefined });
       hooks.fitAll();
       hooks.showToast(`${t('studio.generate')} · ${t(mode === 'append' ? 'studio.append' : 'studio.replace')}`);
     };
     mount.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3';
     mount.replaceChildren(el('details', { class: 'group' }, [
       el('summary', { class: 'cursor-pointer select-none text-xs font-bold uppercase tracking-wider text-fuchsia-300', 'data-help': `gen.${id}.panel`, text: `${t(`studio.${id}`) === `studio.${id}` ? plugin.name.en : t(`studio.${id}`)} · ${t('studio.generate')}` }),
-      el('div', { class: 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-3' }, controls),
+      el('div', { class: 'grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 pt-3' }, controls), // two columns: the panel sits in the narrow toolbox column / 좁은 툴박스 열이라 두 열
+      // Glissando: settings that differ voice by voice (list / envelope / curve engine) / 보이스별로 다른 설정
+      id === 'glissando' ? buildGlissandoPerVoice({ id, commit: commitGesture, push: (fn) => studioSyncers.push(fn), toast: (text, kind) => hooks.showToast(text, kind) }) : null,
       toolRow,
       el('div', { class: 'flex gap-2 pt-3' }, [
         el('button', { class: 'px-3 py-1 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-semibold', 'data-help': `gen.${id}.replace`, text: t('studio.replace'), on: { click: () => bake('replace') } }),
         el('button', { class: 'px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs', 'data-help': `gen.${id}.append`, text: t('studio.append'), on: { click: () => bake('append') } }),
       ]),
+      // Glissando: transforms, fill between, bindings and the analysis display for the voices that exist / 있는 보이스들에 대한 변환 · 채우기 · 묶기 · 분석 표시
+      id === 'glissando' ? buildGlissandoTools({ toast: (text, kind) => hooks.showToast(text, kind), push: (fn) => studioSyncers.push(fn) }) : null,
     ]));
   }
   studioSyncers.forEach((fn) => fn());
@@ -1476,6 +1534,7 @@ export function initPanels(h) {
   // checkbox that makes 2+ selected and Select all switch group edit on (in the mode last used).
   // 선택 · 그룹 편집 방식. 카드 체크박스로 2개 이상이 되거나 모두 선택하면 그룹 편집을 켠다.
   $('btnSelectAllVoices')?.addEventListener('click', () => {
+    if (allVoicesSelected()) { selectVoice(appState.activeVoiceId); return; }
     selectAllVoices();
     if (!appState.groupApplyMode) setPref('groupApplyMode', true, GROUP_SCOPE);
   });

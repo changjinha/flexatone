@@ -10,6 +10,8 @@
  * 모든 컨트롤에 data-help, 설정 편집은 활성 획 + 선택된 획 모두에 적용.
  */
 
+import { getFocusedInstance } from '../../core/manager-state.js';
+import { sanitizePitchGrid } from '../../modules/pitch-grid.js';
 import { lineLinkControl, createGhostToggle } from '../../ui/line-link.js';
 import { setLineLink } from '../../core/line-clip.js';
 import { GEOMETRY_KEYS } from './draw-engine.js';
@@ -21,15 +23,16 @@ import { LIQUIFY_TOOLS } from '../../modules/space-warp.js';
 import { appState, endHistoryGesture } from '../../core/state.js';
 import { StudioRegistry } from '../registry.js';
 import { el, num } from '../../ui/panels.js';
-import { createStudioControls, STUDIO_BTN as BTN } from '../../ui/studio-controls.js';
+import { createStudioControls, STUDIO_BTN as BTN, lvl } from '../../ui/studio-controls.js';
 import { createTrajectoryImportButton } from '../../ui/trajectory-ui.js';
 import { createStudioTremoloRack } from '../../ui/studio-tremolo.js';
+import { createLegatoRack } from '../../ui/legato-rack.js'; // Legato Join toolbox (① Generate) / 레가토 연결 툴박스
 import { createZoomBar, zoomViewPitch, zoomViewTime } from '../../ui/view-nav.js';
 import { createTimbreEditor } from '../../ui/timbre-editor.js';
 import { HELP_DB } from '../../ui/option-inspector.js';
 import {
   DRAW_ID, TOOLS, REVERSAL_MODES, SNAP_MODES, SCALE_IDS, GAIN_SOURCES, TIME_DIVS, PRESET_IDS, MAX_DRAW_VOICES,
-  createPresetStrokes, echoCanon, newStrokeId, offsetRaw, pathsToRaw, createStroke, countPieces, getProcessCount, STROKE_COLORS,
+  createPresetStrokes, echoCanon, newStrokeId, offsetRaw, pathsToRaw, createStroke, countPieces, getProcessCount, STROKE_COLORS, strokeWarpEnv, applyTransform,
 } from './draw-engine.js';
 import { getDrawParams, editDraw, getActiveStroke, getProcessedMap } from '../draw-studio.js';
 import { voiceGainControl } from '../../ui/voice-gain.js';
@@ -71,6 +74,9 @@ HELP_DB['draw.fx'] = {
 };
 
 /** SVG text → polylines (one per geometry element / sub-path) via the DOM. / SVG → 폴리라인 */
+/** The pitch grid of the Draw track on screen (Discretize toolbox), or the semitone grid. / 화면 드로우 트랙의 음고 격자 */
+const trackGrid = () => sanitizePitchGrid(getFocusedInstance('draw')?.quant?.pitch?.grid || { kind: 'equal', root: 60, step: 1 });
+
 export function sampleSvgPaths(text) {
   const parsed = new DOMParser().parseFromString(text, 'image/svg+xml');
   const src = parsed.querySelector('svg');
@@ -296,8 +302,8 @@ export function mountDrawWorkspace(root, hooks) {
       ...locateBtns,
       (() => { const g = createGhostToggle(); syncers.push(g.sync); return g; })(), // ◌ unplayed parts / 재생 안 하는 부분
       el('div', { class: 'w-36' }, [slider('draw.penWidth', 'draw.penWidth', () => num(getDrawParams().drawWidth, 0.7), (val) => setView((d) => { d.drawWidth = val; }), { min: 0, max: 1, step: 0.05, accent: 'accent-pink' })]),
-      labelled('draw.gridTime', select('draw.grid', TIME_DIVS.map((v) => [String(v), v ? `${v}s` : t('draw.off')]), () => String(getDrawParams().grid?.timeDiv ?? 0.5), (val) => { editDraw((d) => { d.grid = { ...d.grid, timeDiv: Number(val) }; }, { history: false }); }), 'draw.grid'),
-      toggle('draw.gridPitch', 'draw.grid', () => getDrawParams().grid?.pitchDiv !== 'off', () => editDraw((d) => { d.grid = { ...d.grid, pitchDiv: d.grid?.pitchDiv === 'off' ? 'semitone' : 'off' }; }, { history: false })),
+      lvl(2, labelled('draw.gridTime', select('draw.grid', TIME_DIVS.map((v) => [String(v), v ? `${v}s` : t('draw.off')]), () => String(getDrawParams().grid?.timeDiv ?? 0.5), (val) => { editDraw((d) => { d.grid = { ...d.grid, timeDiv: Number(val) }; }, { history: false }); }), 'draw.grid')),
+      lvl(2, toggle('draw.gridPitch', 'draw.grid', () => getDrawParams().grid?.pitchDiv !== 'off', () => editDraw((d) => { d.grid = { ...d.grid, pitchDiv: d.grid?.pitchDiv === 'off' ? 'semitone' : 'off' }; }, { history: false }))),
       // Shared zoom toolbar (ui/view-nav.js) / 공용 줌 툴바
       createZoomBar({ onPitch: (f) => setView((d) => zoomViewPitch(d.view, f)), onTime: (f) => setView((d) => zoomViewTime(d.view, f)), onBoth: (f) => zoom(f)(), onFit: fit }),
       direct,
@@ -381,14 +387,22 @@ export function mountDrawWorkspace(root, hooks) {
       el('h3', { class: 'text-xs font-bold uppercase tracking-wider text-sky-300', text: t('draw.drawingTitle') }),
       slider('draw.smooth', 'draw.smooth', sNum('smooth'), setSNum('smooth'), { min: 0, max: 1, step: 0.01, accent: 'accent-sky' }),
       fitInfo,
-      labelled('draw.reversal', select('draw.reversal', REVERSAL_MODES.map((m) => [m, t(`draw.reversal.${m}`)]), () => act()?.reversal || 'drop', (val) => editTargets((s) => { s.reversal = val; s.timeMode = val === 'arc' ? 'arc' : 'x'; })), 'draw.reversal'),
-      slider('draw.arcSpeed', 'draw.arcSpeed', sNum('arcSpeed'), setSNum('arcSpeed'), { min: 1, max: 60, step: 0.5, accent: 'accent-sky' }),
-      labelled('draw.snap', select('draw.snap', SNAP_MODES.map((m) => [m, t(`draw.snap.${m}`)]), () => act()?.pitchSnap || 'off', (val) => editTargets((s) => { s.pitchSnap = val; })), 'draw.snap'),
+      lvl(3, labelled('draw.reversal', select('draw.reversal', REVERSAL_MODES.map((m) => [m, t(`draw.reversal.${m}`)]), () => act()?.reversal || 'drop', (val) => editTargets((s) => { s.reversal = val; s.timeMode = val === 'arc' ? 'arc' : 'x'; })), 'draw.reversal')),
+      slider('draw.arcSpeed', 'draw.arcSpeed', sNum('arcSpeed'), setSNum('arcSpeed'), { level: 3, min: 1, max: 60, step: 0.5, accent: 'accent-sky' }),
+      labelled('draw.snap', select('draw.snap', SNAP_MODES.map((m) => [m, t(`draw.snap.${m}`)]), () => act()?.pitchSnap || 'off', (val) => editTargets((s) => { s.pitchSnap = val; if (val === 'grid' && !s.snapGrid) s.snapGrid = trackGrid(); })), 'draw.snap'),
+      (() => {
+        // Track grid: the stroke keeps its own copy of the Discretize pitch grid (a scale, a harmonic series, a
+        // ratio lattice …); ↻ copies the track's current grid again. / 획이 이산화 음고 격자의 사본을 보관, ↻로 다시 가져옴
+        const kind = el('span', { class: 'text-[11px] text-slate-400' });
+        const row = el('div', { class: 'flex items-center justify-between gap-2', dataset: { help: 'draw.snap' } }, [kind, el('button', { class: 'px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200', text: t('draw.snapGridTake'), on: { click: () => { editTargets((s) => { s.snapGrid = trackGrid(); }); } } })]);
+        syncers.push(() => { const s = act(); const on = s?.pitchSnap === 'grid'; row.classList.toggle('hidden', !on); if (on) kind.textContent = t('draw.snapGridKind', s.snapGrid?.kind || 'equal'); });
+        return row;
+      })(),
       el('div', { class: 'flex items-center justify-between gap-2 text-[11px] text-slate-300', dataset: { help: 'draw.scale' } }, [
         t('draw.scale'),
         el('div', { class: 'flex gap-1' }, [root, select('draw.scale', SCALE_IDS.map((m) => [m, t(`draw.scale.${m}`)]), () => act()?.scaleId || 'major', (val) => editTargets((s) => { s.scaleId = val; }))]),
       ]),
-      slider('draw.snapStrength', 'draw.snapStrength', sNum('snapStrength'), setSNum('snapStrength'), { min: 0, max: 1, step: 0.01, accent: 'accent-amber' }),
+      slider('draw.snapStrength', 'draw.snapStrength', sNum('snapStrength'), setSNum('snapStrength'), { level: 2, min: 0, max: 1, step: 0.01, accent: 'accent-amber' }),
     ]);
   }
 
@@ -409,8 +423,8 @@ export function mountDrawWorkspace(root, hooks) {
     return el('section', { class: SECTION }, [
       el('h3', { class: 'text-xs font-bold uppercase tracking-wider text-emerald-300', text: t('draw.soundTitle') }),
       slider('draw.baseGain', 'draw.baseGain', sNum('baseGain'), setSNum('baseGain'), { min: 0, max: 1.5, step: 0.01, accent: 'accent-emerald' }),
-      labelled('draw.gainSource', select('draw.gainSource', GAIN_SOURCES.map((m) => [m, t(`draw.gainSource.${m}`)]), () => act()?.gainSource || 'width', (val) => editTargets((s) => { s.gainSource = val; })), 'draw.gainSource'),
-      slider('draw.widthDepth', 'draw.widthDepth', sNum('widthDepth'), setSNum('widthDepth'), { min: 0, max: 1, step: 0.01, accent: 'accent-emerald' }),
+      lvl(2, labelled('draw.gainSource', select('draw.gainSource', GAIN_SOURCES.map((m) => [m, t(`draw.gainSource.${m}`)]), () => act()?.gainSource || 'width', (val) => editTargets((s) => { s.gainSource = val; })), 'draw.gainSource')),
+      slider('draw.widthDepth', 'draw.widthDepth', sNum('widthDepth'), setSNum('widthDepth'), { level: 2, min: 0, max: 1, step: 0.01, accent: 'accent-emerald' }),
       timbre,
     ]);
   }
@@ -426,14 +440,14 @@ export function mountDrawWorkspace(root, hooks) {
         el('button', { class: BTN, text: t('draw.resetTransform'), dataset: { help: 'draw.transform' }, on: { click: () => { editTargets((s) => { s.transform = { transpose: 0, stretch: 1, reverse: false, invert: false }; }); commit(); } } }),
       ]),
       slider('draw.transpose', 'draw.transpose', trNum('transpose'), setTrNum('transpose'), { min: -36, max: 36, step: 0.5, unit: 'st', accent: 'accent-violet' }),
-      slider('draw.stretch', 'draw.stretch', trNum('stretch'), setTrNum('stretch'), { min: 0.1, max: 4, step: 0.01, unit: '×', accent: 'accent-violet' }),
+      slider('draw.stretch', 'draw.stretch', trNum('stretch'), setTrNum('stretch'), { level: 2, min: 0.1, max: 4, step: 0.01, unit: '×', accent: 'accent-violet' }),
       el('div', { class: 'border-t border-slate-800 pt-2 flex flex-col gap-1.5', dataset: { help: 'draw.echo' } }, [
         el('span', { class: 'text-[11px] font-semibold text-violet-200', text: t('draw.echoTitle') }),
         el('div', { class: 'grid grid-cols-2 gap-x-3 gap-y-1' }, [
-          slider('draw.echoCount', 'draw.echo', echoNum('count'), setEcho('count'), { min: 1, max: 8, step: 1, accent: 'accent-violet' }),
-          slider('draw.echoDt', 'draw.echo', echoNum('dt'), setEcho('dt'), { min: 0, max: 4, step: 0.05, unit: 's', accent: 'accent-violet' }),
-          slider('draw.echoDp', 'draw.echo', echoNum('dp'), setEcho('dp'), { min: -12, max: 12, step: 0.5, unit: 'st', accent: 'accent-violet' }),
-          slider('draw.echoDecay', 'draw.echo', echoNum('decay'), setEcho('decay'), { min: 0.1, max: 1, step: 0.05, accent: 'accent-violet' }),
+          slider('draw.echoCount', 'draw.echo', echoNum('count'), setEcho('count'), { level: 2, min: 1, max: 8, step: 1, accent: 'accent-violet' }),
+          slider('draw.echoDt', 'draw.echo', echoNum('dt'), setEcho('dt'), { level: 2, min: 0, max: 4, step: 0.05, unit: 's', accent: 'accent-violet' }),
+          slider('draw.echoDp', 'draw.echo', echoNum('dp'), setEcho('dp'), { level: 2, min: -12, max: 12, step: 0.5, unit: 'st', accent: 'accent-violet' }),
+          slider('draw.echoDecay', 'draw.echo', echoNum('decay'), setEcho('decay'), { level: 2, min: 0.1, max: 1, step: 0.05, accent: 'accent-violet' }),
         ]),
         el('button', { class: BTN, text: `⟿ ${t('draw.echoApply')}`, dataset: { help: 'draw.echo' }, on: { click: echo } }),
       ]),
@@ -443,7 +457,7 @@ export function mountDrawWorkspace(root, hooks) {
   function buildImportRack() {
     return el('section', { class: SECTION }, [
       el('h3', { class: 'text-xs font-bold uppercase tracking-wider text-cyan-300', text: t('draw.importTitle') }),
-      slider('draw.importScale', 'draw.importScale', () => num(getDrawParams().importScale, 0.6), (val) => setView((d) => { d.importScale = val; }), { min: 0.1, max: 1, step: 0.05, accent: 'accent-cyan' }),
+      slider('draw.importScale', 'draw.importScale', () => num(getDrawParams().importScale, 0.6), (val) => setView((d) => { d.importScale = val; }), { level: 3, min: 0.1, max: 1, step: 0.05, accent: 'accent-cyan' }),
       el('div', { class: 'flex flex-wrap gap-1.5' }, Object.keys(DEMO_SVGS).map((k) => el('button', { class: BTN, text: t(`draw.demo.${k}`), dataset: { help: 'draw.importSvg' }, on: { click: () => importSvgText(DEMO_SVGS[k], t(`draw.demo.${k}`)) } }))),
       el('span', { class: 'text-[11px] text-slate-500', text: t('draw.importHint') }),
     ]);
@@ -455,6 +469,8 @@ export function mountDrawWorkspace(root, hooks) {
       titleKey: 'draw.fxTitle', hintKey: 'draw.fxHint', rackId: 'draw-fx', help: 'draw.fx', color: 'text-pink-300',
       get: () => getActiveStroke()?.fx ?? null,
       edit: (fn, opts = {}) => editDraw((d) => { const s = d.strokes.find((x) => x.id === d.activeStrokeId); if (s) { s.fx = s.fx || []; fn(s.fx); } }, { coalesceKey: opts.coalesceKey || null }),
+      // amount envelopes run over the stroke's own time span (the box its effects refer to) / 적용량 엔벨로프 = 획 자신의 시간 범위
+      span: () => { const s = getActiveStroke(); if (!s?.raw?.length) return [0, 1]; const e = strokeWarpEnv(applyTransform(s.raw.map((q) => ({ t: Number(q.t), p: Number(q.p), w: Number(q.w) })), s.transform)); return [e.t0, e.t1]; },
       toast: hooks.showToast,
     });
     syncers.push(r.sync);
@@ -512,7 +528,7 @@ export function mountDrawWorkspace(root, hooks) {
       buildHeader(),
       el('div', { class: 'grid grid-cols-1 lg:grid-cols-12 gap-3' }, [
         buildCanvasCol(),
-        el('div', { class: 'lg:col-span-4 flex flex-col gap-3 min-w-0' }, [buildStrokeList(params), buildDrawingRack(), buildSoundRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getDrawParams, edit: editDraw })), buildTransformRack(), buildFxBrush(), buildFxRack(), buildImportRack()]),
+        el('div', { class: 'lg:col-span-4 flex flex-col gap-3 min-w-0' }, [buildStrokeList(params), buildDrawingRack(), buildSoundRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getDrawParams, edit: editDraw, studio: 'draw' })), ((r) => { syncers.push(r.sync); return r.root; })(createLegatoRack({ get: getDrawParams, edit: editDraw, studio: 'draw' })), buildTransformRack(), buildFxBrush(), buildFxRack(), buildImportRack()]),
       ]),
     );
   }

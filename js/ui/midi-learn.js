@@ -95,7 +95,7 @@ function saveMaps() {
 // --------------------------------------------------------------------------
 
 const kindOf = (node) => (node.tagName === 'INPUT' ? `input:${node.type}` : node.tagName.toLowerCase());
-const inStudioArea = (node) => !node.closest('header, #transportBar, #viewPrefsBar, .mgr-panel, [class*="mgr-"]');
+const inStudioArea = (node) => !node.closest('header, #studioTabs, #transportBar, #viewPrefsBar, .mgr-panel, [class*="mgr-"]');
 
 /** Human label of a control: its help title, aria / title, or nearby text. / 컨트롤 이름 */
 function labelOf(node) {

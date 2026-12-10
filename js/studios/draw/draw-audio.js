@@ -14,6 +14,7 @@
  * 주파수 곡선은 베이킹과 같은 customPoints에서 샘플링 — 재생 시 캐시 조회만.
  */
 
+import { focusedPitchHook, eachBranch, vibratoFirst, vibThenDiscretize } from '../../modules/discretize.js';
 import { applyAdsrToCurve } from '../../core/adsr.js';
 import { timbreSpecAdsr } from '../../modules/timbre-spec.js';
 import { clamp } from '../../core/math-utils.js';
@@ -25,9 +26,11 @@ import { createToneSource, skipSampleRead } from '../../audio/sample-voice.js';
 import { createVoiceModEvaluator, voiceModFreqCurve, voiceModGainCurve, voiceModIndex } from '../../core/voice-mod.js';
 import { studioLiveOutput, connectStudioOutput } from '../../audio/studio-fx.js';
 import { getOutputBus, createOfflineOutput } from '../../audio/output-bus.js';
-import { ensureAudioCtx, getAudioCtx, encodeWav, triggerDownload, EXPORT_SAMPLE_RATE, createBrightShelf } from '../../audio/audio-engine.js';
+import { ensureAudioCtx, getAudioCtx, encodeWav, triggerDownload, EXPORT_SAMPLE_RATE, createBrightShelf, frameTime, quantumTime, windowPreFrames } from '../../audio/audio-engine.js';
+import { isTremoloOn } from '../../core/tremolo-config.js';
 import { createLiveTransport, fadeOutPass, soundKey } from '../../audio/live-transport.js';
 import { piecePitchAt, pieceGainAt } from './draw-engine.js';
+import { legatoOf, buildChains, chainReader, blendLin, registerLegatoSource } from '../../core/legato.js';
 import { getDrawParams, getProcessedMap, isStrokeAudible } from '../draw-studio.js';
 
 /** Same master gain live and offline → Export WAV = what you hear. / 실시간·오프라인 동일 */
@@ -41,7 +44,7 @@ const F_MAX = 20000;
  * (pitch kept): document second s sounds at s / timeScale; masks and warps are read in that real time.
  * 조각 하나 스케줄. timeScale = 템포 배속 (음고 유지): 문서 s초 → 실제 s/timeScale초, 마스크·곡률은 실제 시간.
  */
-export function schedulePiece(ctx, dest, stroke, piece, nowTime, cueSec, nodeList, waveCache, ampMask = null, pitchWarp = null, brightWarp = null, voiceMod = null, timeScale = 1) {
+export function schedulePiece(ctx, dest, stroke, piece, nowTime, cueSec, nodeList, waveCache, ampMask = null, pitchWarp = null, brightWarp = null, voiceMod = null, timeScale = 1, win = null) {
   const k = Number.isFinite(timeScale) && timeScale > 0 ? timeScale : 1;
   const end = piece.t0 + piece.dur;
   if (end <= cueSec + 1e-4) return false;
@@ -49,51 +52,124 @@ export function schedulePiece(ctx, dest, stroke, piece, nowTime, cueSec, nodeLis
   const playDur = end - from;
   if (playDur <= 0.01) return false;
   const delay = Math.max(0, piece.t0 - cueSec);
-  const key = JSON.stringify(stroke.timbre);
-  let wave = waveCache.get(key);
-  if (!wave) {
-    wave = createTimbreWave(ctx, stroke.timbre); // Mix or ƒ(x) (shared timbre synthesis) / 믹스 또는 ƒ(x)
-    waveCache.set(key, wave);
-  }
+  const waveOf = (timbre) => {
+    const key = JSON.stringify(timbre);
+    let wave = waveCache.get(key);
+    if (!wave) {
+      wave = createTimbreWave(ctx, timbre); // Mix or ƒ(x) (shared timbre synthesis) / 믹스 또는 ƒ(x)
+      waveCache.set(key, wave);
+    }
+    return wave;
+  };
+  const wave = waveOf(stroke.timbre);
+  // A joined piece of several timbres: one more oscillator per timbre, same frequency curve, crossfaded shares
+  // 여러 음색을 이은 조각: 음색마다 오실레이터 하나 더 (같은 주파수 곡선, 교차하는 몫)
+  const LG = piece.legato?.groups?.length > 1 ? piece.legato : null;
+  // A joined piece (Legato Join) reads its strokes' pieces through the chain / 이은 조각은 체인으로 읽음
+  const pitchAt = (sec) => itemPitchAt(piece, sec);
+  const gainAt = (sec) => itemGainAt(stroke, piece, sec);
   // Per-stroke Sampler: the stroke plays its sound-file region along its line (tape)
   // 획별 샘플러: 획이 선을 따라 사운드 파일 구간을 재생 (테이프)
   const osc = createToneSource(ctx, { sample: timbreSampleSpec(stroke.timbre), wave });
-  skipSampleRead(osc, (sec) => midiToFreq(piecePitchAt(piece, sec * k)), piece.t0 / k, from / k); // real time / 실제 시간
+  skipSampleRead(osc, (sec) => midiToFreq(pitchAt(sec * k)), piece.t0 / k, from / k); // real time / 실제 시간
   const g = ctx.createGain();
   const n = Math.max(24, Math.min(4096, Math.ceil(playDur * 200)));
   const fc = new Float32Array(n);
+  const shares = LG ? LG.groups.map(() => new Float32Array(n)) : null;
   const gc = new Float32Array(n);
   const realDur = playDur / k;
   const fade = Math.min(0.008, realDur * 0.1);
+  // Per-voice tremolo / vibrato on document time, so the pieces of one stroke stay continuous / 보이스별 변조 (문서 시간)
+  // Signal flow vibrato → Discretize: the curve is built without the discretization / 비브라토 → 이산화
+  const vm = createVoiceModEvaluator(voiceMod, voiceModIndex(stroke.id), pitchAt(piece.t0));
+  const vf = vibratoFirst('draw', pitchWarp, vm);
+  const warp = vf ? vf.base : pitchWarp;
   for (let i = 0; i < n; i++) {
     const loc = (i / (n - 1)) * playDur;
     const sec = from + loc;
     const real = sec / k;
     const rloc = loc / k;
-    const hz = midiToFreq(piecePitchAt(piece, sec));
-    fc[i] = clamp(pitchWarp ? pitchWarp(real, hz) : hz, F_MIN, F_MAX); // Manager Warp / 매니저 곡률
-    let gain = stroke.baseGain * pieceGainAt(piece, stroke, sec);
+    // Discretize time axis: the pitch is read at the held time (piecePitchAt holds inside the piece) / 이산화 시간 축: 붙잡은 시각의 음고
+    const hz = midiToFreq(pitchAt(warp?.time ? warp.time(real) * k : sec));
+    fc[i] = clamp(warp ? warp(real, hz) : hz, F_MIN, F_MAX); // Manager Warp / 매니저 곡률
+    let gain = gainAt(sec);
+    if (shares) { const w = LG.sharesAt(sec); for (let q = 0; q < shares.length; q++) shares[q][i] = w[q]; }
     if (rloc < fade) gain *= rloc / fade;
     if (realDur - rloc < fade) gain *= (realDur - rloc) / fade;
     if (ampMask) gain *= ampMask(real, fc[i]); // Manager shape mask (real sec, Hz) / 매니저 모양 마스크
     gc[i] = Math.max(0, gain);
   }
   const t0 = nowTime + delay / k;
-  // Per-voice tremolo / vibrato on document time, so the pieces of one stroke stay continuous / 보이스별 변조 (문서 시간)
-  const vm = createVoiceModEvaluator(voiceMod, voiceModIndex(stroke.id), piecePitchAt(piece, piece.t0));
-  osc.frequency.setValueCurveAtTime(voiceModFreqCurve(vm, fc, from, playDur), t0, realDur);
+  // `win` (renderDrawWindow): the context starts inside the timeline — event times are moved in frames
+  // (tx; txK for the Sampler's k-rate playback rate), as audio-engine.js does for its windows
+  // win: 창 렌더 — 컨텍스트가 타임라인 중간에서 시작하므로 이벤트 시각을 프레임 단위로 옮김
+  const tA = win ? win.tx(t0) : t0;
+  const tF = win && osc.isSample && !osc.pitchOnly ? win.txK(t0) : tA;
+  const fOut = vf
+    ? vibThenDiscretize(fc, vm, { vt0: from, vdur: playDur, real0: from / k, realDur, disc: vf.disc })
+    : voiceModFreqCurve(vm, fc, from, playDur);
+  osc.frequency.setValueCurveAtTime(fOut, tF, realDur);
+  const oscs = [osc, ...(LG ? LG.groups.slice(1).map((tm) => createToneSource(ctx, { wave: waveOf(tm) })) : [])];
+  for (let q = 1; q < oscs.length; q++) oscs[q].frequency.setValueCurveAtTime(fOut, tA, realDur); // phase-locked / 위상 고정
   g.gain.setValueAtTime(0, nowTime);
   applyAdsrToCurve(timbreSpecAdsr(stroke.timbre), gc, from - piece.t0, playDur, piece.dur); // timbre ADSR over the piece / 음색 ADSR
-  g.gain.setValueCurveAtTime(voiceModGainCurve(vm, gc, from, playDur), t0, realDur);
+  g.gain.setValueCurveAtTime(voiceModGainCurve(vm, gc, from, playDur), tA, realDur);
+  let into = g;
   if (brightWarp) { // Manager Warp brightness / 매니저 곡률 밝기
-    const sh = createBrightShelf(ctx, fc, (i) => (from + (i / (n - 1)) * playDur) / k, brightWarp, t0, realDur);
-    osc.connect(sh).connect(g).connect(dest);
+    const sh = createBrightShelf(ctx, fc, (i) => (from + (i / (n - 1)) * playDur) / k, brightWarp, tA, realDur);
+    sh.connect(g);
+    into = sh;
     if (nodeList) nodeList.push(sh);
-  } else osc.connect(g).connect(dest);
-  osc.start(t0);
-  osc.stop(t0 + realDur + 0.01);
-  if (nodeList) nodeList.push(osc, g);
+  }
+  g.connect(dest);
+  oscs.forEach((o, q) => {
+    if (!shares) { o.connect(into); return; }
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0, nowTime);
+    sg.gain.setValueCurveAtTime(shares[q], tA, realDur);
+    o.connect(sg).connect(into);
+    if (nodeList) nodeList.push(sg);
+  });
+  for (const o of oscs) { o.start(tA); o.stop(win ? win.tx(t0 + realDur + 0.01) : t0 + realDur + 0.01); }
+  if (nodeList) nodeList.push(...oscs, g);
   return true;
+}
+
+/** Pitch (MIDI) of a piece — or of a joined piece (Legato Join) — at a document second. / 조각의 음고 */
+export const itemPitchAt = (piece, sec) => (piece.legato ? piece.legato.pitchAt(sec) : piecePitchAt(piece, sec));
+/** Level of a piece with its stroke's base gain. / 획 기본 게인을 곱한 조각 레벨 */
+export const itemGainAt = (stroke, piece, sec) => (piece.legato ? piece.legato.gainAt(sec) : stroke.baseGain * pieceGainAt(piece, stroke, sec));
+
+/**
+ * Legato Join (core/legato.js, `params.legato`): pieces that meet back to back with the same sound
+ * (stroke timbre) become one joined piece — one oscillator, no fade at the joins; pitch (in log
+ * frequency) and level glide across each join. Sampler strokes never join.
+ * 레가토 연결: 같은 음색으로 맞닿은 조각들을 이은 조각 하나로 (오실레이터 하나, 접점 페이드 없음). 샘플러 획은 잇지 않음.
+ */
+function joinDrawPieces(params, items) {
+  const cfg = legatoOf(params);
+  if (!cfg) return items;
+  const fns = drawLegatoFns();
+  return buildChains(items, cfg, fns).map((ch) => {
+    if (ch.length < 2) return ch[0];
+    const rd = chainReader(ch, fns.spanOf, cfg.glideSec, { groupOf: ({ stroke }) => JSON.stringify(stroke.timbre) });
+    // MIDI is a log frequency: a linear blend of MIDI = a log-frequency glide / MIDI 선형 혼합 = 로그 주파수 글라이드
+    const pitchAt = (sec) => blendLin(rd.partsAt(sec), (p) => piecePitchAt(ch[p.k].piece, p.sec));
+    const gainAt = (sec) => blendLin(rd.partsAt(sec), (p) => ch[p.k].stroke.baseGain * pieceGainAt(ch[p.k].piece, ch[p.k].stroke, p.sec));
+    const groups = rd.groups.map((_, g) => ch[rd.groupIdx.indexOf(g)].stroke.timbre);
+    const sharesAt = (sec) => rd.groupWeights(rd.partsAt(sec));
+    return { stroke: { ...ch[0].stroke, baseGain: 1 }, piece: { t0: rd.s0, dur: rd.s1 - rd.s0, legato: { pitchAt, gainAt, groups, sharesAt }, joined: ch.length, id: ch.map((x) => x.id).join('+') } };
+  });
+}
+
+/** Legato piece functions (core/legato.js): id = "<stroke id>:<piece index>"; Sampler strokes never join. / 레가토 조각 함수 */
+function drawLegatoFns() {
+  return {
+    idOf: (it) => it.id,
+    spanOf: ({ piece }) => [piece.t0, piece.t0 + piece.dur],
+    keyOf: ({ stroke }) => (timbreSampleSpec(stroke.timbre) ? null : 'piece'),
+    pitchOf: ({ piece }, end) => piecePitchAt(piece, end ? piece.t0 + piece.dur : piece.t0),
+  };
 }
 
 /** Audible pieces and the end of the timeline. / 발음 조각과 타임라인 끝 */
@@ -102,13 +178,14 @@ export function getDrawTimeline(params = getDrawParams(), map = getProcessedMap(
   let endSec = 0;
   for (const s of params.strokes) {
     if (!isStrokeAudible(s, params)) continue;
-    for (const piece of map.get(s.id)?.pieces || []) {
-      items.push({ stroke: s, piece });
+    for (const [pi, piece] of (map.get(s.id)?.pieces || []).entries()) {
+      items.push({ stroke: s, piece, id: `${s.id}:${pi}` });
       endSec = Math.max(endSec, piece.t0 + piece.dur);
     }
   }
-  return { items, endSec };
+  return { items: joinDrawPieces(params, items), endSec, raw: items };
 }
+registerLegatoSource('draw', (params) => ({ items: getDrawTimeline(params).raw, fns: drawLegatoFns(), pitchAt: ({ piece }, sec) => piecePitchAt(piece, sec) }));
 
 /**
  * Master gain with a static headroom guard: the worst-case in-phase sum of every audible piece's
@@ -123,13 +200,18 @@ export function drawMasterGain(params = getDrawParams()) {
   for (let i = 0; i <= N; i++) {
     const sec = (i / N) * endSec;
     let sum = 0;
-    for (const { stroke, piece } of items) if (sec >= piece.t0 && sec <= piece.t0 + piece.dur) sum += Math.abs(stroke.baseGain) * pieceGainAt(piece, stroke, sec);
+    for (const { stroke, piece } of items) if (sec >= piece.t0 && sec <= piece.t0 + piece.dur) sum += Math.abs(itemGainAt(stroke, piece, sec));
     if (sum > peak) peak = sum;
   }
   return peak * DRAW_MASTER > 0.98 ? 0.98 / peak : DRAW_MASTER;
 }
 
-export function scheduleDraw(ctx, dest, { params = getDrawParams(), nowTime, cueSec, nodeList, ampMask = null, pitchWarp = null, brightWarp = null, timeScale = 1 }) {
+/** scheduleDraw once per branch of the Signal flow (modules/discretize.js eachBranch: parallel patches are heard). / 시그널 플로우 가지마다 */
+export function scheduleDraw(ctx, dest, opts) {
+  return eachBranch('draw', ctx, dest, (d) => scheduleDrawBranch(ctx, d, opts), opts?.nodeList);
+}
+
+function scheduleDrawBranch(ctx, dest, { params = getDrawParams(), nowTime, cueSec, nodeList, ampMask = null, pitchWarp = null, brightWarp = null, timeScale = 1 }) {
   const waveCache = new Map();
   let n = 0;
   for (const { stroke, piece } of getDrawTimeline(params).items) if (schedulePiece(ctx, dest, stroke, piece, nowTime, cueSec, nodeList, waveCache, ampMask, pitchWarp, brightWarp, params.voiceMod, timeScale)) n++;
@@ -147,7 +229,7 @@ const transport = createLiveTransport({
   plan: () => { const params = getDrawParams(); return { params, endSec: getDrawTimeline(params).endSec }; },
   masterGain: ({ params }) => drawMasterGain(params),
   output: (ctx) => studioLiveOutput(ctx, 'draw', () => getDrawParams().tremolo, getOutputBus(ctx)), // → studio output tremolo → bus / 스튜디오 출력 트레몰로 경유
-  schedule: (ctx, master, { params }, { when, fromSec, nodes }) => { scheduleDraw(ctx, master, { params, nowTime: when, cueSec: fromSec, nodeList: nodes }); },
+  schedule: (ctx, master, { params }, { when, fromSec, nodes }) => { scheduleDraw(ctx, master, { params, nowTime: when, cueSec: fromSec, nodeList: nodes, pitchWarp: focusedPitchHook('draw') }); },
 });
 
 export const isDrawPlaying = transport.isPlaying;
@@ -209,6 +291,62 @@ export async function renderDrawBuffer({ params = getDrawParams(), sampleRate = 
   connectStudioOutput(ctx, master, outputStage ? createOfflineOutput(ctx) : ctx.destination, params.tremolo); // same tremolo as live / 실시간과 같은 트레몰로
   scheduleDraw(ctx, master, { params, nowTime: 0, cueSec: 0, ampMask, pitchWarp, brightWarp, timeScale: k });
   return ctx.startRendering();
+}
+
+// --------------------------------------------------------------------------
+// Windowed offline render / 창 단위 오프라인 렌더
+// The same sound as renderDrawBuffer (outputStage off), produced one frame window at a time (see the windowed
+// render of audio-engine.js). A piece is one oscillator with its own curves and nothing carries from piece to
+// piece, so a window schedules whole the pieces that reach it, in a context that starts a whole number of
+// 128-frame quanta into the timeline, and keeps its own frames. A long piece is rendered once per window it
+// reaches: render those apart, whole (`only`), and add. Not for documents with the studio output tremolo (its
+// LFO runs from the context's start): createDrawWindowPlan returns null there.
+// renderDrawBuffer와 같은 소리를 창 단위로. 조각은 서로 독립이므로 창에 걸친 조각만 통째로 스케줄. 스튜디오 출력
+// 트레몰로가 켜진 문서는 대상 아님 (null).
+// --------------------------------------------------------------------------
+
+/** What the windows of one Draw document share (options of renderDrawBuffer), or null. / 창들이 공유하는 계획 */
+export function createDrawWindowPlan({ params = getDrawParams(), sampleRate = EXPORT_SAMPLE_RATE, channels = 2, ampMask = null, pitchWarp = null, brightWarp = null, timeScale = 1 } = {}) {
+  const { items, endSec } = getDrawTimeline(params);
+  if (endSec <= 0.02 || !items.length || isTremoloOn(params.tremolo)) return null;
+  if (!(globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext)) return null;
+  const k = Number.isFinite(timeScale) && timeScale > 0 ? timeScale : 1;
+  return { params, sampleRate, channels, items, endSec, k, totalFrames: Math.ceil((endSec / k + 0.05) * sampleRate), master: drawMasterGain(params), ampMask, pitchWarp, brightWarp };
+}
+
+/** [start, end] real seconds of a piece of the plan. / 조각의 실제 시작·끝 */
+export function drawItemSpan(plan, item) {
+  return [item.piece.t0 / plan.k, (item.piece.t0 + item.piece.dur) / plan.k];
+}
+
+/** Frames [f0, f1) of the document, one Float32Array per channel. `only(item)` limits the pieces. / 문서의 [f0, f1) 프레임 */
+export async function renderDrawWindow(plan, f0, f1, { only = null } = {}) {
+  const sr = plan.sampleRate;
+  const n = Math.max(0, f1 - f0);
+  const silent = () => Array.from({ length: plan.channels }, () => new Float32Array(n));
+  if (!n) return silent();
+  const t0 = f0 / sr;
+  const t1 = f1 / sr;
+  const sel = plan.items.filter((it) => { const [a, b] = drawItemSpan(plan, it); return b + 0.05 > t0 && a < t1 && (!only || only(it)); });
+  if (!sel.length) return silent();
+  let pre = t0;
+  const onFrame = [];
+  for (const it of sel) {
+    const a = it.piece.t0 / plan.k;
+    pre = Math.min(pre, a);
+    if (Number.isInteger(a * sr) && timbreSampleSpec(it.stroke.timbre)) onFrame.push(a * sr);
+  }
+  const preFrames = windowPreFrames(pre, sr, onFrame);
+  const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
+  const ctx = new Offline(plan.channels, f1 - preFrames, sr);
+  const master = ctx.createGain();
+  master.gain.value = plan.master;
+  master.connect(ctx.destination);
+  const win = { tx: (sec) => frameTime(sec * sr - preFrames, sr), txK: (sec) => quantumTime(sec, sr, preFrames) };
+  const waveCache = new Map();
+  eachBranch('draw', ctx, master, (d) => { for (const { stroke, piece } of sel) schedulePiece(ctx, d, stroke, piece, 0, 0, null, waveCache, plan.ampMask, plan.pitchWarp, plan.brightWarp, plan.params.voiceMod, plan.k, win); }); // per branch / 가지마다
+  const buf = await ctx.startRendering();
+  return Array.from({ length: plan.channels }, (_, c) => buf.getChannelData(c).slice(f0 - preFrames, f1 - preFrames));
 }
 
 export async function exportDrawWav({ download = true } = {}) {

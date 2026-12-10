@@ -24,6 +24,7 @@ import { StudioRegistry, MAX_GENERATED_VOICES } from './registry.js';
 import './draw/draw-i18n.js'; // merges EN/KO strings before the tabs are drawn / 탭 그리기 전에 문자열 병합
 import {
   DRAW_ID,
+  MAX_DRAW_VOICES,
   createDefaultDrawParams,
   normalizeStroke,
   processDoc,
@@ -76,6 +77,47 @@ export function editDraw(fn, { history = true, coalesceKey = null } = {}) {
   // 🔗 linked pieces of one stroke keep one drawn shape (core/line-clip.js) / 링크된 조각은 같은 모양 유지
   if (before) syncLinkedAfterEdit(before, draft.strokes, GEOMETRY_KEYS, draft.activeStrokeId);
   return StudioRegistry.setParams(DRAW_ID, draft, { history, coalesceKey });
+}
+
+/**
+ * Add pitch lines as strokes (Import, Discretize → Bake): each line { name?, pts: [{ t (s), m (MIDI), w? }] }
+ * becomes a "direct" stroke — its points are the anchors, nothing is simplified or snapped — so the stroke
+ * can be edited with the Node tool afterwards. Returns the number of strokes added (the document holds at
+ * most MAX_DRAW_VOICES). / 음고 선을 획으로 추가 (가져오기·이산화 굽기): 점이 곧 앵커인 직접 모드 획. 추가한 획 수 반환.
+ */
+export function addLineStrokes(lines, { prefix = 'Line' } = {}) {
+  const made = [];
+  editDraw((d) => {
+    let tMax = d.view.tMax;
+    let lo = d.view.midiMin;
+    let hi = d.view.midiMax;
+    for (const ln of lines || []) {
+      if (d.strokes.length >= MAX_DRAW_VOICES) break;
+      const raw = [];
+      for (const q of ln?.pts || []) {
+        const t = Number(q.t);
+        const m = Number(q.m);
+        if (!Number.isFinite(t) || !Number.isFinite(m) || t < 0) continue;
+        if (raw.length && t <= raw[raw.length - 1].t) continue; // time must run forward / 시간은 앞으로만
+        raw.push({ t, p: m, w: Number.isFinite(Number(q.w)) ? Number(q.w) : 0.7 });
+      }
+      if (raw.length < 2 || raw[raw.length - 1].t - raw[0].t <= 0.02) continue;
+      const st = createStroke(d.strokes.length, raw, null);
+      st.name = String(ln.name || `${prefix} ${made.length + 1}`).slice(0, 40);
+      st.direct = true;
+      st.gainSource = raw.some((q) => q.w !== 0.7) ? 'width' : 'fixed';
+      d.strokes.push(st);
+      made.push(st.id);
+      tMax = Math.max(tMax, raw[raw.length - 1].t + 0.5);
+      for (const q of raw) { lo = Math.min(lo, q.p - 2); hi = Math.max(hi, q.p + 2); }
+    }
+    if (made.length) {
+      d.activeStrokeId = made[0];
+      d.selectedIds = made.slice();
+      d.view = { ...d.view, tMax, midiMin: Math.max(0, lo), midiMax: Math.min(135, hi) };
+    }
+  });
+  return made.length;
 }
 
 export function getActiveStroke(params = getDrawParams()) {

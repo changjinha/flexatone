@@ -14,6 +14,7 @@ import { nodesFromPoints } from '../../modules/spline3d.js';
 import {
   createSource, createSpacePreset, createDefaultSpaceParams, normalizeSpaceDoc, bakeSource, bakeSpace, getSpaceBakeCount,
   getKinematics, solveEmission, sampleBake, effectiveC, convertPathToSpline, motionSummary, SPACE_PRESETS, airCutoff,
+  listenerFrame,
 } from './space-engine.js';
 import { createLane, laneValue, laneNorm, normalizeLane, pointsFromFunction } from './space-lanes.js';
 import { orthoView, perspView, hitNode, moveNode, moveHandle, insertNode, deleteNodes, setSplineDims, worldNodes, liftForZ } from './space-views.js';
@@ -289,6 +290,14 @@ registerSelfCheck('space-a: views — ortho round trip, node picking and edits o
   a.ok(pv.project({ x: 0, y: 40, z: 0 }).depth > pv.project({ x: 0, y: -40, z: 0 }).depth, 'perspective: farther points have a larger depth');
   a.ok(pv.project({ x: 0, y: 0, z: 20 }).y < pv.project({ x: 0, y: 0, z: 0 }).y, 'perspective: up is up');
   a.ok(pv.project({ x: 20, y: 0, z: 0 }).x > pv.project({ x: -20, y: 0, z: 0 }).x, 'perspective: +x is to the right at azimuth 0');
+  // Listener lock: the scene turns about the listener so that its front keeps the view's +y / 청취자 고정
+  const Lp = { x: 12, y: -7, z: 3 };
+  const fr = listenerFrame(70, 20, -15);
+  const lk = perspView(640, 400, { x: 0, y: 0, z: 0 }, 100, { az: 0, el: 30, dist: 1 }, null, 1, { m: [...fr.r, ...fr.f, ...fr.u], pivot: Lp });
+  const same = (p, q, msg) => a.ok(Math.abs(p.x - q.x) < 1e-6 && Math.abs(p.y - q.y) < 1e-6, msg);
+  same(lk.project(Lp), pv.project(Lp), 'listener lock: the listener itself stays where it is');
+  same(lk.project({ x: Lp.x + 10 * fr.f[0], y: Lp.y + 10 * fr.f[1], z: Lp.z + 10 * fr.f[2] }), pv.project({ x: Lp.x, y: Lp.y + 10, z: Lp.z }), 'listener lock: a point in front of the listener is drawn along +y');
+  same(lk.project({ x: Lp.x + 10 * fr.r[0], y: Lp.y + 10 * fr.r[1], z: Lp.z + 10 * fr.r[2] }), pv.project({ x: Lp.x + 10, y: Lp.y, z: Lp.z }), 'listener lock: its right is drawn along +x');
 }, { group: 'studio' });
 
 registerSelfCheck('space-a: speed envelope samples (vis-viva) and effective speed of sound', (a) => {

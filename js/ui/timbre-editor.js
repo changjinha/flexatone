@@ -7,10 +7,13 @@
  *   Mix  : five sliders (Sine, Tri, Saw, Square, Rich)
  *   ƒ(x) : one cycle from a formula of x ∈ [0, 1) or from a Glissando voice's curve, with a live
  *          preview and the formula error (a broken formula keeps sounding as the Mix)
- *   Sample: (opt-in, `binding.sample: true`) the per-voice Sampler (ui/sample-editor.js). Only studios
- *          whose timbre belongs to one voice opt in (Draw, Tempo, Space, Field) — a Sampler is never
- *          studio-wide. Its edits go through `binding.sampleEdit` (one voice) when given.
- *          보이스별 샘플러. 음색이 보이스 하나에 속하는 스튜디오만 사용 (스튜디오 전체에는 적용하지 않음).
+ *   Sample: (opt-in, `binding.sample: true`) the Sampler (ui/sample-editor.js). Studios whose timbre
+ *          belongs to one voice (Draw, Tempo, Space, Field) edit that voice's sample; its edits go
+ *          through `binding.sampleEdit` (one voice) when given. Chaos has one timbre for all voices:
+ *          there the sample is shared by default and a voice may get its own — the studio puts its
+ *          "which voice" row in `binding.sampleExtra`, shown above the sample panel.
+ *          샘플러. 음색이 보이스 하나에 속하는 스튜디오는 그 보이스의 샘플을 편집. 카오스는 음색이 하나라서
+ *          기본은 공용 샘플이고 보이스마다 따로 둘 수 있음 (대상 선택 줄 = binding.sampleExtra).
  * The editor is studio-agnostic: it reads and edits a timbre spec (modules/timbre-spec.js) through
  * the binding, so undo, coalescing and "which voice" stay the studio's business.
  * 편집기는 바인딩을 통해 음색 스펙만 읽고 고치므로, 실행 취소·대상 보이스는 각 스튜디오가 결정.
@@ -18,7 +21,7 @@
 
 import { t } from '../core/i18n.js';
 import { appState, endHistoryGesture, TIMBRE_WAVES } from '../core/state.js';
-import { timbreSpecMode, timbreSpecFunc, timbreSpecCoefficients, timbreSpecPreview } from '../modules/timbre-spec.js';
+import { timbreSpecMode, timbreSpecFunc, timbreSpecCoefficients, timbreSpecPreview, TIMBRE_PRESETS, matchTimbrePreset } from '../modules/timbre-spec.js';
 import { normalizeSampleSpec } from '../modules/sample-source.js';
 import { el, syncValue, num } from './panels.js';
 import { createDefaultVoice } from '../core/state.js';
@@ -39,6 +42,8 @@ const SEG_OFF = 'px-2 py-0.5 rounded text-slate-400 hover:text-white transition'
  *   idPrefix?: string                                           prefix of the undo-coalescing keys
  *   sample?: boolean                                            show the per-voice Sample tab
  *   sampleEdit?: (fn, key?) => void                             like `edit`, but for the active voice only
+ *   sampleHintKey?: string                                      i18n key of the sample panel's hint (default 'sample.hint')
+ *   sampleExtra?: HTMLElement                                   studio row shown above the sample panel (Sample tab only)
  *   toast?: (msg: string) => void
  * }} binding
  * @returns {{ root: HTMLElement, sync: () => void }} call `sync` from the studio's render
@@ -61,6 +66,7 @@ export function createTimbreEditor(binding) {
       get: () => spec().sample,
       edit: (fn, k) => editOne((s) => { s.sample = normalizeSampleSpec(s.sample); fn(s.sample); }, k ? `${prefix}-${k}` : null),
       toast: binding.toast,
+      hintKey: binding.sampleHintKey,
     })
     : null;
   const head = el('div', { class: 'flex items-center justify-end' }, [
@@ -83,6 +89,20 @@ export function createTimbreEditor(binding) {
       el('span', { class: `text-[10px] font-semibold ${LABEL[w]}`, text: t(`timbre.${w}`) }), r, val,
     ]);
   }));
+
+  // ---- Mix presets (the same chips as the Glissando panel) / 믹스 프리셋 (글리산도 패널과 같은 칩)
+  const PRESET_ON = 'px-1.5 py-0.5 rounded border text-[10px] transition bg-violet-600 border-violet-500 text-white font-semibold';
+  const PRESET_OFF = 'px-1.5 py-0.5 rounded border text-[10px] transition bg-slate-950 border-slate-800 text-slate-300 hover:text-white hover:border-slate-600';
+  const presetBtns = TIMBRE_PRESETS.map((p) => el('button', {
+    class: PRESET_OFF,
+    dataset: { timbrePreset: p.id },
+    title: t('timbre.presetTip'),
+    text: t(`timbre.preset.${p.id}`),
+    on: { click: () => { binding.edit((s) => { s.mode = 'mix'; Object.assign(s, p.mix); }); commit(); } },
+  }));
+  const presets = el('div', { class: 'flex flex-wrap items-center gap-1', dataset: { help: 'gliss.timbrePreset' } }, [
+    el('span', { class: 'text-[10px] text-slate-500 mr-0.5', text: t('timbre.preset') }), ...presetBtns,
+  ]);
 
   // ---- ƒ(x): source, formula / voice, preview, error
   const selSource = el('select', { class: 'bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-xs', on: { change: (e) => { binding.edit((s) => { s.func = { ...timbreSpecFunc(s), source: e.target.value }; }); commit(); } } }, [
@@ -107,6 +127,8 @@ export function createTimbreEditor(binding) {
   ]);
 
   if (sampleEd) sampleEd.root.classList.add('hidden');
+  const sampleExtra = sampleEd && binding.sampleExtra ? binding.sampleExtra : null;
+  if (sampleExtra) sampleExtra.classList.add('hidden');
 
   // ---- ADSR envelope (core/adsr.js), the same block as the Glissando timbre toolbox. `binding.joins`:
   // the studio has lines that join back to back (else ↻ Restart stays off and says why).
@@ -156,7 +178,7 @@ export function createTimbreEditor(binding) {
     const ctx = adsrPic.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    ctx.strokeStyle = a.on ? '#a78bfa' : '#475569';
+    ctx.strokeStyle = a.on ? '#a78bfa' : '#4a5361';
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     for (let i = 0; i <= w; i++) {
@@ -166,7 +188,7 @@ export function createTimbreEditor(binding) {
     ctx.stroke();
   }
 
-  const root = el('div', { class: 'flex flex-col gap-2 min-w-0' }, [head, mix, func, sampleEd?.root, adsrBox]);
+  const root = el('div', { class: 'flex flex-col gap-2 min-w-0' }, [head, presets, mix, func, sampleExtra, sampleEd?.root, adsrBox]);
 
   function drawPreview(s) {
     const w = canvas.clientWidth;
@@ -176,9 +198,9 @@ export function createTimbreEditor(binding) {
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = '#0b0d11';
     ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(148,163,184,0.2)';
+    ctx.strokeStyle = 'rgba(147,155,168,0.2)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, h / 2);
@@ -216,7 +238,14 @@ export function createTimbreEditor(binding) {
     func.classList.toggle('hidden', !isFunc);
     if (sampleEd) {
       sampleEd.root.classList.toggle('hidden', !isSample);
+      if (sampleExtra) sampleExtra.classList.toggle('hidden', !isSample);
       if (isSample) sampleEd.sync();
+    }
+    const lit = raw === 'mix' ? matchTimbrePreset(s) : '';
+    for (const b of presetBtns) {
+      const hit = b.dataset.timbrePreset === lit;
+      b.className = hit ? PRESET_ON : PRESET_OFF;
+      b.setAttribute('aria-pressed', hit ? 'true' : 'false');
     }
     for (const w of TIMBRE_WAVES) {
       const v = Number(s[w]) || 0;

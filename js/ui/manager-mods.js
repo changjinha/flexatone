@@ -134,14 +134,14 @@ function drawPreview(canvas, mod, C) {
   canvas.height = h * dpr;
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#020617';
+  ctx.fillStyle = '#0b0d11';
   ctx.fillRect(0, 0, w, h);
   if (!pv) return '';
   if (pv.times) {
     ctx.strokeStyle = 'rgba(251,191,36,.55)';
     for (const T of pv.times) { const x = (T / Math.max(1e-6, C)) * w; ctx.beginPath(); ctx.moveTo(x, h); ctx.lineTo(x, h - 6); ctx.stroke(); }
   }
-  ctx.strokeStyle = mod.on ? '#38bdf8' : '#475569';
+  ctx.strokeStyle = mod.on ? '#38bdf8' : '#4a5361';
   ctx.lineWidth = 1.4;
   ctx.beginPath();
   pv.v.forEach((v, i) => { const x = (i / (pv.v.length - 1)) * w; const y = h - 2 - v * (h - 4); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });

@@ -15,6 +15,15 @@
  *   Draw       strokes; mode 'brush' bends only around each stroke (radius)
  *   Chaos · Tempo · Fractal  the baked pitch lines (same as the Master View)
  *   Space      mode 'obs' : observed pitch (with Doppler) · mode 'src' : source pitch f_s
+ *   Grid       mode 'space'  : the coordinate deformation itself — every point (t, pitch) of a target is
+ *                              carried where the Grid's space puts it: pitch part → D, time part → the
+ *                              table's `shift` (used when the Warp's time drive is on). Only the first
+ *                              image of the stack: gates and copies (dots, stutter cuts, chroma) are not
+ *                              carried — "Re-draw in Grid" in the Warp row does that exactly.
+ *                              A Warp never swaps two pitches and never runs time back, so a map that
+ *                              folds (a turn beyond 90°, polar beyond half a turn, inversion, …) is
+ *                              flattened where it folds; images are kept inside the table's pitch range.
+ *              mode 'result' : the Grid's own deformed lines, like any line source
  *   Cloud      the rules, not the grains: centre c(t) = transposition, width·(1 − collapse) = scale
  *              around the centre, optional pull toward the sieve pitches
  *   Wave       the precomputed field, not the ridges: 'disp' (u as displacement) or 'energy'
@@ -29,7 +38,7 @@ import { registerSelfCheck, createDefaultVoice } from '../core/state.js';
 import { midiToFreq } from '../core/units.js';
 import { getVoiceMidiAtNormT } from '../modules/curve-engine.js';
 import {
-  buildLineWarpTable, buildRuleWarpTable, buildGridWarpTable, buildAdvectionWarpTable, smoothWarpTable, createWarpTable, warpMidi,
+  buildLineWarpTable, buildRuleWarpTable, buildGridWarpTable, buildAdvectionWarpTable, buildSpaceWarpTable, smoothWarpTable, createWarpTable, warpMidi, warpShift,
 } from '../modules/pitch-warp.js';
 import { getPlayableTimeline } from './audio-engine.js';
 import { clipStudioLines } from './studio-clips.js';
@@ -39,8 +48,11 @@ import { VectorFieldPluginEngine, migrateFieldDoc } from '../studios/field/vecto
 import { createBakedRuntime, createRissetRuntime, stepRuntime, phaseToMidi } from '../studios/risset/risset-core.js';
 import { resolveRissetDoc } from '../studios/risset/risset-audio.js';
 import { getSpaceTimeline } from '../studios/space/space-audio.js';
-import { normalizeCloudParams, evalCloudCurve, getCurve, buildSieveSet, snapToSet } from '../studios/cloud/cloud-engine.js';
+import { normalizeCloudParams, cloudBandAt, buildSieveSet, snapToSet } from '../studios/cloud/cloud-engine.js';
 import { getWaveBake } from '../studios/wave-studio.js';
+import { getGridLines } from '../studios/grid-studio.js';
+import { sanitizeGridParams, gridDomain, gridEnv } from '../studios/grid/grid-engine.js';
+import { stackVariants, warpPoint, createWarpStage } from '../modules/space-warp.js';
 
 const hzToMidi = (hz) => (hz > 0 ? freqToMidi(hz) : NaN);
 const wrapSigned = (x) => x - Math.round(x);
@@ -51,7 +63,7 @@ const RISSET_SIM_RATE = 20;
 // Lines per studio / 스튜디오별 선
 // --------------------------------------------------------------------------
 
-function glissandoLines(doc) {
+export function glissandoLines(doc) {
   const voices = Array.isArray(doc?.voices) ? doc.voices : [];
   return getPlayableTimeline(voices).audible.map((v) => {
     const n = clamp(Math.ceil(v.duration * 20) + 1, 8, 240);
@@ -61,7 +73,7 @@ function glissandoLines(doc) {
   });
 }
 
-function fieldLines(params) {
+export function fieldLines(params) {
   const baked = getBakedMap(params);
   return (params.voices || []).filter((v) => isParticleAudible(v, params) && v.duration > 0.02).map((v) => {
     const pts = [];
@@ -77,7 +89,7 @@ function fieldLines(params) {
   });
 }
 
-function spaceSourceLines(params) {
+export function spaceSourceLines(params) {
   const { bake, audible } = getSpaceTimeline(params);
   const out = [];
   for (const src of audible) {
@@ -132,16 +144,14 @@ function lineTable(lines, warp, duration, extra = {}) {
 function cloudTable(params, warp, duration) {
   const p = normalizeCloudParams(params);
   const len = Math.max(0.1, p.length);
-  const centre = getCurve(p, 'center');
-  const width = getCurve(p, 'width');
-  const collapse = getCurve(p, 'collapse');
-  const w = (t) => evalCloudCurve(width, clamp(t / len, 0, 1), 'width') * (1 - clamp(evalCloudCurve(collapse, clamp(t / len, 0, 1), 'collapse'), 0, 1));
+  // the band as the generator sees it: centre ± width·(1 − collapse), or the tendency mask / 생성기가 보는 띠 (경향 마스크 포함)
+  const w = (t) => cloudBandAt(p, clamp(t / len, 0, 1)).w;
   let w0 = w(0);
   if (!(w0 > 0.05)) { w0 = 0; for (let i = 0; i <= 64; i++) w0 = Math.max(w0, w((i / 64) * len)); w0 = w0 > 0.05 ? w0 : 1; }
   const set = warp.sieve > 0 && p.pitch?.sieve?.enabled ? buildSieveSet(p.pitch.sieve, p.pitch.min, p.pitch.max) : null;
   return buildRuleWarpTable({
     duration,
-    centerAt: (t) => evalCloudCurve(centre, clamp(t / len, 0, 1), 'center'),
+    centerAt: (t) => cloudBandAt(p, clamp(t / len, 0, 1)).c,
     scaleAt: (t) => w(t) / w0,
     snap: set && set.length ? (m) => snapToSet(set, m) : null,
     snapStrength: warp.sieve,
@@ -157,6 +167,13 @@ function waveTable(params, warp, duration) {
     value: (f, i) => arr[f * bake.N + i], mode, amount: warp.amount,
   });
   return smoothWarpTable(table, warp.smooth);
+}
+
+function gridSpaceTable(params, warp, duration) {
+  const doc = sanitizeGridParams(params);
+  const env = gridEnv(doc, gridDomain(doc, getGridLines(doc))); // the same domain the studio shows / 스튜디오 화면과 같은 영역
+  const pre = stackVariants(doc.space, env);
+  return buildSpaceWarpTable({ duration, withTime: !!warp.gridTime, map: (t, m) => warpPoint(doc.space, t, m, env, pre) });
 }
 
 function fieldFlowTable(params, duration) {
@@ -186,6 +203,7 @@ export function buildWarpSourceTable(studio, params, warp, duration) {
     case 'field': return warp.mode === 'field' ? fieldFlowTable(params, dur) : lineTable(fieldLines(params), warp, dur);
     case 'draw': return lineTable(clipStudioLines('draw', params) || [], warp, dur, warp.mode === 'brush' ? { brush: true, radius: warp.radius } : {});
     case 'space': return lineTable(warp.mode === 'src' ? spaceSourceLines(params) : clipStudioLines('space', params) || [], warp, dur);
+    case 'grid': return warp.mode === 'result' ? lineTable(clipStudioLines('grid', params) || [], warp, dur) : gridSpaceTable(params, warp, dur);
     case 'cloud': return cloudTable(params, warp, dur);
     case 'wave': return waveTable(params, warp, dur);
     default: return lineTable(clipStudioLines(studio, params) || [], warp, dur); // chaos, tempo, fractal
@@ -220,7 +238,7 @@ function firstPitch(lines) {
 export function trackRefPitch(studio, params) {
   try {
     if (studio === 'risset') return params.baseMidi + params.spanSemitones * (Number(params.envCenter) || 0.5);
-    if (studio === 'cloud') { const p = normalizeCloudParams(params); return evalCloudCurve(getCurve(p, 'center'), 0, 'center'); }
+    if (studio === 'cloud') { const p = normalizeCloudParams(params); return cloudBandAt(p, 0).c; }
     return firstPitch(targetLines(studio, params)) ?? 60;
   } catch (err) {
     console.error('[Flexatone] warp reference pitch failed:', err);
@@ -274,7 +292,12 @@ export function voiceSolos(studio, params) {
 }
 
 const cache = new Map();
-const CACHE_MAX = 12;
+// One table per Warp track that is in use: a project with more Warp tracks than the cache holds rebuilt its
+// tables on every pass over the tracks (islands_11 has 38; the cache held 12). Bounded by count and by bytes.
+// 사용 중인 곡률 트랙마다 표 하나: 캐시보다 곡률 트랙이 많으면 트랙을 훑을 때마다 표를 다시 만들었음 → 개수·바이트로 제한
+const CACHE_MAX = 128;
+const CACHE_MAX_BYTES = 256e6;
+const tableBytes = (t) => (t && t.data ? t.data.byteLength : 0);
 
 /** Cached buildWarpSourceTable; `key` must name everything the table depends on. / 캐시된 표 */
 export function getWarpSourceTable(key, studio, params, warp, duration) {
@@ -292,7 +315,13 @@ export function getWarpSourceTable(key, studio, params, warp, duration) {
     table = null;
   }
   cache.set(key, table);
-  if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+  let bytes = 0;
+  for (const t of cache.values()) bytes += tableBytes(t);
+  while (cache.size > 1 && (cache.size > CACHE_MAX || bytes > CACHE_MAX_BYTES)) {
+    const oldest = cache.keys().next().value;
+    bytes -= tableBytes(cache.get(oldest));
+    cache.delete(oldest);
+  }
   return table;
 }
 
@@ -306,4 +335,63 @@ registerSelfCheck('Warp sources: a Glissando voice bends a drone, Risset frame m
   const w = { rest: 'start', after: 'hold', returnSec: 1, mode: 'frame' };
   a.near(warpMidi(buildWarpSourceTable('risset', rp, w, 8), 8, 60), 60, 0.01, 'frame: the endless glide alone does not bend');
   a.near(warpMidi(buildWarpSourceTable('risset', rp, { ...w, mode: 'rotate' }, 8), 8, 60), 60 + 0.05 * 8 * rp.spanSemitones, 0.05, 'rotate: the glide transposes (v·t·span)');
+}, { group: 'audio' });
+
+registerSelfCheck('Warp sources: a Grid track bends by its space (pitch part, and the time part when the time drive is on)', (a) => {
+  const doc = sanitizeGridParams({ source: { studio: 'own' }, range: { auto: false, pLo: 36, pHi: 84, length: 16 }, space: [createWarpStage('wave', { params: { ampSemi: 2, periodSec: 4, ampMs: 0 } })] });
+  const env = gridEnv(doc, gridDomain(doc, []));
+  const img = warpPoint(doc.space, 1, 60, env);
+  const w = { mode: 'space', rest: 'start', after: 'hold', returnSec: 1 };
+  const tab = buildWarpSourceTable('grid', doc, w, 8);
+  a.ok(Math.abs(img.m - 60) > 0.2, 'the wave stage moves the pitch');
+  a.near(warpMidi(tab, 1, 60), img.m, 0.05, 'the table carries a pitch where the space puts it');
+  a.ok(!tab.shift, 'time drive off: pitch only');
+  const tt = buildWarpSourceTable('grid', doc, { ...w, gridTime: true }, 8);
+  a.ok(!!tt.shift && Math.abs(warpShift(tt.shift, 3, 60)) < 0.05, 'time drive on: a time table (this stage does not move time)');
+  a.near(warpMidi(buildWarpSourceTable('grid', sanitizeGridParams({ source: { studio: 'own' } }), w, 8), 2, 60), 60, 1e-6, 'a flat space bends nothing');
+}, { group: 'audio' });
+
+registerSelfCheck('Warp sources: a Grid track with Axis scale / Affine / Coordinate system — the same pitches as the studio where the order is kept, flattened where the space folds', (a) => {
+  const mk = (type, params) => sanitizeGridParams({ source: { studio: 'own' }, range: { auto: false, pLo: 36, pHi: 84, length: 16 }, space: [createWarpStage(type, { params })] });
+  const w = { mode: 'space', rest: 'start', after: 'hold', returnSec: 1 };
+  const survey = (doc) => {
+    const env = gridEnv(doc, gridDomain(doc, []));
+    const tab = buildWarpSourceTable('grid', doc, w, 16);
+    let err = 0;
+    let order = true;
+    for (let t = 0.5; t < 16; t += 0.5) {
+      let prev = -Infinity;
+      for (let m = 24; m <= 96; m += 3) {
+        const out = warpMidi(tab, t, m);
+        if (!(out > prev)) order = false;
+        prev = out;
+        err = Math.max(err, Math.abs(out - warpPoint(doc.space, t, m, env).m));
+      }
+    }
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = 0; i < tab.data.length; i++) { const v = tab.data[i] + tab.lo + (i % tab.cols) * tab.step; if (v < lo) lo = v; if (v > hi) hi = v; }
+    return { err, order, finite: Number.isFinite(lo) && Number.isFinite(hi), inside: lo >= tab.lo - 1e-3 && hi <= tab.lo + (tab.cols - 1) * tab.step + (tab.cols - 1) * 0.05 + 1e-3 };
+  };
+  // order kept → the table is the studio's map / 순서가 유지되면 스튜디오와 같은 사상
+  const same = { 'hertz axis': ['axisScale', { pitchScale: 'hertz' }], 'mel axis': ['axisScale', { pitchScale: 'mel' }], 'pitch skew': ['affine', { angle: 0, skewPitch: 1 }], 'turn 15°': ['affine', { angle: 15 }], 'polar, half a turn': ['coords', { system: 'polar', cy: 0.1, size: 60 }] };
+  for (const [name, [type, params]] of Object.entries(same)) {
+    const r = survey(mk(type, params));
+    a.ok(r.finite && r.order && r.err < 0.05, `${name}: as in the studio (off by ${r.err.toFixed(3)} st at most)`);
+  }
+  // folds → flattened, but finite, ordered and inside the table / 접히는 사상 → 눌리지만 유한·순서 유지·범위 안
+  const folds = { 'turn 120°': ['affine', { angle: 120 }], 'polar, a whole turn': ['coords', { system: 'polar', turns: 1 }], 'log-polar': ['coords', { system: 'logPolar' }], parabolic: ['coords', { system: 'parabolic' }], elliptic: ['coords', { system: 'elliptic' }], bipolar: ['coords', { system: 'bipolar' }], inversion: ['coords', { system: 'inversion' }], 'polar inverse': ['coords', { system: 'polar', invert: true }] };
+  for (const [name, [type, params]] of Object.entries(folds)) {
+    const r = survey(mk(type, params));
+    a.ok(r.finite && r.order && r.inside, `${name}: finite, pitch order kept, inside the table's range`);
+  }
+  // time drive: the time part of a map that keeps time forward is carried / 시간 구동
+  const st = buildWarpSourceTable('grid', mk('affine', { angle: 0, scaleT: 2 }), { ...w, gridTime: true }, 16);
+  a.near(warpShift(st.shift, 12, 60), 10 - 12, 0.1, 'scale time ×2 about 8 s: at 12 s the content of 10 s is heard');
+  const tc = buildWarpSourceTable('grid', mk('axisScale', { pitchScale: 'semitone', timeCurve: 0.5 }), { ...w, gridTime: true }, 16);
+  a.near(warpShift(tc.shift, 4, 60), 8 - 4, 0.1, 'time curve 0.5 (u²): at 4 s the content of 8 s is heard');
+  const pol = buildWarpSourceTable('grid', mk('coords', { system: 'polar', turns: 1 }), { ...w, gridTime: true }, 16).shift.data;
+  let ok = true;
+  for (let i = 0; i < pol.length; i++) if (!Number.isFinite(pol[i])) ok = false;
+  a.ok(ok, 'a fold in time stays finite (held at the slowest speed)');
 }, { group: 'audio' });

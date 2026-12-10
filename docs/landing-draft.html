@@ -1,0 +1,232 @@
+<title>Flexatone Landing Draft</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+KR:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  :root {
+    --bg: #0c0e12; --surface: #12151b; --raised: #181c23; --line: #262b35;
+    --fg: #e8eaee; --muted: #9aa2af; --dim: #6b7380;
+    --accent: #7c9dff; --accent-ink: #0c0e12; --accent-soft: rgba(124, 157, 255, .14);
+    --v1: #7c9dff; --v2: #f4a35c; --v3: #5fd0a8; --v4: #e58fb4; --plot: #0a0c10; --grid: #1c2029;
+    color-scheme: dark;
+    padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f6f7f9; --surface: #ffffff; --raised: #eef0f4; --line: #d9dde4;
+      --fg: #12151b; --muted: #4f5866; --dim: #7a8391;
+      --accent: #2f55d4; --accent-ink: #ffffff; --accent-soft: rgba(47, 85, 212, .1);
+      --v1: #2f55d4; --v2: #c2620f; --v3: #0f8a64; --v4: #b83a78; --plot: #ffffff; --grid: #e6e9ee;
+      color-scheme: light;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f6f7f9; --surface: #ffffff; --raised: #eef0f4; --line: #d9dde4;
+    --fg: #12151b; --muted: #4f5866; --dim: #7a8391;
+    --accent: #2f55d4; --accent-ink: #ffffff; --accent-soft: rgba(47, 85, 212, .1);
+    --v1: #2f55d4; --v2: #c2620f; --v3: #0f8a64; --v4: #b83a78; --plot: #ffffff; --grid: #e6e9ee;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 'IBM Plex Sans', 'IBM Plex Sans KR', system-ui, sans-serif; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding-block: 0; padding-left: max(20px, env(safe-area-inset-left, 0px)); padding-right: max(20px, env(safe-area-inset-right, 0px)); }
+  [data-ui="ko"] [data-l="en"], [data-ui="en"] [data-l="ko"] { display: none; }
+  .mono { font-family: 'IBM Plex Mono', ui-monospace, monospace; }
+  h1, h2, h3 { text-wrap: balance; margin: 0; font-weight: 600; letter-spacing: -.01em; }
+  p { margin: 0; }
+
+  .draft { background: var(--accent-soft); border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+  .draft .wrap { padding-block: 8px; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
+  .lang { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .lang button { all: unset; cursor: pointer; padding: 2px 10px; font-size: 12px; color: var(--muted); }
+  .lang button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+  .lang button:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  header.top .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-block: 18px; }
+  .brand { font-weight: 600; letter-spacing: .01em; }
+  .brand small { color: var(--dim); font-weight: 400; margin-left: 8px; }
+
+  .hero .wrap { padding-block: 40px 56px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 40px; align-items: center; }
+  .hero h1 { font-size: clamp(30px, 4.6vw, 46px); line-height: 1.12; }
+  .hero p.lead { margin-top: 16px; color: var(--muted); font-size: 17px; max-width: 34em; }
+  .cta { margin-top: 26px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .btn { display: inline-block; padding: 9px 16px; border-radius: 9px; border: 1px solid var(--line); color: var(--fg); text-decoration: none; font-weight: 500; font-size: 15px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .cta .note { font-size: 13px; color: var(--dim); }
+  .plot { background: var(--plot); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; min-width: 0; }
+  .plot svg { display: block; width: 100%; height: auto; }
+  .plot figcaption { padding: 8px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  figure { margin: 0; }
+
+  section { border-top: 1px solid var(--line); }
+  section .wrap { padding-block: 52px; }
+  .kicker { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--accent); font-weight: 600; }
+  section h2 { font-size: clamp(22px, 3vw, 30px); margin-top: 8px; }
+  section p.sub { color: var(--muted); margin-top: 10px; max-width: 42em; }
+
+  .families { margin-top: 28px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .fam { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; min-width: 0; }
+  .fam h3 { font-size: 16px; }
+  .fam .how { color: var(--muted); font-size: 14px; margin-top: 4px; }
+  .fam ul { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 8px; }
+  .fam li { display: grid; grid-template-columns: 6.2em minmax(0, 1fr); gap: 10px; font-size: 14px; align-items: baseline; }
+  .fam li b { font-weight: 600; }
+  .fam li span.d { color: var(--muted); }
+
+  .ops { margin-top: 26px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .op { border-left: 2px solid var(--accent); padding: 2px 0 2px 14px; min-width: 0; }
+  .op h3 { font-size: 15px; }
+  .op p { color: var(--muted); font-size: 14px; margin-top: 4px; }
+
+  .facts { margin-top: 26px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 520px; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--dim); font-weight: 500; width: 13em; }
+  td { color: var(--fg); }
+  td small { color: var(--dim); display: block; }
+
+  footer .wrap { padding-block: 26px 40px; color: var(--dim); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; }
+
+  @media (max-width: 760px) {
+    .hero .wrap { grid-template-columns: minmax(0, 1fr); gap: 26px; padding-block: 24px 40px; }
+    .families, .ops { grid-template-columns: minmax(0, 1fr); }
+    section .wrap { padding-block: 40px; }
+  }
+</style>
+
+<div id="page" data-ui="en">
+  <div class="draft"><div class="wrap">
+    <span><span data-l="ko">초안 — 문구와 구성 검토용. 링크는 아직 비어 있습니다.</span><span data-l="en">Draft — for reviewing copy and structure. The links are not filled in yet.</span></span>
+    <span class="lang" role="group" aria-label="Language"><button type="button" data-set="en" aria-pressed="true">English</button><button type="button" data-set="ko" aria-pressed="false">한국어</button></span>
+  </div></div>
+
+  <header class="top"><div class="wrap">
+    <span class="brand">Flexatone<small class="mono"><span data-l="ko">브라우저 악기</span><span data-l="en">a browser instrument</span></small></span>
+  </div></header>
+
+  <div class="hero"><div class="wrap">
+    <div>
+      <h1><span data-l="ko">음표가 아니라 선으로 작곡합니다</span><span data-l="en">Compose with lines, not notes</span></h1>
+      <p class="lead">
+        <span data-l="ko">Flexatone은 시간 × 음높이 평면 위에 연속된 선(글리산도)을 그리고, 법칙으로 만들고, 공간째로 휘어서 음악을 만드는 도구입니다. 설치 없이 브라우저에서 열리고, 인터넷이 끊겨도 동작합니다.</span>
+        <span data-l="en">Flexatone makes music from continuous lines — glissandi — on a time × pitch plane: you draw them, grow them from a law, or bend the whole space they lie in. It opens in the browser with nothing to install, and keeps working offline.</span>
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="#open"><span data-l="ko">Flexatone 열기</span><span data-l="en">Open Flexatone</span></a>
+        <a class="btn" href="#studios"><span data-l="ko">스튜디오 둘러보기</span><span data-l="en">See the studios</span></a>
+        <span class="note"><span data-l="ko">계정 없음 · 데이터는 내 브라우저에만 저장</span><span data-l="en">No account · your work stays in your browser</span></span>
+      </div>
+    </div>
+    <figure class="plot">
+      <svg viewBox="0 0 560 330" role="img" aria-label="Time by pitch plot with four gliding lines">
+        <g stroke="var(--grid)" stroke-width="1">
+          <path d="M56 40H540M56 96H540M56 152H540M56 208H540M56 264H540"/>
+          <path d="M56 24V280M177 24V280M298 24V280M419 24V280M540 24V280" stroke-dasharray="2 4"/>
+        </g>
+        <g class="mono" font-size="10" fill="var(--dim)">
+          <text x="46" y="43" text-anchor="end">C6</text><text x="46" y="99" text-anchor="end">C5</text><text x="46" y="155" text-anchor="end">C4</text><text x="46" y="211" text-anchor="end">C3</text><text x="46" y="267" text-anchor="end">C2</text>
+          <text x="56" y="298" text-anchor="middle">0 s</text><text x="177" y="298" text-anchor="middle">2</text><text x="298" y="298" text-anchor="middle">4</text><text x="419" y="298" text-anchor="middle">6</text><text x="540" y="298" text-anchor="middle">8</text>
+        </g>
+        <g fill="none" stroke-width="2.4" stroke-linecap="round">
+          <path stroke="var(--v1)" d="M56 250C150 250 190 232 250 176S380 60 540 52"/>
+          <path stroke="var(--v2)" d="M56 208C140 208 200 206 260 178S400 120 540 118"/>
+          <path stroke="var(--v3)" d="M120 96C200 96 240 110 298 152S420 236 540 238"/>
+          <path stroke="var(--v4)" d="M298 152c14-16 26-16 40 0s26 16 40 0 26-16 40 0 26 16 40 0 26-16 40 0" stroke-width="1.8"/>
+        </g>
+        <g fill="var(--plot)" stroke-width="2">
+          <circle cx="56" cy="250" r="4" stroke="var(--v1)"/><circle cx="56" cy="208" r="4" stroke="var(--v2)"/><circle cx="120" cy="96" r="4" stroke="var(--v3)"/><circle cx="298" cy="152" r="4" stroke="var(--v4)"/>
+        </g>
+        <path d="M298 24V280" stroke="var(--fg)" stroke-width="1" opacity=".55"/>
+      </svg>
+      <figcaption class="mono"><span><span data-l="ko">시간 →</span><span data-l="en">time →</span></span><span><span data-l="ko">세 선이 4초에 C4에서 만나고, 네 번째 선이 그 음을 흔듭니다</span><span data-l="en">three lines meet on C4 at 4 s; a fourth one shakes that pitch</span></span></figcaption>
+    </figure>
+  </div></div>
+
+  <section id="studios"><div class="wrap">
+    <div class="kicker"><span data-l="ko">스튜디오 11개, 네 가지 방식</span><span data-l="en">Eleven studios, four ways</span></div>
+    <h2><span data-l="ko">선을 어떻게 얻느냐에 따라 나뉩니다</span><span data-l="en">Grouped by where the line comes from</span></h2>
+    <p class="sub"><span data-l="ko">모든 스튜디오는 같은 것을 내놓습니다: 시간에 따른 음높이의 선. 그래서 어느 스튜디오의 선이든 다른 스튜디오의 재료가 될 수 있습니다.</span><span data-l="en">Every studio produces the same thing — pitch as a line over time — so the line of any studio can become the material of another.</span></p>
+    <div class="families">
+      <div class="fam">
+        <h3><span data-l="ko">직접 그리기</span><span data-l="en">Written directly</span></h3>
+        <p class="how"><span data-l="ko">선의 모양을 내가 정합니다.</span><span data-l="en">You decide the shape of each line.</span></p>
+        <ul>
+          <li><b>Glissando</b><span class="d"><span data-l="ko">시작음·끝음·곡선으로 보이스를 하나씩</span><span data-l="en">voices one by one: start, end, curve</span></span></li>
+          <li><b>Draw</b><span class="d"><span data-l="ko">손으로 그은 획이 글리산도가 됩니다 (UPIC 방식)</span><span data-l="en">hand-drawn strokes become glissandi (UPIC style)</span></span></li>
+        </ul>
+      </div>
+      <div class="fam">
+        <h3><span data-l="ko">법칙에서</span><span data-l="en">Made by a law</span></h3>
+        <p class="how"><span data-l="ko">규칙을 정하면 선이 따라 나옵니다.</span><span data-l="en">You set a rule; the lines follow from it.</span></p>
+        <ul>
+          <li><b>Field</b><span class="d"><span data-l="ko">벡터장 위 입자의 궤적, 서로 끌고 미는 무리</span><span data-l="en">particles in a vector field; swarms that pull and push</span></span></li>
+          <li><b>Chaos</b><span class="d"><span data-l="ko">로렌츠·뢰슬러 끌개가 갈라지는 글리산도로</span><span data-l="en">Lorenz, Rössler attractors as diverging glissandi</span></span></li>
+          <li><b>Wave</b><span class="d"><span data-l="ko">음높이 축 위의 파동 방정식</span><span data-l="en">wave equations on the pitch axis</span></span></li>
+          <li><b>Fractal</b><span class="d"><span data-l="ko">자기유사 선: FIF, fBm, 칸토어, 노르고르 캐논</span><span data-l="en">self-similar lines: FIF, fBm, Cantor, Nørgård canon</span></span></li>
+        </ul>
+      </div>
+      <div class="fam">
+        <h3><span data-l="ko">분포에서</span><span data-l="en">Made by a distribution</span></h3>
+        <p class="how"><span data-l="ko">낱낱의 선이 아니라 무리의 통계를 정합니다.</span><span data-l="en">You set the statistics of a crowd, not each line.</span></p>
+        <ul>
+          <li><b>Cloud</b><span class="d"><span data-l="ko">확률 글리산도 구름: 밀도·분포·체 (크세나키스)</span><span data-l="en">stochastic glissando clouds: density, distributions, sieves (Xenakis)</span></span></li>
+        </ul>
+      </div>
+      <div class="fam">
+        <h3><span data-l="ko">공간을 바꾸기</span><span data-l="en">Changing the space</span></h3>
+        <p class="how"><span data-l="ko">선은 그대로 두고, 선이 놓인 좌표를 바꿉니다.</span><span data-l="en">The lines stay; the coordinates under them change.</span></p>
+        <ul>
+          <li><b>Risset</b><span class="d"><span data-l="ko">원형 음높이 공간의 끝없는 글리산도</span><span data-l="en">endless glissando on a circular pitch space</span></span></li>
+          <li><b>Grid</b><span class="d"><span data-l="ko">시간 × 음높이 평면 자체를 휘고 접기</span><span data-l="en">bends and folds the time × pitch plane itself</span></span></li>
+          <li><b>Tempo</b><span class="d"><span data-l="ko">하나의 주제를 여러 템포 곡선으로 (캐논)</span><span data-l="en">one subject at several tempo curves (canons)</span></span></li>
+          <li><b>Space</b><span class="d"><span data-l="ko">움직이는 음원의 도플러 글리산도</span><span data-l="en">Doppler glissandi from moving sources</span></span></li>
+        </ul>
+      </div>
+    </div>
+  </div></section>
+
+  <section><div class="wrap">
+    <div class="kicker"><span data-l="ko">스테이지</span><span data-l="en">Stage</span></div>
+    <h2><span data-l="ko">스튜디오들을 한 곡으로 묶는 곳</span><span data-l="en">Where the studios become one piece</span></h2>
+    <p class="sub"><span data-l="ko">Manager는 각 스튜디오의 결과를 트랙으로 올려 최대 10분 길이의 타임라인에 배치합니다. 모든 트랙이 하나의 시간 × 음높이 화면(Master View)에 함께 그려집니다.</span><span data-l="en">The Manager puts each studio's result on a track and arranges them on a timeline of up to ten minutes. Every track is drawn together on one time × pitch view, the Master View.</span></p>
+    <div class="ops">
+      <div class="op"><h3>Sends</h3><p><span data-l="ko">한 스튜디오의 선을 다른 스튜디오의 재료로 보냅니다. 여러 단계로 이어 붙일 수 있습니다.</span><span data-l="en">Send the line of one studio into another as its material, and chain several steps.</span></p></div>
+      <div class="op"><h3>Warp</h3><p><span data-l="ko">한 트랙이 소리를 내는 대신 다른 트랙들의 음높이 공간과 시간을 휩니다.</span><span data-l="en">A track stops sounding and bends the pitch space, and the time, of the other tracks instead.</span></p></div>
+      <div class="op"><h3>Discretize</h3><p><span data-l="ko">연속된 선을 격자에 맞춰 계단으로: 평균율, 음계, 배음렬, 비율 격자. 강도 0–100%.</span><span data-l="en">Step a continuous line onto a grid — equal steps, a scale, a harmonic series, a ratio lattice — by 0–100 %.</span></p></div>
+    </div>
+  </div></section>
+
+  <section><div class="wrap">
+    <div class="kicker"><span data-l="ko">사실</span><span data-l="en">Facts</span></div>
+    <h2><span data-l="ko">무엇이 들어오고 무엇이 나가는지</span><span data-l="en">What goes in, what comes out</span></h2>
+    <div class="facts"><table>
+      <tr><th><span data-l="ko">가져오기</span><span data-l="en">Import</span></th><td><span data-l="ko">MIDI, 표(CSV), 오디오의 음높이 추적 → 편집 가능한 Draw 획</span><span data-l="en">MIDI, tables (CSV), pitch tracked from audio → editable Draw strokes</span></td></tr>
+      <tr><th><span data-l="ko">내보내기</span><span data-l="en">Export</span></th><td><span data-l="ko">WAV, 트랙별 WAV, Master View 영상, 프로젝트 파일</span><span data-l="en">WAV, per-track WAV, video of the Master View, project files</span></td></tr>
+      <tr><th><span data-l="ko">길이</span><span data-l="en">Length</span></th><td><span data-l="ko">타임라인 최대 600초</span><span data-l="en">timeline up to 600 s</span></td></tr>
+      <tr><th><span data-l="ko">실행 환경</span><span data-l="en">Runs on</span></th><td><span data-l="ko">데스크톱 Chromium 계열 브라우저에서 확인</span><span data-l="en">checked on desktop Chromium browsers</span><small><span data-l="ko">Safari·Firefox·태블릿은 재설계 이후 아직 확인하지 않았습니다.</span><span data-l="en">Safari, Firefox and tablets have not been checked since the redesign.</span></small></td></tr>
+      <tr><th><span data-l="ko">오프라인</span><span data-l="en">Offline</span></th><td><span data-l="ko">한 번 받은 뒤에는 네트워크 요청 없음. 빌드 단계도 없습니다.</span><span data-l="en">no network requests once loaded; no build step either</span></td></tr>
+      <tr><th><span data-l="ko">언어</span><span data-l="en">Languages</span></th><td>English · 한국어</td></tr>
+      <tr><th><span data-l="ko">처음이라면</span><span data-l="en">New here</span></th><td><span data-l="ko">시작 화면의 예제, 보기 단계(Basic / Extended / All), ⌘K 명령 찾기</span><span data-l="en">examples on the start screen, view levels (Basic / Extended / All), ⌘K command search</span></td></tr>
+    </table></div>
+  </div></section>
+
+  <footer><div class="wrap">
+    <span>Flexatone</span>
+    <span class="mono"><span data-l="ko">초안 2026-12-02 · 스크린샷과 링크 자리 비어 있음</span><span data-l="en">draft 2026-12-02 · screenshots and links still to come</span></span>
+  </div></footer>
+</div>
+
+<script>
+  (function () {
+    var page = document.getElementById('page');
+    var buttons = page.querySelectorAll('.lang button');
+    function set(lang) {
+      page.setAttribute('data-ui', lang);
+      buttons.forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-set') === lang)); });
+      try { localStorage.setItem('fx-landing-lang-2', lang); } catch (e) {}
+    }
+    buttons.forEach(function (b) { b.addEventListener('click', function () { set(b.getAttribute('data-set')); }); });
+    var saved = null;
+    try { saved = localStorage.getItem('fx-landing-lang-2'); } catch (e) {} // English unless the visitor chose Korean
+    if (saved === 'en' || saved === 'ko') set(saved);
+  })();
+</script>

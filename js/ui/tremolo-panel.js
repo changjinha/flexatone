@@ -15,11 +15,22 @@ import { createDefaultTremolo,
   TREMOLO_RATE_ENGINES,
   normalizeTremolo,
   isTremoloOn,
+  createTremoloEnv,
+  normalizeTremoloEnv,
+  tremoloRateLimits,
+  TREMOLO_RATE_SLIDER,
+  TREMOLO_DB_SLIDER,
+  TREMOLO_DB_MAX,
 } from '../core/tremolo-config.js';
+import { createEnvelopeWindow } from './envelope-window.js';
+import { wideCheckbox, applySliderLimits } from './wide-toggle.js';
+import { isWide, toggleWide, wideLimits } from '../core/wide-range.js';
 import { sampleTremoloPreview } from '../modules/tremolo.js';
 import { evaluateVoiceGainAtNormT } from '../modules/gain-bus.js';
 import { createVoiceModRack } from './voice-mod-rack.js';
 import { StudioRegistry } from '../studios/registry.js';
+import { slotEngines } from '../modules/engine-traits.js';
+import { getEngineLabel } from '../modules/curve-engine.js';
 import { el, rangeRow, syncValue, commitGesture, num, setRegionTremoloBuilder } from './panels.js';
 
 const $ = (id) => document.getElementById(id);
@@ -71,7 +82,65 @@ export function mountTremolo(root, binding) {
 
   const c0 = cfg();
   const feat = { sweep: true, fade: true, sync: true, ...(binding.features || {}) };
+  // envelope windows of the last build on this root are released first / 이 루트의 이전 엔벨로프 창 해제
+  (root._tremWins || []).forEach((w) => w.destroy());
+  root._tremWins = [];
   const rows = [];
+  const wide = []; // envelope windows: full width under the grid / 엔벨로프 창: 격자 아래 전체 폭
+  /**
+   * "Envelope" checkbox of the rate or the depth; ticked, its window (x = the voice, y = the value in the unit).
+   * 속도·깊이의 엔벨로프 체크박스; 체크하면 그 창 (x = 보이스, y = 단위 값).
+   */
+  const envBox = (key) => {
+    const on = () => !!cfg()[key]?.on;
+    const box = el('input', { type: 'checkbox', class: 'accent-fuchsia-500', dataset: { tremEnv: key }, on: { change: () => {
+      binding.edit((c) => {
+        const n = normalizeTremolo(c);
+        const old = c[key];
+        if (old) { c[key] = { ...old, on: !old.on }; return; }
+        // a new envelope holds the slider value: nothing changes yet / 새 엔벨로프는 슬라이더 값 유지
+        if (key === 'rateEnv') c[key] = createTremoloEnv(key, n.rate, [Math.min(0.05, n.rate), Math.max(20, n.rate)]);
+        else c[key] = n.depthUnit === 'db' ? createTremoloEnv(key, n.depthDb, [0, Math.max(36, n.depthDb)]) : createTremoloEnv(key, n.depth, [0, 1]);
+      });
+      commitGesture();
+    } } });
+    syncers.push(() => { box.checked = on(); });
+    return el('label', { class: 'flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer shrink-0', 'data-help': 'trem.env' }, [box, el('span', { text: t('trem.env') })]);
+  };
+  const envWindow = (key) => {
+    if (!c0[key]?.on) return;
+    const db = c0.depthUnit === 'db';
+    const def = key === 'rateEnv' ? { unit: c0.rateUnit === 'beat' ? '/beat' : 'Hz', lo: 0.05, hi: 40 } : { unit: db ? 'dB' : '', lo: 0, hi: db ? 60 : 1 };
+    const w = createEnvelopeWindow({
+      title: t(key === 'rateEnv' ? 'trem.rateEnv' : 'trem.depthEnv'), color: '#f472b6', def, toggle: false, domains: null, id: `trem-${key}`,
+      limits: key === 'rateEnv' ? () => tremoloRateLimits(cfg()) : null, // ×15 of the rate / 속도 ×15
+      get: () => { const e = cfg()[key]; return e?.on ? { domain: null, dom: null, ...e } : null; },
+      edit: (fn, ck) => binding.edit((c) => { const l = { domain: null, dom: null, ...(normalizeTremoloEnv(c[key], key, c) || createTremoloEnv(key, 0)) }; fn(l); const { domain, dom, ...rest } = l; c[key] = normalizeTremoloEnv({ ...rest, on: true }, key, c); }, ck),
+      commit: commitGesture,
+      info: () => ({ range: [0, Math.max(0.05, binding.duration())] }),
+    });
+    // x is the voice itself: no x-range boxes / x는 보이스 자체: x 범위 칸 없음
+    for (const n of w.root.querySelectorAll('input[data-help="env.xrange"]')) { n.hidden = true; if (n.nextElementSibling?.textContent === '…') n.nextElementSibling.hidden = true; }
+    if (key === 'depthEnv') for (const n of w.root.querySelectorAll('button[data-help="env.range"]')) n.hidden = true; // depth: linear only / 깊이는 선형만
+    syncers.push(w.sync);
+    root._tremWins.push(w);
+    wide.push(el('div', { class: 'rounded-lg border border-fuchsia-900/50 bg-slate-950/50 p-1.5', 'data-help': 'trem.env' }, [w.root]));
+  };
+  /** A slider that an envelope can replace: dimmed and locked while it is on. / 엔벨로프가 대신하면 잠기는 슬라이더 */
+  const withEnv = (node, key) => {
+    if (!feat.sweep) return node;
+    const inputs = [...node.querySelectorAll('input')];
+    syncers.push(() => { const mv = !!cfg()[key]?.on; for (const n of inputs) n.disabled = mv; node.classList.toggle('opacity-60', mv); node.title = mv ? t('trem.envMoving') : ''; });
+    node.classList.add('flex-1', 'min-w-0');
+    // ×15: the rate (Hz or per beat), the depth in dB (up to its 60 dB limit; the amp depth is 0 … 1 by nature)
+    // ×15: 속도, dB 깊이 (60 dB 한계까지; 진폭 깊이는 본래 0 … 1)
+    const wKey = key === 'rateEnv' ? 'rate' : c0.depthUnit === 'db' ? 'depth' : null;
+    const wide = wKey ? wideCheckbox({ get: () => isWide(cfg(), wKey), toggle: () => { binding.edit((c) => { toggleWide(c, wKey); }); commitGesture(); }, push: (fn) => syncers.push(fn), dataset: { tremWide: wKey } }) : null;
+    return el('div', { class: 'flex items-end gap-2 min-w-0' }, [node, envBox(key), wide].filter(Boolean));
+  };
+  /** Slider limits that follow the ×15 flag. / ×15 플래그를 따르는 슬라이더 한계 */
+  const wideRange = (node, lim) => { syncers.unshift(() => applySliderLimits(node, lim())); return node; };
+  const rateLim = () => (isWide(cfg(), 'rate') ? tremoloRateLimits(cfg()) : TREMOLO_RATE_SLIDER);
   rows.push(select('trem.shape', 'shape', TREMOLO_SHAPES.map((s) => ({ value: s, label: t(`trem.shape.${s}`) })), 'trem.shape'));
   // Rate unit: Hz, or tempo-synced (cycles per beat at a BPM) / 속도 단위: Hz 또는 템포 동기
   const unitToggle = (u) => toggle(`trem.rateUnit.${u}`, () => cfg().rateUnit === u, () => { set({ rateUnit: u }); commitGesture(); });
@@ -90,16 +159,32 @@ export function mountTremolo(root, binding) {
     syncers.push(() => { const c = cfg(); const hit = DIVS.find(([v]) => v === c.rate && v === c.rateEnd); syncValue(sel, hit ? String(hit[0]) : ''); });
     rows.push(el('label', { class: 'flex items-center justify-between gap-2 text-[11px] text-slate-300', 'data-help': 'trem.division' }, [t('trem.division'), sel]));
   }
-  rows.push(range(beat ? 'trem.rateBeat' : 'trem.rate', 'rate', 0.05, 20, 0.05, 'trem.rate'));
-  if (feat.sweep) rows.push(range(beat ? 'trem.rateEndBeat' : 'trem.rateEnd', 'rateEnd', 0.05, 20, 0.05, 'trem.rateEnd'));
-  if (feat.sweep) rows.push(select('trem.rateEngine', 'rateEngine', TREMOLO_RATE_ENGINES.map((s) => ({ value: s, label: t(`trem.ease.${s}`) })), 'trem.rateEngine'));
+  rows.push(withEnv(wideRange(range(beat ? 'trem.rateBeat' : 'trem.rate', 'rate', 0.05, 20, 0.05, 'trem.rate'), rateLim), 'rateEnv'));
+  // a drawn rate replaces the sweep: End rate and its easing are not shown then / 그린 속도가 스윕을 대신함
+  const sweepShown = feat.sweep && !c0.rateEnv?.on;
+  if (sweepShown) rows.push(wideRange(range(beat ? 'trem.rateEndBeat' : 'trem.rateEnd', 'rateEnd', 0.05, 20, 0.05, 'trem.rateEnd'), rateLim));
+  if (sweepShown) {
+    // 'linear' + the shared function list; an engine that cannot be used stays in the list, switched off, with the reason
+    // 직선 + 공용 함수 목록; 쓸 수 없는 엔진은 사유와 함께 꺼진 채 목록에 남음
+    const sel = el('select', { class: 'bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-[11px] min-w-0 max-w-[60%]', on: { change: (e) => { set({ rateEngine: e.target.value }); commitGesture(); } } }, [
+      el('option', { value: 'linear', text: t('trem.ease.linear') }),
+      ...slotEngines('tremolo.rate').map((e) => {
+        const o = el('option', { value: e.id, text: e.ok ? getEngineLabel(e.id) : `${getEngineLabel(e.id)} — ${t(e.reasonKey)}` });
+        if (!e.ok) o.disabled = true;
+        return o;
+      }),
+    ]);
+    syncers.push(() => syncValue(sel, cfg().rateEngine));
+    rows.push(el('label', { class: 'flex items-center justify-between gap-2 text-[11px] text-slate-300 min-w-0', 'data-help': 'trem.rateEngine' }, [t('trem.rateEngine'), sel]));
+  }
 
   // Depth: amp 0 … 1 or dB 0 … 60 / 깊이: 진폭 또는 dB
   const unitBtn = (u) => toggle(`trem.unit.${u}`, () => cfg().depthUnit === u, () => { set({ depthUnit: u }); commitGesture(); });
   rows.push(el('div', { class: 'flex flex-col gap-1', 'data-help': 'trem.depth' }, [
     el('div', { class: 'flex items-center justify-between gap-2 text-[11px] text-slate-300' }, [t('trem.depth'), el('div', { class: 'flex gap-1' }, [unitBtn('amp'), unitBtn('db')])]),
-    c0.depthUnit === 'db' ? range('trem.depthDb', 'depthDb', 0, 36, 0.5, 'trem.depth') : range('trem.depthAmp', 'depth', 0, 1, 0.01, 'trem.depth'),
+    withEnv(c0.depthUnit === 'db' ? wideRange(range('trem.depthDb', 'depthDb', 0, 36, 0.5, 'trem.depth'), () => wideLimits(TREMOLO_DB_SLIDER[0], TREMOLO_DB_SLIDER[1], isWide(cfg(), 'depth'), [0, TREMOLO_DB_MAX])) : range('trem.depthAmp', 'depth', 0, 1, 0.01, 'trem.depth'), 'depthEnv'),
   ]));
+  if (feat.sweep) { envWindow('rateEnv'); envWindow('depthEnv'); }
   if (feat.fade) rows.push(range('trem.fadeIn', 'fadeIn', 0, 10, 0.05, 'trem.fadeIn'));
   rows.push(range('trem.phase', 'phase', 0, 1, 0.01, 'trem.phase'));
   if (feat.sync) rows.push(select('trem.sync', 'sync', TREMOLO_SYNCS.map((s) => ({ value: s, label: t(`trem.sync.${s}`) })), 'trem.sync'));
@@ -130,7 +215,7 @@ export function mountTremolo(root, binding) {
     const Y = (g) => pad + (1 - g) * (h - 2 * pad);
     const X = (i, n) => pad + (i / (n - 1)) * (w - 2 * pad);
     const n = Math.max(120, Math.min(1200, Math.round(w)));
-    ctx.strokeStyle = 'rgba(148,163,184,0.18)';
+    ctx.strokeStyle = 'rgba(147,155,168,0.18)';
     ctx.lineWidth = 1;
     for (const g of [0, 0.5, 1]) { ctx.beginPath(); ctx.moveTo(pad, Y(g)); ctx.lineTo(w - pad, Y(g)); ctx.stroke(); }
     const tr = sampleTremoloPreview(c, dur, n);
@@ -143,7 +228,7 @@ export function mountTremolo(root, binding) {
       ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.strokeStyle = isTremoloOn(c) ? '#f472b6' : 'rgba(148,163,184,0.5)';
+    ctx.strokeStyle = isTremoloOn(c) ? '#f472b6' : 'rgba(147,155,168,0.5)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
@@ -162,6 +247,7 @@ export function mountTremolo(root, binding) {
       el('span', { class: 'text-[10px] text-slate-500 hidden sm:block', text: t(binding.hintKey || 'trem.hint') }),
     ]),
     el('div', { class: 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-2' }, rows),
+    ...wide,
     el('div', { class: 'w-full h-[64px] rounded-lg overflow-hidden border border-slate-800 bg-slate-950', 'data-help': 'trem.preview' }, [canvas]),
   );
   return {
@@ -181,7 +267,7 @@ export function createTremoloHost(root, binding) {
   return {
     sync() {
       const c = normalizeTremolo(binding.get());
-      const k = `${getLang()}|${c.shape}|${c.depthUnit}|${c.rateUnit}`;
+      const k = `${getLang()}|${c.shape}|${c.depthUnit}|${c.rateUnit}|${c.rateEnv?.on ? 1 : 0}|${c.depthEnv?.on ? 1 : 0}`;
       if (!mounted || k !== key) {
         key = k;
         mounted = mountTremolo(root, binding);

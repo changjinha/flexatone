@@ -24,7 +24,9 @@ import { t, I18N } from '../core/i18n.js';
 import { StudioRegistry } from '../studios/registry.js';
 import { HELP_DB } from './option-inspector.js';
 import { toolCategory, CAT_RANK, SIGNAL_CATS, firstHelpKey } from './tool-groups.js';
-import { SRC, DST, inputsOf, outputsOf } from '../core/signal-flow.js';
+import { SRC, DST, inputsOf, outputsOf, stageKeys, isStageKey, PITCH_STAGES } from '../core/signal-flow.js';
+import { ensureGridBtn } from './monitor-grid.js';
+import { syncKnobs, knobsOn, onKnobsChange } from './knob.js';
 import { resolveEdges, getFlow, flowPortsOpen, setFlowPorts, openFlowPopover, namesLabel, onFlowChange } from './signal-flow.js';
 
 const STORE_KEY = 'flexatone.rackLayout.v1';
@@ -156,6 +158,16 @@ function moveRack(node, dir) {
   node.classList.add('fx-rack-flash');
 }
 
+/** The switched-on toolboxes of the studio on screen in column order (the Signal flow toolbox lists them). / 툴박스 순서 */
+export function toolboxOrder() {
+  return lastTools.map(({ node, key, cat }) => ({ key, cat, node, title: rackTitle(node) }));
+}
+/** ▲ / ▼ of a toolbox by its key (same as the buttons on its grip: inside its group). / 키로 툴박스 순서 바꾸기 */
+export function moveToolbox(key, dir) {
+  const r = lastTools.find((x) => x.key === key);
+  if (r) moveRack(r.node, dir);
+}
+
 /** Saved order on top of the default one: saved toolboxes fill their own slots in saved order. / 저장된 순서 적용 */
 function applySavedOrder(tools) {
   const saved = orderStore[studioId()];
@@ -222,6 +234,45 @@ function setViewFlag(node, flag, on) {
   globalThis.dispatchEvent(new Event('resize')); // canvases re-measure / 캔버스 재측정
 }
 
+/**
+ * Fold / unfold a rack. At the Extended view level toolboxes are folded by default (see applyModules), so
+ * "open" has to be stored there ('open'), while "folded" is the stored flag everywhere else.
+ * 랙 접기·펴기. 확장 단계에서는 툴박스가 기본으로 접혀 있으므로 거기서는 '열림'을 저장.
+ */
+const foldDefault = new WeakMap(); // node → folded by default at this level / 이 단계에서 기본 접힘
+function storeFold(node, fold) {
+  if (foldDefault.get(node)) setViewFlag(node, 'fold', fold ? null : 'open');
+  else setViewFlag(node, 'fold', fold ? true : null);
+}
+function setFold(node, fold) {
+  storeFold(node, fold);
+  if (!fold) soloOthers(node);
+}
+
+// One at a time (default): the toolbox column works as an inspector — opening a toolbox folds the other open
+// ones of the studio to their title rows. A view preference; off = any number open, as before.
+// 하나씩(기본): 툴박스 열이 인스펙터처럼 동작 — 하나를 열면 다른 열린 툴박스는 제목 줄로 접힘. 보기 설정.
+const SOLO_KEY = 'flexatone.rackSolo.v1';
+let solo = true;
+try { solo = globalThis.localStorage?.getItem(SOLO_KEY) !== '0'; } catch { /* default */ }
+function setSolo(on) {
+  solo = !!on;
+  try { globalThis.localStorage?.setItem(SOLO_KEY, solo ? '1' : '0'); } catch { /* session only */ }
+  if (solo) {
+    const open = lastTools.filter(({ node }) => !node.classList.contains('fx-rack-collapsed') && node.querySelector(':scope > .fx-rack-head'));
+    if (open.length > 1) soloOthers(open[0].node);
+  }
+  schedule();
+}
+function soloOthers(node) {
+  if (!solo || inManager(node) || !lastTools.some((r) => r.node === node)) return;
+  for (const r of lastTools) {
+    if (r.node === node || r.node.classList.contains('fx-rack-collapsed') || !r.node.querySelector(':scope > .fx-rack-head')) continue;
+    r.node.classList.add('fx-rack-collapsed');
+    storeFold(r.node, true);
+  }
+}
+
 function saveStore() {
   try { globalThis.localStorage?.setItem(STORE_KEY, JSON.stringify(store)); } catch { /* private mode / quota: layout is session-only */ }
 }
@@ -248,7 +299,7 @@ function listRacks() {
     }
   }
   // Manager cards (they are rebuilt with the Manager; keys are their data-rack) / 매니저 카드
-  for (const node of document.querySelectorAll('#managerPanel .mgr-scroll > section, #managerPanel .mgr-col > section, #managerPanel .mgr-mods-host > section')) {
+  for (const node of document.querySelectorAll('#managerPanel .mgr-scroll > section, #managerPanel .mgr-col > section, #managerPanel .mgr-mods-host > section, #managerPanel .mgr-flow-host > section')) {
     const base = node.dataset.rack || node.dataset.help || 'mgr-card';
     const k = `mgr:${base}`;
     const n = (seen.get(k) || 0) + 1;
@@ -343,7 +394,7 @@ function ensureHead(node) {
     head.addEventListener('click', (e) => {
       if (e.target.closest(INTERACTIVE) && e.target.closest(INTERACTIVE) !== head) return;
       if (globalThis.getSelection?.()?.toString()) return; // selecting text is not a click / 텍스트 선택은 제외
-      setViewFlag(node, 'fold', !node.classList.contains('fx-rack-collapsed'));
+      setFold(node, !node.classList.contains('fx-rack-collapsed'));
     });
   }
   return head;
@@ -536,7 +587,8 @@ function onSizeDown(e, node, handle) {
   const z = zoom();
   const r = node.getBoundingClientRect();
   const win = node.classList.contains('fx-win') && node.dataset.window !== 'list'; // a voice list resizes like a toolbox / 보이스 목록은 툴박스처럼
-  const host = win ? canvasHost(node) : null;
+  // a monitor marked data-fixed-height keeps its own height (Space scene: one or four views) / 높이 고정 모니터
+  const host = win && !node.dataset.fixedHeight ? canvasHost(node) : null;
   sizing = { node, win, host, x0: e.clientX, y0: e.clientY, w0: r.width / z, h0: r.height / z, ch0: host ? host.getBoundingClientRect().height / z : 0, winW0: currentWinW() };
   try { handle.setPointerCapture(e.pointerId); } catch { /* not capturable */ }
   const move = (ev) => {
@@ -576,7 +628,7 @@ function applySize(node, v, isWin) {
   if (isWin) {
     const host = canvasHost(node);
     // the set height wins over a host's own max-height (e.g. a scrolling timeline) / 지정 높이가 호스트의 max-height보다 우선
-    if (host && v.ch && !sizing) { host.style.height = `${v.ch}px`; host.style.maxHeight = 'none'; }
+    if (host && v.ch && !sizing && !node.dataset.fixedHeight) { host.style.height = `${v.ch}px`; host.style.maxHeight = 'none'; }
     if (node.classList.contains('fx-rack-sized')) { node.classList.remove('fx-rack-sized'); node.style.height = ''; node.style.width = ''; }
     return;
   }
@@ -628,6 +680,71 @@ function fsLabel(btn, on) {
   btn.classList.toggle('on', on);
 }
 
+// --------------------------------------------------------------------------
+// ▶ on every monitor: plays what THAT monitor shows (its point of the Signal flow: a Result monitor its own point,
+// the studio's monitors the lines as generated), not the final output. js/main.js registers how to play.
+// 모든 모니터의 ▶: 그 모니터가 보여 주는 것을 재생 (Result 모니터는 자기 지점, 스튜디오 모니터는 만든 그대로). 최종 출력이 아님.
+// --------------------------------------------------------------------------
+Object.assign(I18N.en, {
+  'view.monPlay': 'Play what this monitor shows (not the final output) · again = stop',
+  'view.monStop': 'Stop this monitor’s playback',
+});
+Object.assign(I18N.ko, {
+  'view.monPlay': '이 모니터에 보이는 것을 재생 (최종 출력이 아님) · 다시 누르면 정지',
+  'view.monStop': '이 모니터의 재생 정지',
+});
+HELP_DB['app.monPlay'] = {
+  en: { title: 'Monitor play', summary: '▶ at the lower-right of every monitor plays what that monitor shows, not the final output.', detail: 'A Result monitor plays the studio\'s sound up to its point of the Signal flow (for example after the first Discretize only, or one parallel branch). The studio\'s own monitors play the lines as generated, before the sound stages (Discretize, vibrato). The level, timbre and the other order-free toolboxes stay as they are. The header ▶ Play plays the final output again. Exports and the Manager always render the final output.', formula: '' },
+  ko: { title: '모니터 재생', summary: '모든 모니터 오른쪽 아래의 ▶는 그 모니터가 보여 주는 것을 재생합니다. 최종 출력이 아닙니다.', detail: 'Result 모니터는 시그널 플로우의 자기 지점까지의 소리를 재생합니다 (예: 첫 이산화 뒤만, 또는 병렬 가지 하나). 스튜디오 자체 모니터는 소리 단계(이산화·비브라토) 전, 만든 그대로의 선을 재생합니다. 레벨·음색 등 순서와 무관한 툴박스는 그대로입니다. 헤더의 ▶ 재생은 다시 최종 출력을 재생합니다. 내보내기와 매니저는 항상 최종 출력입니다.', formula: '' },
+};
+HELP_DB['app.monGrid'] = {
+  en: { title: 'Monitor grids', summary: '⊞ at the lower-right of a monitor lists the grids it draws; untick one to hide it there.', detail: 'Each monitor keeps its own choice: octave lines, semitone lines, key rows, time lines, subdivisions, the track\'s pitch grid from Discretize, the Space room grid — only the grids that monitor draws are listed. “All” switches them together. A view setting only: it is kept in this browser, not in the project, and exports of the monitor show what you see.', formula: '' },
+  ko: { title: '모니터 격자', summary: '모니터 오른쪽 아래의 ⊞는 그 모니터가 그리는 격자 목록입니다. 체크를 해제하면 그 모니터에서 숨깁니다.', detail: '모니터마다 따로 기억합니다: 옥타브 선·반음 선·건반 줄·시간 선·분할선·이산화의 트랙 음고 격자·공간 격자 — 그 모니터가 그리는 격자만 나옵니다. “전체”는 한꺼번에 켜고 끕니다. 보기 설정일 뿐이라 프로젝트가 아닌 이 브라우저에 저장되고, 모니터 내보내기는 보이는 그대로입니다.', formula: '' },
+};
+let monPlay = null; // { play(at), isOn(at) } from js/main.js / main.js가 등록
+/** Register how a monitor's ▶ plays (js/main.js). / 모니터 ▶의 재생 방법 등록 */
+export function setMonitorPlayHandler(h) { monPlay = h; }
+/** The point of the Signal flow a monitor shows. / 모니터가 보여 주는 시그널 플로우 지점 */
+const monitorPoint = (node) => node.dataset.resultAt || '@src';
+function paintPlayBtn(btn, node) {
+  // a monitor with data-own-play plays by itself: it answers the 'fx-mon-play' event and keeps data-playing / 자체 재생 모니터
+  const on = node.dataset.ownPlay ? node.dataset.playing === '1' : !!monPlay?.isOn(monitorPoint(node));
+  // Write only what changed: setting the same text replaces the text node, a childList change the layout observer
+  // answers with another apply() — which painted the button again, every frame, even when idle.
+  // 바뀐 것만 씀: 같은 글자를 다시 쓰면 텍스트 노드가 교체되어 레이아웃 관찰자가 apply()를 다시 부르고, 그것이 또 버튼을
+  // 칠해 멈춰 있어도 매 프레임 반복되었음.
+  const text = on ? '■' : '▶';
+  const title = t(on ? 'view.monStop' : 'view.monPlay');
+  if (btn.textContent !== text) btn.textContent = text;
+  if (btn.title !== title) { btn.title = title; btn.setAttribute('aria-label', title); }
+  if (btn.classList.contains('on') !== on) btn.classList.toggle('on', on);
+}
+function ensurePlayBtn(node) {
+  let btn = null;
+  for (const c of node.children) if (c.classList?.contains('fx-mon-play')) { btn = c; break; }
+  if (!isMonitor(node)) { btn?.remove(); return; }
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'fx-mon-play';
+    btn.dataset.help = 'app.monPlay';
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('dblclick', (e) => e.stopPropagation());
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (node.dataset.ownPlay) node.dispatchEvent(new CustomEvent('fx-mon-play'));
+      else await monPlay?.play(monitorPoint(node));
+      paintPlayBtn(btn, node);
+    });
+    node.append(btn);
+  }
+  paintPlayBtn(btn, node);
+}
+/** Repaint every monitor ▶ (the transport started / stopped). / 모든 모니터 ▶ 다시 그리기 */
+export function paintMonitorPlay() {
+  for (const b of document.querySelectorAll('.fx-mon-play')) paintPlayBtn(b, b.parentElement);
+}
+
 function ensureFullBtn(node) {
   let btn = null;
   for (const c of node.children) if (c.classList?.contains('fx-mon-full')) { btn = c; break; }
@@ -660,7 +777,7 @@ function ensureFullBtn(node) {
 function onMonitorDbl(e, node) {
   if (e.defaultPrevented || e.button !== 0 || !isMonitor(node)) return;
   const tgt = e.target;
-  if (!(tgt instanceof Element) || tgt.closest(`${INTERACTIVE}, .fx-rack-head, .fx-rack-size, .fx-mon-full, [data-no-fs]`)) return;
+  if (!(tgt instanceof Element) || tgt.closest(`${INTERACTIVE}, .fx-rack-head, .fx-rack-size, .fx-mon-full, .fx-mon-grid, [data-no-fs]`)) return;
   for (const c of node.querySelectorAll('canvas')) {
     const r = c.getBoundingClientRect();
     if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) return; // over a canvas / 캔버스 위
@@ -798,6 +915,75 @@ const container = () => document.getElementById('workspaceContainer');
 const BASE_PAD = 16;
 const COL_GAP = 14;
 let splitState = { on: false, w: 0, left: 0 };
+// The monitor column scrolls on its own (wheel / drag over it, its thin bar), apart from the toolbox column (the page).
+// Offset per studio, in layout px. 모니터 열은 툴박스 열(페이지)과 따로 스크롤 (휠·드래그·얇은 막대). 스튜디오별 오프셋.
+const winScroll = new Map();
+const winScrollOf = () => winScroll.get(studioId()) || 0;
+function setWinScroll(v) {
+  const max = splitState.over || 0;
+  const next = Math.max(0, Math.min(max, v));
+  if (next === winScrollOf()) return false;
+  winScroll.set(studioId(), next);
+  schedule();
+  return true;
+}
+/**
+ * Bring a rack into view: a monitor scrolls its own column, a toolbox the page. / 랙을 보이게: 모니터는 자기 열, 툴박스는 페이지
+ */
+export function revealRack(node, { smooth = true } = {}) {
+  if (!node) return;
+  if (node.classList.contains('fx-win') && splitState.on) {
+    const z = zoom();
+    const top0 = headerBottom() / z + 8;
+    const cur = parseFloat(node.style.top) || top0;
+    setWinScroll(winScrollOf() + (cur - top0));
+    return;
+  }
+  node.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
+}
+function ensureWinBar() {
+  let bar = document.getElementById('fxWinBar');
+  if (bar) return bar;
+  bar = document.createElement('div');
+  bar.id = 'fxWinBar';
+  bar.className = 'fx-win-bar';
+  const thumb = document.createElement('div');
+  thumb.className = 'fx-win-thumb';
+  bar.append(thumb);
+  thumb.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const y0 = e.clientY;
+    const s0 = winScrollOf();
+    const k = (splitState.total || 1) / Math.max(1, bar.getBoundingClientRect().height);
+    const move = (ev) => setWinScroll(s0 + (ev.clientY - y0) * k); // the thumb is 1/k of the column / 막대는 열의 1/k
+    const up = () => { document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up); };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  });
+  document.body.append(bar);
+  return bar;
+}
+/** Wheel / one-finger drag over the monitor column scrolls the column (canvases that use the wheel keep it). */
+function initWinScroll() {
+  const inCol = (t) => t instanceof Element && t.closest('.fx-win') && splitState.on && splitState.over > 0;
+  globalThis.addEventListener('wheel', (e) => {
+    if (e.defaultPrevented || e.ctrlKey || !inCol(e.target)) return;
+    const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * globalThis.innerHeight : e.deltaY;
+    setWinScroll(winScrollOf() + dy / zoom());
+    e.preventDefault(); // the page (toolboxes) stays / 페이지(툴박스)는 그대로
+  }, { passive: false });
+  let touch = null;
+  globalThis.addEventListener('touchstart', (e) => {
+    const t0 = e.touches[0];
+    touch = e.touches.length === 1 && inCol(e.target) && !(e.target instanceof HTMLCanvasElement) && !e.target.closest('input, select, textarea, button') ? { y: t0.clientY, s: winScrollOf() } : null;
+  }, { passive: true });
+  globalThis.addEventListener('touchmove', (e) => {
+    if (!touch || e.touches.length !== 1) return;
+    setWinScroll(touch.s - (e.touches[0].clientY - touch.y) / zoom());
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+  globalThis.addEventListener('touchend', () => { touch = null; }, { passive: true });
+}
 
 function defaultWinW() {
   const c = container();
@@ -975,6 +1161,7 @@ export function setModuleActive(node, on, { reveal = true } = {}) {
   if (on && reveal) {
     if (!inManager(node) && groupFold[studioId()]?.[info.cat]) setGroupFold(info.cat, false);
     requestAnimationFrame(() => {
+      if (node.classList.contains('fx-rack-collapsed')) setFold(node, false); else soloOthers(node);
       node.scrollIntoView({ block: 'start', behavior: 'smooth' });
       node.classList.remove('fx-rack-flash');
       void node.offsetWidth;
@@ -996,6 +1183,33 @@ function setAllModules(scope, all) {
   globalThis.dispatchEvent(new Event('resize'));
 }
 
+/**
+ * View level (the shell's Basic / Extended / All switch, ui/shell.js) — one preference for the whole app:
+ *   1 Basic    = each studio's first ① Generate toolbox; rows marked data-lvl="2" / "3" are hidden (shell.css)
+ *   2 Extended = every ① Generate and ② Process toolbox; rows marked data-lvl="3" are hidden
+ *   3 All      = every toolbox and every row
+ * A toolbox switched by hand (tray chip, ⏻) keeps its own state; choosing a level clears the hand-made states of
+ * the studio on screen, so the switch always shows what it says. The Manager's toolboxes are not affected.
+ * 표시 단계(앱 전체에 하나): 1 기본 = 첫 ① 생성 툴박스, 2 확장 = ①·② 전부, 3 전체. 손으로 켜고 끈 툴박스는 그대로 두되,
+ * 단계를 고르면 화면의 스튜디오에서 손댄 상태를 지움. 매니저 툴박스는 영향 없음.
+ */
+const LEVEL_KEY = 'flexatone.viewLevel.v1';
+let viewLevel = 1;
+try { const n = Number(globalThis.localStorage?.getItem(LEVEL_KEY)); if (n === 2 || n === 3) viewLevel = n; } catch { /* default */ }
+const markLevel = () => { if (globalThis.document?.body) globalThis.document.body.dataset.fxLevel = String(viewLevel); };
+markLevel();
+export const getViewLevel = () => viewLevel;
+export function setViewLevel(n) {
+  viewLevel = n === 2 || n === 3 ? n : 1;
+  try { globalThis.localStorage?.setItem(LEVEL_KEY, String(viewLevel)); } catch { /* session only */ }
+  markLevel();
+  delete modStore[studioId()];
+  saveMods();
+  schedule();
+  globalThis.dispatchEvent(new Event('resize'));
+}
+const levelDefault = (cat, key, firstGen) => (viewLevel >= 3 ? true : viewLevel === 2 ? cat === 'gen' || cat === 'proc' : key === firstGen);
+
 /** Decide on / off of every rack (called from apply). / 모든 랙의 켜짐 결정 */
 function applyModules(racks) {
   const sid = studioId();
@@ -1012,11 +1226,19 @@ function applyModules(racks) {
     const scope = mgr ? MGR_SCOPE : sid;
     const fixed = win || (mgr ? MGR_ALWAYS.has(key) : cat === 'top');
     const saved = modStore[scope]?.[key];
-    const def = mgr ? false : key === firstGen;
+    // an extra stage box (ui/stage-racks.js) was placed by hand: on at every level / 직접 배치한 추가 단계 상자는 항상 켜짐
+    const def = mgr ? false : key.startsWith('stage:') || levelDefault(cat, key, firstGen);
     const on = fixed || (typeof saved === 'boolean' ? saved : def);
     modInfo.set(node, { key, scope, cat, fixed, on });
     node.classList.toggle('fx-mod-off', !on);
     node.classList.toggle('fx-mod-fixed', fixed);
+    // Extended level: every toolbox but the first ① opens folded to its title row, so the level adds a list of
+    // names to open, not a wall of controls. / 확장 단계: 첫 ① 외의 툴박스는 제목 줄만 보이게 접힌 채로 켜짐
+    const defFold = !mgr && !fixed && key !== firstGen && (viewLevel === 2 || (solo && viewLevel === 3));
+    foldDefault.set(node, defFold);
+    const f = viewOf(key, scope).fold;
+    const head = node.querySelector(':scope > .fx-rack-head');
+    node.classList.toggle('fx-rack-collapsed', !!head && (f === true || (f === undefined && defFold)));
   }
 }
 
@@ -1031,7 +1253,7 @@ function applyModules(racks) {
 let chainDest = () => ({ label: t('chain.output'), space: false });
 /** The module that knows the destination registers it here (ui/studio-monitors.js). / 목적지 제공 함수 등록 */
 export function setChainDestination(fn) { chainDest = fn; }
-let lastChain = { source: '', steps: [], off: [], dest: { label: '', space: false } };
+let lastChain = { source: '', steps: [], stages: [], fixed: [], off: [], dest: { label: '', space: false } };
 /** The chain of the studio on screen (for the Chain toolbox). / 화면 스튜디오의 체인 */
 export function getToolChain() { return lastChain; }
 
@@ -1043,6 +1265,8 @@ Object.assign(I18N.en, {
   'tray.title': 'Modules',
   'tray.all': 'All on',
   'tray.min': 'Minimal',
+  'tray.solo': 'One at a time',
+  'tray.soloTip': 'On: opening a toolbox folds the others to their title rows. Off: any number can be open.',
   'tray.on': 'Click: show / jump · × switches it off',
   'tray.off': 'Click: switch this toolbox on',
   'tray.offBtn': 'Switch this toolbox off (hide it; values stay)',
@@ -1055,22 +1279,28 @@ Object.assign(I18N.ko, {
   'tray.title': '모듈',
   'tray.all': '모두 켜기',
   'tray.min': '최소',
+  'tray.solo': '하나씩',
+  'tray.soloTip': '켜면 툴박스 하나를 열 때 나머지는 제목 줄로 접힙니다. 끄면 여러 개를 함께 열 수 있습니다.',
   'tray.on': '클릭: 보이기 / 이동 · ×로 끄기',
   'tray.off': '클릭: 이 툴박스 켜기',
   'tray.offBtn': '이 툴박스 끄기 (숨김, 값은 그대로)',
 });
 HELP_DB['app.modTray'] = {
-  en: { title: 'Module tray', summary: 'Every toolbox of the studio (or of the Manager) as a chip. Lit chips are switched on and shown; dim chips are off. Click a dim chip to switch it on, × on a lit chip (or ⏻ on the box) to switch it off.', detail: 'A new studio opens with its strip and its first ① Generate toolbox only. “All on” shows everything, “Minimal” goes back to that default. Switching off only hides a toolbox — its values and its effect on the sound stay. Remembered per studio in this browser.', formula: '' },
-  ko: { title: '모듈 트레이', summary: '스튜디오(또는 매니저)의 모든 툴박스가 칩으로 있습니다. 밝은 칩 = 켜져 보이는 툴박스, 흐린 칩 = 꺼짐. 흐린 칩을 클릭하면 켜지고, 밝은 칩의 ×(또는 상자의 ⏻)로 끕니다.', detail: '스튜디오는 띠와 첫 ① 생성 툴박스만 켠 채 열립니다. “모두 켜기”는 전부, “최소”는 이 기본으로. 끄기는 숨기기만 하며 값과 소리에 대한 효과는 그대로입니다. 이 브라우저에 스튜디오별로 기억됩니다.', formula: '' },
+  en: { title: 'Module tray', summary: 'Every toolbox of the studio (or of the Manager) as a chip, one row per group: ① Generate, ② Process, ③ Send & export, ④ Utility. Lit chips are switched on and shown; dim chips are off. Click a dim chip to switch it on, × on a lit chip (or ⏻ on the box) to switch it off.', detail: 'A new studio opens with its strip and its first ① Generate toolbox only. “All on” shows everything, “Minimal” goes back to that default. Switching off only hides a toolbox — its values and its effect on the sound stay. Remembered per studio in this browser. One at a time (on by default) makes the toolbox column an inspector: opening a toolbox folds the others to their title rows; switch it off to keep several open.', formula: '' },
+  ko: { title: '모듈 트레이', summary: '스튜디오(또는 매니저)의 모든 툴박스가 칩으로, 묶음마다 한 줄씩 있습니다: ① 생성, ② 처리, ③ 후처리, ④ 유틸리티. 밝은 칩 = 켜져 보이는 툴박스, 흐린 칩 = 꺼짐. 흐린 칩을 클릭하면 켜지고, 밝은 칩의 ×(또는 상자의 ⏻)로 끕니다.', detail: '스튜디오는 띠와 첫 ① 생성 툴박스만 켠 채 열립니다. “모두 켜기”는 전부, “최소”는 이 기본으로. 끄기는 숨기기만 하며 값과 소리에 대한 효과는 그대로입니다. 이 브라우저에 스튜디오별로 기억됩니다. 하나씩(기본 켜짐)은 툴박스 열을 인스펙터처럼 씁니다: 하나를 열면 나머지는 제목 줄로 접힙니다. 여러 개를 함께 열려면 끄세요.', formula: '' },
+};
+HELP_DB['app.knobs'] = {
+  en: { title: 'Controls: knobs / sliders', summary: 'Knobs (default): every value of the studios is a knob in a small tile — label, knob, number — packed several per row. Drag up or right = more, Shift = fine, double-click = default, arrow keys step; type a value in the number box. Sliders: the classic slider rows.', detail: 'A view choice of this browser for every studio — not saved in the project. The Manager\'s mixer faders stay sliders. Under each knob the slider is still there, so MIDI learn, automation, help and undo work the same in both views.', formula: '' },
+  ko: { title: '컨트롤: 노브 / 슬라이더', summary: '노브(기본): 스튜디오의 모든 값이 작은 타일(라벨·노브·숫자)의 노브로, 한 줄에 여러 개씩 촘촘히 놓입니다. 위나 오른쪽으로 드래그 = 증가, Shift = 미세 조정, 더블클릭 = 기본값, 화살표 키 = 한 단계, 숫자 상자에 직접 입력. 슬라이더: 예전의 슬라이더 줄.', detail: '모든 스튜디오에 적용되는 이 브라우저의 보기 설정이며 프로젝트에는 저장되지 않습니다. 매니저의 믹서 페이더는 슬라이더로 남습니다. 노브 아래에 슬라이더가 그대로 있어 MIDI 학습·자동화·도움말·실행 취소가 두 보기에서 똑같이 동작합니다.', formula: '' },
 };
 HELP_DB['app.chainPort'] = {
-  en: { title: 'Signal flow ports', summary: '◀ in lists the boxes this toolbox receives from, out ▶ the boxes it sends to. By default that is the order of the switched-on toolboxes ① → ② → ③, from the monitors to the destination.', detail: 'Click a port to choose its sources / targets (several are allowed). The destination is Output, or the Space Studio when “Send to Space Studio” is on. The ⇄ button on the toolbox closes its ports; the Signal flow toolbox (④ Utility) shows and edits the whole patch.', formula: '' },
-  ko: { title: '시그널 플로우 포트', summary: '◀ 입력은 이 툴박스가 받는 상자들, 출력 ▶은 보내는 상자들입니다. 기본은 모니터에서 목적지까지 켜진 툴박스 ① → ② → ③의 순서입니다.', detail: '포트를 클릭하면 받는 곳 / 보내는 곳을 고릅니다(여러 개 가능). 목적지는 출력, “스페이스 스튜디오로 보내기”가 켜져 있으면 스페이스 스튜디오입니다. 툴박스의 ⇄ 버튼은 그 포트를 닫고, 시그널 플로우 툴박스(④ 유틸리티)는 패치 전체를 보여 주고 편집합니다.', formula: '' },
+  en: { title: 'Signal flow ports', summary: '◀ in lists the boxes this toolbox receives from, out ▶ the boxes it sends to. By default that is the order of the switched-on toolboxes ① → ② → ③, from the monitors to the destination.', detail: 'Click a port to choose its sources / targets (several are allowed). The destination is Output, or the Space Studio when “Send to Space Studio” is on. The ports are hidden by default: the ⇄ button on the toolbox shows / hides them; the Signal flow toolbox (④ Utility) shows and edits the whole patch.', formula: '' },
+  ko: { title: '시그널 플로우 포트', summary: '◀ 입력은 이 툴박스가 받는 상자들, 출력 ▶은 보내는 상자들입니다. 기본은 모니터에서 목적지까지 켜진 툴박스 ① → ② → ③의 순서입니다.', detail: '포트를 클릭하면 받는 곳 / 보내는 곳을 고릅니다(여러 개 가능). 목적지는 출력, “스페이스 스튜디오로 보내기”가 켜져 있으면 스페이스 스튜디오입니다. 포트는 기본으로 숨겨져 있고 툴박스의 ⇄ 버튼으로 보이거나 숨기며, 시그널 플로우 툴박스(④ 유틸리티)는 패치 전체를 보여 주고 편집합니다.', formula: '' },
 };
 
 function jumpTo(node) {
   if (!node?.isConnected) return;
-  node.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  revealRack(node); // a monitor: its own column / 모니터는 자기 열
   node.classList.remove('fx-rack-flash');
   void node.offsetWidth;
   node.classList.add('fx-rack-flash');
@@ -1100,7 +1330,11 @@ function rackKeyOf(node) { return modInfo.get(node)?.key || null; }
  * per box. A box whose ports are closed (its ⇄ button) shows none. / 켜진 신호 툴박스의 포트 + 체인 기록 (시그널 플로우 기준)
  */
 function layoutChain(ordered) {
-  const steps = ordered.filter((r) => SIGNAL_CATS.includes(r.cat) && modInfo.get(r.node)?.on && !r.node.classList.contains('hidden'));
+  const all = ordered.filter((r) => SIGNAL_CATS.includes(r.cat) && modInfo.get(r.node)?.on && !r.node.classList.contains('hidden'));
+  // only the sound stages (core/signal-flow.js PITCH_STAGES) take part in the patch, in the default order
+  // 패치에는 소리 단계만 (기본 순서로)
+  const stageOrder = stageKeys(all.map((r) => r.key));
+  const steps = stageOrder.map((k) => all.find((r) => r.key === k));
   const dest = chainDest() || { label: t('chain.output'), space: false };
   const source = t('chain.source');
   const sid = studioId();
@@ -1139,8 +1373,13 @@ function layoutChain(ordered) {
   for (const n of document.querySelectorAll('.fx-flow-able')) if (!flowable.has(n)) n.classList.remove('fx-flow-able', 'fx-flow-open');
   lastChain = {
     source,
-    steps: steps.map((r) => ({ key: r.key, title: rackTitle(r.node), cat: r.cat, node: r.node, ins: inputsOf(edges, r.key), outs: outputsOf(edges, r.key) })),
-    off: ordered.filter((r) => SIGNAL_CATS.includes(r.cat) && !modInfo.get(r.node)?.on).map((r) => ({ key: r.key, title: rackTitle(r.node), cat: r.cat, node: r.node })),
+    // steps = every switched-on signal toolbox (what a module runs through: automation reads it)
+    // stages = the boxes of the patch / steps = 켜진 신호 툴박스 전부 (오토메이션), stages = 패치의 상자
+    steps: all.map((r) => ({ key: r.key, title: rackTitle(r.node), cat: r.cat, node: r.node, ins: inputsOf(edges, r.key), outs: outputsOf(edges, r.key) })),
+    // the voice-mod box stands for its vibrato (its tremolo is order-free) / 보이스 변조 상자 = 비브라토
+    stages: steps.map((r) => ({ key: r.key, title: PITCH_STAGES[r.key] === 'vib' ? t('sf.vibBox') : rackTitle(r.node), cat: r.cat, node: r.node, ins: inputsOf(edges, r.key), outs: outputsOf(edges, r.key) })),
+    fixed: all.filter((r) => !isStageKey(r.key) && r.cat === 'proc').map((r) => rackTitle(r.node)), // ② boxes whose order changes nothing / 순서와 무관한 ② 상자
+    off: ordered.filter((r) => isStageKey(r.key) && !modInfo.get(r.node)?.on).map((r) => ({ key: r.key, title: rackTitle(r.node), cat: r.cat, node: r.node })),
     dest,
     studio: sid,
     edges,
@@ -1148,30 +1387,24 @@ function layoutChain(ordered) {
   };
 }
 
-/** Chips of a tray: one per toolbox, lit when on. / 트레이 칩 */
+/**
+ * Rows of a tray, one per role: a head row (title, the studio strip, the view switches) and then one row per
+ * toolbox group ① Generate / ② Process / ③ Send & export / ④ Utility, each led by its group name. The Manager's
+ * tray (no groups) keeps its chips in one row under the head.
+ * 트레이 줄: 머리 줄(제목 · 스튜디오 띠 · 보기 스위치) 다음에 역할(묶음)마다 한 줄 — ① 생성 / ② 처리 / ③ 후처리 / ④ 유틸리티.
+ * 매니저 트레이(묶음 없음)는 머리 줄 아래 한 줄.
+ */
 function trayChips(items, scope) {
-  const parts = [];
-  let lastCat = null;
-  const ttl = document.createElement('span');
-  ttl.className = 'fx-tray-title';
-  ttl.textContent = t('tray.title');
-  ttl.dataset.help = 'app.modTray';
-  parts.push(ttl);
-  for (const { node, cat } of items) {
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const chip = (node, cat) => {
     const info = modInfo.get(node);
-    if (!info) continue;
-    if (cat && cat !== lastCat && cat !== 'top') parts.push(Object.assign(document.createElement('span'), { className: `fx-nav-cat fx-tg-${cat}`, textContent: t(`tg.${cat}`) }));
-    lastCat = cat;
-    const b = document.createElement('button');
+    const b = el('button', `fx-nav-chip fx-tg-${cat || 'mgr'}${info.on ? ' is-on' : ' is-off'}${info.fixed ? ' is-fixed' : ''}`);
     b.type = 'button';
-    b.className = `fx-nav-chip fx-tg-${cat || 'mgr'}${info.on ? ' is-on' : ' is-off'}${info.fixed ? ' is-fixed' : ''}`;
     b.dataset.help = 'app.modTray';
     b.title = info.fixed ? '' : t(info.on ? 'tray.on' : 'tray.off');
-    b.append(Object.assign(document.createElement('span'), { textContent: rackTitle(node) || '…' }));
+    b.append(el('span', '', rackTitle(node) || '…'));
     if (info.on && !info.fixed) {
-      const x = document.createElement('span');
-      x.className = 'fx-chip-x';
-      x.textContent = '×';
+      const x = el('span', 'fx-chip-x', '×');
       x.title = t('tray.offBtn');
       x.addEventListener('click', (e) => { e.stopPropagation(); setModuleActive(node, false); });
       b.append(x);
@@ -1179,24 +1412,81 @@ function trayChips(items, scope) {
     b.addEventListener('click', () => {
       if (!modInfo.get(node)?.on) { setModuleActive(node, true); return; }
       if (cat && groupFold[studioId()]?.[cat]) setGroupFold(cat, false);
-      if (node.classList.contains('fx-rack-collapsed')) setViewFlag(node, 'fold', false);
+      if (node.classList.contains('fx-rack-collapsed')) setFold(node, false);
       jumpTo(node);
     });
-    parts.push(b);
+    return b;
+  };
+  // head row: title · studio strip chip(s) · spacer · switches / 머리 줄
+  const head = el('div', 'fx-tray-row fx-tray-head');
+  const ttl = el('span', 'fx-tray-title', t('tray.title'));
+  ttl.dataset.help = 'app.modTray';
+  head.append(ttl);
+  const rows = [head];
+  const byCat = new Map();
+  const loose = [];
+  for (const { node, cat } of items) {
+    if (!modInfo.get(node)) continue;
+    if (cat === 'top') { head.append(chip(node, cat)); continue; }
+    if (!cat) { loose.push(chip(node, cat)); continue; }
+    if (!byCat.has(cat)) byCat.set(cat, []);
+    byCat.get(cat).push(chip(node, cat));
   }
-  const all = Object.assign(document.createElement('button'), { type: 'button', className: 'fx-tray-btn', textContent: t('tray.all') });
+  head.append(el('span', 'flex-1'));
+  if (scope !== MGR_SCOPE) {
+    const one = el('button', `fx-tray-btn${solo ? ' is-on' : ''}`, t('tray.solo'));
+    one.type = 'button';
+    one.title = t('tray.soloTip');
+    one.setAttribute('aria-pressed', solo ? 'true' : 'false');
+    one.dataset.help = 'app.modTray';
+    one.addEventListener('click', () => { setSolo(!solo); const nav = one.closest('nav'); if (nav) delete nav.dataset.sig; });
+    head.append(one);
+  }
+  const all = el('button', 'fx-tray-btn', t('tray.all'));
+  all.type = 'button';
   all.addEventListener('click', () => setAllModules(scope, true));
-  const min = Object.assign(document.createElement('button'), { type: 'button', className: 'fx-tray-btn', textContent: t('tray.min') });
+  const min = el('button', 'fx-tray-btn', t('tray.min'));
+  min.type = 'button';
   min.addEventListener('click', () => setAllModules(scope, false));
-  parts.push(Object.assign(document.createElement('span'), { className: 'flex-1' }), all, min);
-  return parts;
+  head.append(all, min);
+  // one row per role, in group order / 역할마다 한 줄 (묶음 순서)
+  for (const cat of GROUP_CATS) {
+    const chips = byCat.get(cat);
+    if (!chips?.length) continue;
+    const row = el('div', `fx-tray-row fx-tg-${cat}`);
+    row.dataset.cat = cat;
+    const lab = el('span', `fx-nav-cat fx-tg-${cat}`, t(`tg.${cat}`));
+    lab.title = t(`tg.${cat}.sub`);
+    const box = el('span', 'fx-tray-chips');
+    box.append(...chips);
+    row.append(lab, box);
+    rows.push(row);
+  }
+  if (loose.length) {
+    const row = el('div', 'fx-tray-row');
+    const box = el('span', 'fx-tray-chips');
+    box.append(...loose);
+    row.append(box);
+    rows.push(row);
+  }
+  return rows;
 }
 
+/**
+ * Rows another module puts ABOVE the tray of a studio (the Studio Stack bar, ui/studio-stack.js):
+ * fn() → { sig, rows() } | null. The rows are rebuilt only when `sig` changes.
+ * 다른 모듈이 스튜디오 트레이 **위**에 놓는 줄 (스튜디오 스택 바). sig가 바뀔 때만 다시 만듦.
+ */
+let trayExtra = null;
+export function setTrayExtra(fn) { trayExtra = typeof fn === 'function' ? fn : null; }
+
 function renderTray(nav, items, scope) {
-  const sig = `${appState.lang}|${items.map(({ key, node, cat }) => `${cat}:${key}:${modInfo.get(node)?.on ? 1 : 0}=${rackTitle(node)}`).join('|')}`;
+  let extra = null;
+  if (scope !== MGR_SCOPE && trayExtra) { try { extra = trayExtra(); } catch (err) { console.error('[Flexatone] tray extra:', err); } }
+  const sig = `${extra ? extra.sig : ''}#${appState.lang}|${solo ? 1 : 0}|${items.map(({ key, node, cat }) => `${cat}:${key}:${modInfo.get(node)?.on ? 1 : 0}=${rackTitle(node)}`).join('|')}`;
   if (nav.dataset.sig === sig) return;
   nav.dataset.sig = sig;
-  nav.replaceChildren(...trayChips(items, scope));
+  nav.replaceChildren(...(extra ? extra.rows() : []), ...trayChips(items, scope));
 }
 
 /** The Manager's own tray, under its bar. / 매니저 트레이 (바 아래) */
@@ -1234,7 +1524,8 @@ function layoutSplit(racks) {
     if (node === fsNode) return; // full screen: out of the column / 전체화면: 열에서 제외
     if (isWindowRack(node)) { node.classList.remove('fx-tg-hidden'); wins.push({ node, key }); } else tools.push({ node, key });
   });
-  const byDefault = tools.map((r, i) => ({ ...r, o: orderOf(r.node, i), cat: modInfo.get(r.node)?.cat || toolCategory(r.node, rackTitle(r.node)) }));
+  const byDefault = tools.map((r, i) => ({ ...r, o: r.node.dataset.rack === 'stack-util' ? -1 : orderOf(r.node, i), // the Stack toolbox leads (ui/studio-stack.js) / 스택 툴박스가 맨 위
+    cat: modInfo.get(r.node)?.cat || toolCategory(r.node, rackTitle(r.node)) }));
   const ordered = [];
   for (const cat of GROUP_CATS) ordered.push(...applySavedOrder(byDefault.filter((r) => r.cat === cat).sort((a, b) => a.o - b.o)));
   layoutChain(ordered);
@@ -1247,6 +1538,7 @@ function layoutSplit(racks) {
       for (const h of document.querySelectorAll('.fx-tg-head')) h.remove();
       for (const n of document.querySelectorAll('.fx-tg-hidden')) n.classList.remove('fx-tg-hidden');
       sp?.remove();
+      document.getElementById('fxWinBar')?.remove();
       splitState = { on: false, w: 0, left: 0 };
       globalThis.dispatchEvent(new Event('resize'));
     }
@@ -1256,7 +1548,7 @@ function layoutSplit(racks) {
   }
   const z = zoom();
   // the main monitor, the module list, the timeline, then other views / 주 모니터 · 모듈 리스트 · 타임라인 · 기타 뷰
-  const rank = (n) => (n === mainWin.node ? 0 : n.dataset.window === 'list' ? 1 : n.dataset.monitor === 'timeline' ? 2 : 3);
+  const rank = (n) => (n.dataset.monitor === 'stack' ? -1 : n === mainWin.node ? 0 : n.dataset.window === 'list' ? 1 : n.dataset.monitor === 'timeline' ? 2 : 3);
   wins.sort((a, b) => rank(a.node) - rank(b.node));
   const winsOrdered = applySavedOrder(wins);
   wins.splice(0, wins.length, ...winsOrdered);
@@ -1275,10 +1567,13 @@ function layoutSplit(racks) {
   let total = 0;
   for (const { node } of wins) total += node.getBoundingClientRect().height / z + 10;
   const over = Math.max(0, total - avail);
-  // The page must be long enough to scroll the whole monitor column into view. / 모니터 열 끝까지 스크롤 가능하게
-  c.style.minHeight = over > 0 ? `${Math.ceil(total + 24)}px` : '';
-  // a column taller than the screen scrolls with the page until its end, then stays / 화면보다 길면 끝까지 함께 스크롤
-  let y = top0 - Math.min(over, globalThis.scrollY / z);
+  // The monitor column scrolls on its own (initWinScroll); the page (toolboxes) does not have to be as long as it.
+  // 모니터 열은 따로 스크롤: 페이지(툴박스)가 모니터 열만큼 길 필요가 없음
+  c.style.minHeight = '';
+  splitState.over = over;
+  splitState.total = total;
+  if (winScrollOf() > over) winScroll.set(studioId(), over);
+  let y = top0 - winScrollOf();
   for (const { node } of wins) {
     node.classList.add('fx-win');
     node.style.left = `${left}px`;
@@ -1286,7 +1581,16 @@ function layoutSplit(racks) {
     node.style.width = `${w}px`;
     y += node.getBoundingClientRect().height / z + 10;
   }
-  splitState.over = over;
+  const bar = ensureWinBar();
+  bar.classList.toggle('hidden', !(over > 0 && wins.length));
+  if (over > 0) {
+    bar.style.left = `${left - 7}px`;
+    bar.style.top = `${top0}px`;
+    bar.style.height = `${avail}px`;
+    const th = bar.firstChild;
+    th.style.height = `${Math.max(24, (avail * avail) / total)}px`;
+    th.style.top = `${(winScrollOf() / total) * avail}px`;
+  }
   if (sp || wins.length) {
     const s = ensureSplitter();
     s.style.left = `${left + w + COL_GAP / 2 - 3}px`;
@@ -1340,7 +1644,7 @@ function apply() {
     const head = ensureHead(node);
     ensureSizer(node);
     const v = viewOf(key, scope);
-    node.classList.toggle('fx-rack-collapsed', !!(v.fold && head));
+    node.classList.toggle('fx-rack-collapsed', !!(v.fold === true && head)); // level default: applyModules / 단계 기본값은 applyModules
     if (drag?.node === node) continue;
     const p = places[key];
     if (p) floatRack(node, p);
@@ -1351,15 +1655,62 @@ function apply() {
     const pinBtn = node.querySelector(':scope > .fx-rack-grip > .fx-rack-pin');
     if (pinBtn) { pinBtn.classList.toggle('on', pinned); pinBtn.title = t(pinned ? 'view.rackUnpin' : 'view.rackPin'); pinBtn.setAttribute('aria-pressed', pinned ? 'true' : 'false'); }
     ensureFullBtn(node);
+    ensurePlayBtn(node);
+    ensureGridBtn(node, isMonitor(node) ? `${scope}:${key}` : null); // ⊞ grids on / off (ui/monitor-grid.js) / 격자 켜기·끄기
     if (fsNode === node) continue; // full screen: the layout leaves it alone / 전체화면 중에는 레이아웃이 건드리지 않음
     applySize(node, v, !inManager(node) && isWindowRack(node) && node.dataset.window !== 'list' && !p);
   }
   applyModules(racks);
+  markMore(racks);
   layoutManagerTray(racks);
   if (fsNode && (!fsNode.isConnected || fsNode.closest('.hidden, .fx-ws-hidden'))) leaveFull(); // studio switched / 스튜디오 전환
   else if (fsNode) fitFullHost();
   layoutSplit(racks);
   layoutPins();
+  // Knobs (default) or sliders — Settings → Display (ui/knob.js); the Manager's faders stay sliders / 노브(기본) 또는 슬라이더 — 설정 → 화면 (매니저 페이더는 슬라이더)
+  syncKnobs(document.getElementById('workspaceContainer'), knobsOn(), '#managerPanel', (n) => !isWindowRack(n)); // field rows join tiles in toolboxes, not in monitors / 필드 줄은 툴박스에서만
+}
+
+Object.assign(I18N.en, {
+  'lvl.more': (n, level) => `${n} more option${n === 1 ? '' : 's'} · ${level}`,
+  'lvl.moreTip': 'Options of this toolbox hidden at the current view level. Click to switch the level; hidden options keep their values and stay in effect.',
+});
+Object.assign(I18N.ko, {
+  'lvl.more': (n, level) => `옵션 ${n}개 더 · ${level}`,
+  'lvl.moreTip': '현재 표시 단계에서 숨겨진 이 툴박스의 옵션입니다. 누르면 단계를 바꿉니다. 숨은 옵션도 값을 유지하며 계속 적용됩니다.',
+});
+
+/**
+ * A toolbox that has options hidden by the view level says so at its foot ("3 more options · Extended"); a
+ * click switches to the level that shows them. Hidden options keep their values, so the user must be able
+ * to see that something is there. / 표시 단계 때문에 숨은 옵션이 있는 툴박스는 아래에 그 수를 표시, 누르면 그 단계로 전환.
+ */
+function markMore(racks) {
+  for (const { node } of racks) {
+    let foot = node.querySelector(':scope > .fx-lvl-more');
+    let n = 0;
+    let need = 3;
+    if (viewLevel < 3 && !node.classList.contains('fx-mod-off')) {
+      for (const el of node.querySelectorAll('[data-lvl]')) {
+        const lv = Number(el.dataset.lvl);
+        const anc = el.parentElement?.closest('[data-lvl]');
+        if (!(lv > viewLevel) || (anc && node.contains(anc) && Number(anc.dataset.lvl) > viewLevel)) continue; // inside a hidden block: counted once / 숨은 블록 안은 한 번만
+        n += 1;
+        need = Math.min(need, lv);
+      }
+    }
+    if (!n) { foot?.remove(); continue; }
+    const text = t('lvl.more', n, t(need === 2 ? 'shell.level.ext' : 'shell.level.all'));
+    if (!foot) {
+      foot = document.createElement('button');
+      foot.type = 'button';
+      foot.className = 'fx-lvl-more';
+      foot.addEventListener('click', () => { setViewLevel(Number(foot.dataset.need) || 3); document.querySelectorAll('#shellLevel [data-level]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.level === String(viewLevel) ? 'true' : 'false')); });
+    }
+    if (foot.textContent !== text) { foot.textContent = text; foot.title = t('lvl.moreTip'); }
+    foot.dataset.need = String(need);
+    if (foot.parentElement !== node) node.append(foot);
+  }
 }
 
 onFlowChange(() => schedule());
@@ -1370,6 +1721,7 @@ function schedule() {
   if (document.hidden) setTimeout(apply, 16);
   else requestAnimationFrame(apply);
 }
+onKnobsChange(() => schedule()); // Settings → Display → Controls / 설정에서 바꾸면 다시 배치
 
 /**
  * Default layout: forget the places of the studio on screen (positions only — no parameter values).
@@ -1418,12 +1770,26 @@ export function initRackLayout() {
   observer = new MutationObserver(schedule);
   observer.observe(main, { childList: true, subtree: true });
   globalThis.addEventListener('resize', () => { if (!scheduled) schedule(); });
-  // the window column follows the page; a tall one scrolls with it until its end / 윈도우 열이 스크롤을 따라감
-  globalThis.addEventListener('scroll', () => { if (splitState.on && splitState.over > 0) schedule(); }, { passive: true });
+  // the monitor column scrolls on its own, apart from the page / 모니터 열은 페이지와 따로 스크롤
+  initWinScroll();
   globalThis.addEventListener('pointerup', () => setTimeout(rememberSizes, 0)); // after a corner resize / 모서리 크기 조절 후
   document.addEventListener('fullscreenchange', onFullChange);
   document.addEventListener('webkitfullscreenchange', onFullChange);
   // Esc also leaves the overlay mode (no Fullscreen API) / 오버레이 모드도 Esc로 해제
   globalThis.addEventListener('keydown', (e) => { if (e.key === 'Escape' && fsNode?.classList.contains('fx-mon-fs-css')) leaveFull(); });
+  // the toolbox last clicked / focused is highlighted (view only, not saved); a click outside any toolbox clears it
+  // 마지막으로 클릭·포커스한 툴박스를 강조 (보기 전용, 저장 안 함). 툴박스 밖을 누르면 해제
+  const pick = (e) => selectRack(e.target instanceof Element ? e.target.closest('.fx-rack') : null);
+  document.addEventListener('pointerdown', pick, true); // capture: some controls stop the event / 일부 컨트롤이 이벤트를 막으므로 캡처
+  document.addEventListener('focusin', pick, true);
   schedule();
+}
+
+let selRack = null;
+/** Mark one toolbox as the selected one. / 툴박스 하나를 선택 표시 */
+function selectRack(node) {
+  if (node === selRack) return;
+  selRack?.classList.remove('fx-rack-sel');
+  selRack = node || null;
+  selRack?.classList.add('fx-rack-sel');
 }

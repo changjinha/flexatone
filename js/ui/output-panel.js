@@ -8,6 +8,8 @@
  *   [Peak/RMS meter, dB-linear ticks] [Loudness 3.2 sone · 56.8 phon] [Analyzer] [Bands ▾]
  *   Bands panel: 24 Bark bars (specific loudness) + excitation line + dashed masking threshold
  *   + Total Sone history + calibration.
+ *   [EQ ON|OFF] [▾] → EQ panel (same body host): response curve 20 Hz–20 kHz / ±18 dB over the live
+ *   spectrum, five draggable band handles (wheel on Mid = Q, double-click = reset band) + number boxes.
  * Every number input works with ui/number-scrub.js; every control has data-help.
  * Imports: core/*, modules/*, audio/output-bus.js.
  */
@@ -20,7 +22,8 @@ import { appState, setPref, normalizeOutputConfig } from '../core/state.js';
 import { clamp } from '../core/math-utils.js';
 import { createDbTaper } from '../core/units.js';
 import { faderDb, faderNormForDb, formatDb, soneToPhonValue, ampDb } from '../modules/output-stage.js';
-import { applyOutputConfig, onLoudnessFrame, getLoudnessFrame, getLoudnessStatus, getLockDb, getLimiterReductionDb } from '../audio/output-bus.js';
+import { applyOutputConfig, onLoudnessFrame, getLoudnessFrame, getLoudnessStatus, getLockDb, getLimiterReductionDb, getMasterTap } from '../audio/output-bus.js';
+import { eqResponseDb, EQ_BAND_KEYS } from '../modules/output-eq.js';
 
 const BAND_EDGES = [0, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000, 2320, 2700, 3150, 3700, 4400, 5300, 6400, 7700, 9500, 12000, 15500];
 const HISTORY = 240; // ~8 s at 30 fps
@@ -28,6 +31,7 @@ const HISTORY = 240; // ~8 s at 30 fps
 let ui = null;
 let lastCfg = null;
 let expanded = false;
+let eqOpen = false;
 let frameDirty = true;
 let peakHold = 0;
 let peakHoldT = 0;
@@ -150,6 +154,9 @@ export function initOutputPanel() {
   u.limCeil = numInput(-12, 0, 0.5, 'out.limiter', (v) => setOutput({ limiterCeilDb: v }));
   u.limCeilLbl = el('span', { class: cls.lbl });
   u.limCeilWrap = el('span', { class: 'flex items-center gap-1' }, [u.limCeilLbl, u.limCeil]);
+  u.eqBtn = el('button', { class: `${cls.btn} bg-slate-800 border border-slate-700 text-slate-200`, type: 'button', 'aria-pressed': 'false', data: { help: 'out.eq' }, on: { click: () => setEq({ on: !cfg().eq.on }) } });
+  u.eqOpenBtn = el('button', { class: `${cls.btn} bg-slate-800 border border-slate-700 text-slate-200`, type: 'button', data: { help: 'out.eq' }, on: { click: () => { eqOpen = !eqOpen; renderOutputPanel(new Set(['output'])); } } });
+  buildEqPanel(u);
   u.panel = el('div', { class: 'hidden mt-1.5 flex flex-col gap-1' }, [
     u.bands,
     el('div', { class: 'flex flex-wrap items-center gap-2' }, [el('span', { class: 'flex items-center gap-1' }, [u.calibLbl, u.calib, u.calibUnit]), u.lockInfo, u.legend]),
@@ -167,6 +174,7 @@ export function initOutputPanel() {
     el('span', { class: 'flex items-center gap-1' }, [u.soneLbl, u.soneVal]),
     u.analyzer,
     u.expand,
+    el('span', { class: 'flex items-center gap-0.5' }, [u.eqBtn, u.eqOpenBtn]),
     u.limCeilWrap,
     u.limGr,
     u.limiter,
@@ -188,9 +196,11 @@ export function initOutputPanel() {
   const bandsHost = document.getElementById('outputBandsHost');
   if (bandsHost) {
     u.panel.className = 'hidden flex flex-col gap-1 bg-slate-900/90 border border-slate-800 rounded-xl p-2';
-    bandsHost.append(u.panel);
+    u.eqPanel.className = 'hidden flex flex-col gap-1 bg-slate-900/90 border border-slate-800 rounded-xl p-2';
+    bandsHost.append(u.panel, u.eqPanel);
+    bandsHost.classList.add('flex', 'flex-col', 'gap-1.5');
     u.bandsHost = bandsHost;
-  } else host.append(u.panel);
+  } else host.append(u.panel, u.eqPanel);
   ui = u;
   onLoudnessFrame((f) => {
     soneHist[histPos] = f.totalSone;
@@ -201,7 +211,10 @@ export function initOutputPanel() {
   renderOutputPanel(new Set(['all']));
   const loop = () => {
     rafId = requestAnimationFrame(loop);
-    if (!document.hidden) drawMeters();
+    if (!document.hidden) {
+      drawMeters();
+      if (eqOpen) drawEq();
+    }
   };
   rafId = requestAnimationFrame(loop);
 }
@@ -278,12 +291,40 @@ export function renderOutputPanel(scopes) {
   ui.analyzer.classList.toggle('text-emerald-300', c.analyzer);
   ui.expand.textContent = `${t('out.expand')} ${expanded ? '▴' : '▾'}`;
   ui.panel.classList.toggle('hidden', !expanded);
-  ui.bandsHost?.classList.toggle('hidden', !expanded);
+  ui.bandsHost?.classList.toggle('hidden', !expanded && !eqOpen);
+  ui.eqBtn.textContent = `${t('out.eq')} ${c.eq.on ? 'ON' : 'OFF'}`;
+  ui.eqBtn.setAttribute('aria-pressed', c.eq.on ? 'true' : 'false');
+  ui.eqBtn.classList.toggle('bg-teal-600', c.eq.on);
+  ui.eqBtn.classList.toggle('text-white', c.eq.on);
+  ui.eqOpenBtn.textContent = eqOpen ? '▴' : '▾';
+  ui.eqOpenBtn.title = t('out.eq.open');
+  ui.eqPanel.classList.toggle('hidden', !eqOpen);
+  renderEqControls(c.eq);
   ui.calibLbl.textContent = t('out.calib');
   ui.calibUnit.textContent = t('out.calibUnit');
   sync(ui.calib, c.fullScaleDbSpl);
   ui.legend.textContent = t('out.legend');
   frameDirty = true;
+}
+
+/** The band-view canvas (a monitor the studio video can record), or null. / 대역 뷰 캔버스 */
+export function outputBandsCanvas() {
+  return ui?.bands || null;
+}
+
+/**
+ * Video render: start with an empty Sone history (as live playback from silence) / draw now, without
+ * waiting for the next animation frame. / 동영상 렌더: 기록 비우기 · 지금 그리기
+ */
+export function resetOutputHistory() {
+  soneHist.fill(0);
+  histPos = 0;
+  peakHold = 0;
+  frameDirty = true;
+}
+export function drawOutputMetersNow() {
+  frameDirty = true;
+  drawMeters();
 }
 
 function sizeCanvas(cv) {
@@ -309,7 +350,7 @@ function drawMeters() {
   const meterTaper = createDbTaper({ dbMin: c.dbMin, dbMax: 0, mode: 'linear' });
   const { g, w, h } = sizeCanvas(ui.meter);
   g.clearRect(0, 0, w, h);
-  g.fillStyle = '#020617';
+  g.fillStyle = '#0b0d11';
   g.fillRect(0, 0, w, h);
   const peak = f ? f.peak : 0;
   const rms = f ? f.rms : 0;
@@ -332,10 +373,10 @@ function drawMeters() {
   g.fillRect(0, 6, xr, h - 18);
   const xh = meterTaper.meterNorm(peakHold) * w;
   if (xh > 0) {
-    g.fillStyle = peakHold >= 1 ? '#ef4444' : '#e2e8f0';
+    g.fillStyle = peakHold >= 1 ? '#ef4444' : '#d6dae1';
     g.fillRect(Math.min(w - 2, xh), 2, 2, h - 10);
   }
-  g.fillStyle = '#64748b';
+  g.fillStyle = '#6b7482';
   g.font = '8px ui-monospace, monospace';
   g.textBaseline = 'bottom';
   for (const tk of meterTaper.meterTicks(15)) {
@@ -364,7 +405,7 @@ function drawMeters() {
 function drawBands(f, c) {
   const { g, w, h } = sizeCanvas(ui.bands);
   g.clearRect(0, 0, w, h);
-  g.fillStyle = '#020617';
+  g.fillStyle = '#0b0d11';
   g.fillRect(0, 0, w, h);
   const padL = 30;
   const padR = 96;
@@ -377,7 +418,7 @@ function drawBands(f, c) {
   const dbHi = 110;
   const yDb = (db) => 6 + plotH * (1 - clamp((db - dbLo) / (dbHi - dbLo), 0, 1));
   g.font = '9px ui-monospace, monospace';
-  g.fillStyle = '#475569';
+  g.fillStyle = '#4a5361';
   g.textAlign = 'right';
   g.textBaseline = 'middle';
   for (let db = 0; db <= dbHi; db += 20) {
@@ -419,7 +460,7 @@ function drawBands(f, c) {
   // Total Sone history sparkline / Total Sone 기록
   const hx = w - padR + 8;
   const hw = padR - 12;
-  g.strokeStyle = '#1e293b';
+  g.strokeStyle = '#1e232b';
   g.strokeRect(hx, 6, hw, plotH);
   let maxS = Math.max(1, c.mode === 'sone' ? c.soneTarget * 1.5 : 0);
   for (let i = 0; i < HISTORY; i++) maxS = Math.max(maxS, soneHist[i]);
@@ -444,9 +485,232 @@ function drawBands(f, c) {
     g.stroke();
     g.setLineDash([]);
   }
-  g.fillStyle = '#94a3b8';
+  g.fillStyle = '#939ba8';
   g.textAlign = 'left';
   g.textBaseline = 'top';
   g.fillText(`${maxS.toFixed(1)} sone`, hx + 2, 7);
 }
 
+
+// ==========================================================================
+// EQ panel / EQ 패널
+// ==========================================================================
+
+const EQ_F_MIN = 20;
+const EQ_F_MAX = 20000;
+const EQ_DB = 18;
+const EQ_N = 240;
+const eqFreqs = new Float32Array(EQ_N).map((_, i) => EQ_F_MIN * Math.pow(EQ_F_MAX / EQ_F_MIN, i / (EQ_N - 1)));
+const eqCurve = new Float32Array(EQ_N);
+let spec = null; // Float32Array for the master tap / 마스터 탭 스펙트럼
+const EQ_COLORS = { lowCut: '#94a3b8', low: '#f59e0b', mid: '#2dd4bf', high: '#a78bfa', highCut: '#94a3b8' };
+const isCut = (k) => k === 'lowCut' || k === 'highCut';
+let eqDrag = null; // { key }
+let eqHover = null;
+
+function setEq(patch) {
+  const e = cfg().eq;
+  const next = { ...e };
+  for (const [k, v] of Object.entries(patch)) next[k] = v && typeof v === 'object' ? { ...e[k], ...v } : v;
+  setOutput({ eq: next });
+}
+
+const fToX = (f, w) => (Math.log(f / EQ_F_MIN) / Math.log(EQ_F_MAX / EQ_F_MIN)) * w;
+const xToF = (x, w) => EQ_F_MIN * Math.pow(EQ_F_MAX / EQ_F_MIN, clamp(x / w, 0, 1));
+const dbToY = (db, h) => h / 2 - (clamp(db, -EQ_DB - 6, EQ_DB + 6) / EQ_DB) * (h / 2 - 8);
+const yToDb = (y, h) => -((y - h / 2) / (h / 2 - 8)) * EQ_DB;
+const fmtHz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)}k` : `${Math.round(f)}`);
+
+function bandPoint(e, k) {
+  const b = e[k];
+  return { f: b.f, db: isCut(k) ? 0 : b.g };
+}
+
+function buildEqPanel(u) {
+  u.eqCanvas = el('canvas', { class: 'w-full h-[160px] rounded border border-slate-800 bg-slate-950 block touch-none cursor-crosshair', data: { help: 'out.eq' } });
+  const cv = u.eqCanvas;
+  const pick = (ev) => {
+    const r = cv.getBoundingClientRect();
+    const x = ev.clientX - r.left, y = ev.clientY - r.top;
+    const e = cfg().eq;
+    let best = null, bd = 14 * 14;
+    for (const k of EQ_BAND_KEYS) {
+      const p = bandPoint(e, k);
+      const dx = fToX(p.f, r.width) - x, dy = dbToY(p.db, r.height) - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bd) { bd = d2; best = k; }
+    }
+    return { key: best, x, y, w: r.width, h: r.height };
+  };
+  const moveTo = (key, x, y, w, h) => {
+    const f = Math.round(xToF(x, w));
+    if (isCut(key)) setEq({ on: true, [key]: { on: true, f } });
+    else setEq({ on: true, [key]: { f, g: Math.round(clamp(yToDb(y, h), -EQ_DB, EQ_DB) * 10) / 10 } });
+  };
+  cv.addEventListener('pointerdown', (ev) => {
+    const p = pick(ev);
+    if (!p.key) return;
+    eqDrag = { key: p.key };
+    cv.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+  });
+  cv.addEventListener('pointermove', (ev) => {
+    if (eqDrag) {
+      const r = cv.getBoundingClientRect();
+      moveTo(eqDrag.key, ev.clientX - r.left, ev.clientY - r.top, r.width, r.height);
+    } else {
+      const k = pick(ev).key;
+      if (k !== eqHover) { eqHover = k; cv.style.cursor = k ? 'grab' : 'crosshair'; }
+    }
+  });
+  const end = () => { eqDrag = null; };
+  cv.addEventListener('pointerup', end);
+  cv.addEventListener('pointercancel', end);
+  cv.addEventListener('dblclick', (ev) => {
+    const k = pick(ev).key;
+    if (!k) return;
+    const d = normalizeOutputConfig({}).eq[k];
+    setEq({ [k]: isCut(k) ? { on: false } : { g: 0, ...(k === 'mid' ? { q: d.q } : {}) } });
+  });
+  cv.addEventListener('wheel', (ev) => {
+    const k = pick(ev).key;
+    if (k !== 'mid') return;
+    ev.preventDefault();
+    const q = cfg().eq.mid.q * Math.pow(1.1, ev.deltaY < 0 ? 1 : -1);
+    setEq({ mid: { q: Math.round(clamp(q, 0.3, 8) * 100) / 100 } });
+  }, { passive: false });
+
+  // number boxes per band / 밴드별 숫자 칸
+  u.eqCtl = {};
+  const box = (min, max, step, onChange) => numInput(min, max, step, 'out.eq', onChange);
+  const group = [];
+  for (const k of EQ_BAND_KEYS) {
+    const c = { name: el('span', { class: 'text-[10px] font-semibold', style: `color:${EQ_COLORS[k]}` }) };
+    if (isCut(k)) {
+      c.on = el('button', { class: `${cls.btn} bg-slate-800 border border-slate-700 text-slate-200`, type: 'button', data: { help: 'out.eq' }, on: { click: () => setEq({ on: true, [k]: { on: !cfg().eq[k].on } }) } });
+      c.f = box(k === 'lowCut' ? 20 : 1000, k === 'lowCut' ? 1000 : 20000, 1, (v) => setEq({ [k]: { f: v } }));
+    } else {
+      const fr = { low: [20, 2000], mid: [40, 16000], high: [500, 20000] }[k];
+      c.f = box(fr[0], fr[1], 1, (v) => setEq({ [k]: { f: v } }));
+      c.g = box(-EQ_DB, EQ_DB, 0.1, (v) => setEq({ [k]: { g: v } }));
+      if (k === 'mid') c.q = box(0.3, 8, 0.05, (v) => setEq({ mid: { q: v } }));
+    }
+    c.f.classList.add('w-14');
+    u.eqCtl[k] = c;
+    group.push(el('span', { class: 'flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950/60 border border-slate-800' }, [
+      c.name, c.on, c.f, el('span', { class: cls.lbl, text: 'Hz' }),
+      c.g, c.g && el('span', { class: cls.lbl, text: 'dB' }),
+      c.q, c.q && el('span', { class: cls.lbl, text: 'Q' }),
+    ]));
+  }
+  u.eqReset = el('button', { class: `${cls.btn} bg-slate-800 border border-slate-700 text-slate-300`, type: 'button', data: { help: 'out.eq' }, on: { click: () => setOutput({ eq: { ...normalizeOutputConfig({}).eq, on: cfg().eq.on } }) } });
+  u.eqTitle = el('span', { class: 'text-[10px] font-bold uppercase tracking-wider text-teal-300' });
+  u.eqHint = el('span', { class: 'text-[10px] text-slate-500' });
+  u.eqPanel = el('div', { class: 'hidden mt-1.5 flex flex-col gap-1' }, [
+    el('div', { class: 'flex flex-wrap items-center gap-2' }, [u.eqTitle, u.eqHint]),
+    cv,
+    el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [...group, u.eqReset]),
+  ]);
+}
+
+function renderEqControls(e) {
+  const u = ui;
+  u.eqTitle.textContent = t('out.eq.title');
+  u.eqHint.textContent = t('out.eq.hint');
+  u.eqReset.textContent = t('out.eq.reset');
+  for (const k of EQ_BAND_KEYS) {
+    const c = u.eqCtl[k];
+    c.name.textContent = t(`out.eq.${k}`);
+    sync(c.f, Math.round(e[k].f));
+    if (c.on) {
+      c.on.textContent = e[k].on ? 'ON' : 'OFF';
+      c.on.classList.toggle('bg-teal-700', e[k].on);
+      c.on.classList.toggle('text-white', e[k].on);
+      c.f.classList.toggle('opacity-50', !e[k].on);
+    }
+    if (c.g) sync(c.g, e[k].g);
+    if (c.q) sync(c.q, e[k].q);
+  }
+  ui.eqPanel.classList.toggle('opacity-80', !e.on);
+}
+
+function drawEq() {
+  const { g, w, h } = sizeCanvas(ui.eqCanvas);
+  const e = cfg().eq;
+  g.fillStyle = '#0b0d11';
+  g.fillRect(0, 0, w, h);
+  // grid / 격자
+  g.font = '9px ui-monospace, monospace';
+  g.textBaseline = 'bottom';
+  g.textAlign = 'center';
+  for (const f of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) {
+    const x = Math.round(fToX(f, w));
+    g.fillStyle = '#1e232b';
+    g.fillRect(x, 0, 1, h);
+    g.fillStyle = '#4a5361';
+    g.fillText(fmtHz(f), x, h - 1);
+  }
+  g.textAlign = 'left';
+  g.textBaseline = 'middle';
+  for (const db of [-12, -6, 0, 6, 12]) {
+    const y = Math.round(dbToY(db, h));
+    g.fillStyle = db === 0 ? '#334155' : '#1a1f27';
+    g.fillRect(0, y, w, 1);
+    g.fillStyle = '#4a5361';
+    g.fillText(`${db > 0 ? '+' : ''}${db}`, 2, y - 5);
+  }
+  // live spectrum (post EQ / limiter) / 실시간 스펙트럼
+  const tap = getMasterTap();
+  if (tap) {
+    if (!spec || spec.length !== tap.frequencyBinCount) spec = new Float32Array(tap.frequencyBinCount);
+    tap.getFloatFrequencyData(spec);
+    const sr = tap.context.sampleRate;
+    const binHz = sr / tap.fftSize;
+    g.beginPath();
+    g.moveTo(0, h);
+    for (let i = 0; i < EQ_N; i++) {
+      const bin = Math.min(spec.length - 1, Math.round(eqFreqs[i] / binHz));
+      const v = clamp((spec[bin] + 100) / 90, 0, 1); // −100 … −10 dBFS → 0 … 1
+      g.lineTo(fToX(eqFreqs[i], w), h - v * h);
+    }
+    g.lineTo(w, h);
+    g.closePath();
+    g.fillStyle = 'rgba(56, 189, 248, 0.12)';
+    g.fill();
+  }
+  // response curve / 응답 곡선
+  eqResponseDb({ ...e, on: true }, eqFreqs, tap?.context.sampleRate || 48000, eqCurve);
+  g.beginPath();
+  for (let i = 0; i < EQ_N; i++) {
+    const x = fToX(eqFreqs[i], w), y = dbToY(eqCurve[i], h);
+    if (i === 0) g.moveTo(x, y);
+    else g.lineTo(x, y);
+  }
+  g.strokeStyle = e.on ? '#2dd4bf' : '#64748b';
+  g.lineWidth = 2;
+  if (!e.on) g.setLineDash([5, 4]);
+  g.stroke();
+  g.setLineDash([]);
+  // handles / 핸들
+  for (const k of EQ_BAND_KEYS) {
+    const p = bandPoint(e, k);
+    const x = fToX(p.f, w), y = dbToY(p.db, h);
+    const active = isCut(k) ? e[k].on : true;
+    g.beginPath();
+    g.arc(x, y, k === eqDrag?.key || k === eqHover ? 7 : 5.5, 0, Math.PI * 2);
+    g.fillStyle = active ? EQ_COLORS[k] : '#0b0d11';
+    g.globalAlpha = e.on ? 1 : 0.6;
+    g.fill();
+    g.strokeStyle = EQ_COLORS[k];
+    g.lineWidth = 1.5;
+    g.stroke();
+    g.globalAlpha = 1;
+    if (k === eqDrag?.key || k === eqHover) {
+      g.fillStyle = '#d6dae1';
+      g.textAlign = x > w - 90 ? 'right' : 'left';
+      g.textBaseline = 'bottom';
+      const label = isCut(k) ? `${fmtHz(p.f)} Hz${e[k].on ? '' : ' (off)'}` : `${fmtHz(p.f)} Hz ${p.db > 0 ? '+' : ''}${p.db.toFixed(1)} dB${k === 'mid' ? ` Q ${e.mid.q}` : ''}`;
+      g.fillText(label, x + (g.textAlign === 'left' ? 9 : -9), y - 6);
+    }
+  }
+}

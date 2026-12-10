@@ -26,13 +26,16 @@
 import { clamp, lerp, roundTo, deepClone, createSeededRandom, fitStrokeToSpline } from '../../core/math-utils.js';
 import { evaluateCurveObjectY } from '../../modules/curve-engine.js';
 import { sanitizeWarpStack, isIdentityStack, warpPolyline } from '../../modules/space-warp.js';
+import { sanitizePitchGrid, buildPitchGrid, nearestGridPitch } from '../../modules/pitch-grid.js';
 
 export const DRAW_ID = 'draw';
 export const MAX_DRAW_VOICES = 64;
 export const MAX_ANCHORS = 64;
 export const ARC_TIME_SCALE = 12; // semitones per second of horizontal travel / 가로 1초 = 12반음
 export const REVERSAL_MODES = Object.freeze(['drop', 'split', 'arc']);
-export const SNAP_MODES = Object.freeze(['off', 'semitone', 'quarter', 'scale']);
+// 'grid' = a pitch grid of modules/pitch-grid.js kept on the stroke (snapGrid): scale, harmonic series, ratio lattice …
+// 'grid' = 획에 보관하는 음고 격자 (음계·배음렬·비율 격자 등)
+export const SNAP_MODES = Object.freeze(['off', 'semitone', 'quarter', 'scale', 'grid']);
 export const GAIN_SOURCES = Object.freeze(['width', 'fixed']);
 export const TOOLS = Object.freeze(['draw', 'select', 'node', 'erase', 'line', 'warp']);
 /** Cell of the object effects (modules/space-warp.js): a brush is round in these units. / 객체 효과의 셀 단위 */
@@ -98,6 +101,7 @@ export function createStroke(index = 0, raw = [], template = null, id = newStrok
   };
   if (template) {
     for (const k of ['reversal', 'timeMode', 'arcSpeed', 'smooth', 'pitchSnap', 'scaleId', 'scaleRoot', 'snapStrength', 'gainSource', 'widthDepth', 'baseGain']) base[k] = template[k] ?? base[k];
+    if (template.snapGrid) base.snapGrid = deepClone(template.snapGrid);
     base.timbre = { ...base.timbre, ...(template.timbre || {}) };
   }
   return base;
@@ -111,6 +115,7 @@ export function normalizeStroke(s, index = 0) {
   if (!REVERSAL_MODES.includes(v.reversal)) v.reversal = 'drop';
   v.timeMode = v.reversal === 'arc' ? 'arc' : 'x';
   if (!SNAP_MODES.includes(v.pitchSnap)) v.pitchSnap = 'off';
+  if (v.snapGrid || v.pitchSnap === 'grid') v.snapGrid = sanitizePitchGrid(v.snapGrid || {});
   if (!SCALE_IDS.includes(v.scaleId)) v.scaleId = 'major';
   if (!GAIN_SOURCES.includes(v.gainSource)) v.gainSource = 'width';
   v.transform = { ...d.transform, ...(s?.transform || {}) };
@@ -252,9 +257,18 @@ export function cleanupTime(points, reversal = 'drop', arcSpeed = 12) {
 // Stage 3 — pitch snap (MIDI = log-frequency space) / 음고 스냅
 // --------------------------------------------------------------------------
 
+let gridMemo = { key: '', pitches: new Float64Array(0) };
+/** Pitches of a stroke's snap grid (memo by spec). / 획 스냅 격자의 음고들 */
+function gridPitches(spec) {
+  const key = JSON.stringify(spec || null);
+  if (gridMemo.key !== key) gridMemo = { key, pitches: buildPitchGrid(spec || {}) };
+  return gridMemo.pitches;
+}
+
 /** Nearest grid pitch for a snap mode. / 가장 가까운 격자 음고 */
-export function snapTarget(p, mode, scaleId = 'major', scaleRoot = 0) {
+export function snapTarget(p, mode, scaleId = 'major', scaleRoot = 0, grid = null) {
   if (mode === 'semitone') return Math.round(p);
+  if (mode === 'grid') return nearestGridPitch(gridPitches(grid), p);
   if (mode === 'quarter') return Math.round(p * 2) / 2;
   if (mode === 'scale') {
     const cents = SCALES[scaleId] || SCALES.major;
@@ -275,9 +289,9 @@ export function snapTarget(p, mode, scaleId = 'major', scaleRoot = 0) {
 }
 
 /** lerp(p, snap(p), strength): 0 = untouched, 1 = on the grid. / 스냅 강도 */
-export function snapPitch(p, mode, strength = 1, scaleId = 'major', scaleRoot = 0) {
+export function snapPitch(p, mode, strength = 1, scaleId = 'major', scaleRoot = 0, grid = null) {
   if (mode === 'off' || !(strength > 0)) return p;
-  const s = snapTarget(p, mode, scaleId, scaleRoot);
+  const s = snapTarget(p, mode, scaleId, scaleRoot, grid);
   return strength >= 1 ? s : lerp(p, s, strength);
 }
 
@@ -420,7 +434,7 @@ export function fitPiece(pts, { smooth = 0.35, direct = false } = {}) {
 // Whole stroke + signature cache / 획 전체 + 서명 캐시
 // --------------------------------------------------------------------------
 
-export const GEOMETRY_KEYS = ['raw', 'reversal', 'arcSpeed', 'smooth', 'pitchSnap', 'scaleId', 'scaleRoot', 'snapStrength', 'transform', 'direct', 'fx'];
+export const GEOMETRY_KEYS = ['raw', 'reversal', 'arcSpeed', 'smooth', 'pitchSnap', 'scaleId', 'scaleRoot', 'snapStrength', 'snapGrid', 'transform', 'direct', 'fx'];
 
 /** Signature of every geometry input (sound params excluded). / 형상 입력 서명 */
 export function strokeSignature(s) {
@@ -461,7 +475,7 @@ export function computeStroke(s) {
   const pieces = [];
   let dropped = 0;
   for (const run of runs) {
-    const snapped = s.direct ? run : run.map((q) => ({ ...q, p: snapPitch(q.p, s.pitchSnap, s.snapStrength, s.scaleId, s.scaleRoot) }));
+    const snapped = s.direct ? run : run.map((q) => ({ ...q, p: snapPitch(q.p, s.pitchSnap, s.snapStrength, s.scaleId, s.scaleRoot, s.snapGrid) }));
     const piece = fitPiece(snapped, { smooth: s.smooth, direct: !!s.direct && !fx });
     if (piece) { piece.fxGain = fx && snapped.some((q) => q.g !== undefined && q.g < 0.999); pieces.push(piece); }
     else dropped += 1;

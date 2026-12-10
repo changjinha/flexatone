@@ -17,6 +17,7 @@
 
 import { appState } from '../core/state.js';
 import { registerTrajectorySource } from '../studios/trajectory-link.js';
+import './warp-chain-checks.js'; // self-checks of the Warp chain and of lines "as heard" / 곡률 연쇄·들리는 선 자가진단
 import '../studios/projections.js'; // own projections (Risset phase space) / 자체 투영
 import './clip-projections.js'; // clip studios' projections / 클립 스튜디오 투영
 import './projection-parity.js'; // projection ↔ audio self-checks

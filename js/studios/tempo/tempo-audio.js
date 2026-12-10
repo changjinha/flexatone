@@ -15,6 +15,7 @@
  * or all at once (offline). Same scheduler for both. / 실시간은 룩어헤드, 오프라인은 일괄 스케줄.
  */
 
+import { focusedPitchHook, eachBranch, vibratoFirst, vibThenDiscretize } from '../../modules/discretize.js';
 import { applyAdsrToCurve } from '../../core/adsr.js';
 import { timbreSpecAdsr } from '../../modules/timbre-spec.js';
 import { clamp, createSeededRandom } from '../../core/math-utils.js';
@@ -57,7 +58,12 @@ export function getTempoTimeline(doc = getTempoParams(), bake = getTempoBake(doc
  * Schedule the voices from piece time `cueSec` at context time `nowTime`.
  * 큐 지점부터 보이스 곡선을 스케줄.
  */
-export function scheduleTempoVoices(ctx, dest, { doc, bake, nowTime, cueSec, nodeList, ampMask = null, pitchWarp = null, brightWarp = null, timeScale = 1 }) {
+/** scheduleTempoVoices once per branch of the Signal flow (modules/discretize.js eachBranch: parallel patches are heard). / 시그널 플로우 가지마다 */
+export function scheduleTempoVoices(ctx, dest, opts) {
+  return eachBranch('tempo', ctx, dest, (d) => scheduleTempoVoicesBranch(ctx, d, opts), opts?.nodeList);
+}
+
+function scheduleTempoVoicesBranch(ctx, dest, { doc, bake, nowTime, cueSec, nodeList, ampMask = null, pitchWarp = null, brightWarp = null, timeScale = 1 }) {
   // Tempo Manager rate (pitch kept): piece second s sounds at s / ts; masks / warps read real time
   // 템포 배속 (음고 유지): 곡 s초 → 실제 s/ts초, 마스크·곡률은 실제 시간
   const ts = Number.isFinite(timeScale) && timeScale > 0 ? timeScale : 1;
@@ -79,9 +85,16 @@ export function scheduleTempoVoices(ctx, dest, { doc, bake, nowTime, cueSec, nod
     const gain = new Float32Array(m);
     const fadeN = Math.max(1, Math.round(EDGE_FADE_SEC * ts * BAKE_RATE)); // 8 ms of real time / 실제 8 ms
     const g0 = v.baseGain * norm;
+    // Per-voice tremolo / vibrato (core/voice-mod.js); Signal flow vibrato → Discretize: the cents are built without
+    // the discretization, then vibrato + discretization go into them / 비브라토 → 이산화
+    const vm = createVoiceModEvaluator(voiceMod, voiceModIndex(v.id ?? bv.index), ref);
+    const vf = vibratoFirst('tempo', pitchWarp, vm);
+    const warp = vf ? vf.base : pitchWarp;
     for (let j = 0; j < m; j++) {
-      const mm = bv.midi[j0 + j] + off;
-      const mw = pitchWarp ? freqToMidi(Math.max(1e-3, pitchWarp((j0 + j) / BAKE_RATE / ts, midiToFreq(mm)))) : mm; // Manager Warp / 매니저 곡률
+      // Discretize time axis: read the baked pitch at the held time (nearest baked sample) / 이산화 시간 축: 붙잡은 시각의 베이크 음고
+      const jr = warp?.time ? Math.min(j1, Math.max(j0, Math.round(warp.time((j0 + j) / BAKE_RATE / ts) * ts * BAKE_RATE))) : j0 + j;
+      const mm = bv.midi[jr] + off;
+      const mw = warp ? freqToMidi(Math.max(1e-3, warp((j0 + j) / BAKE_RATE / ts, midiToFreq(mm)))) : mm; // Manager Warp / 매니저 곡률
       cents[j] = (mw - ref) * 100;
       let g = bv.gain[j0 + j] * g0;
       if (j < fadeN && (from > bv.uOn + 1e-6 || bv.clipped)) g *= j / fadeN; // started mid-note or trimmed / 중간 시작·잘린 시작 페이드
@@ -100,10 +113,15 @@ export function scheduleTempoVoices(ctx, dest, { doc, bake, nowTime, cueSec, nod
     osc.frequency.value = clamp(midiToFreq(ref), 10, 20000);
     const gn = ctx.createGain();
     gn.gain.setValueAtTime(0, nowTime);
-    const vm = createVoiceModEvaluator(voiceMod, voiceModIndex(v.id ?? bv.index), ref);
     const vt = j0 / BAKE_RATE - bv.uOn; // voice time of the first point / 첫 점의 보이스 시간
-    osc.detune.setValueAtTime(cents[0], nowTime);
-    osc.detune.setValueCurveAtTime(voiceModCentsCurve(vm, cents, vt, docDur), Math.max(nowTime, tStart), dur);
+    let det;
+    if (vf) {
+      const fr = midiToFreq(ref);
+      const hz = vibThenDiscretize(Float32Array.from(cents, (c) => fr * 2 ** (c / 1200)), vm, { vt0: vt, vdur: docDur, real0: j0 / BAKE_RATE / ts, realDur: dur, disc: vf.disc });
+      det = Float32Array.from(hz, (f) => 1200 * Math.log2(Math.max(1e-3, f) / fr));
+    } else det = voiceModCentsCurve(vm, cents, vt, docDur);
+    osc.detune.setValueAtTime(vf ? det[0] : cents[0], nowTime);
+    osc.detune.setValueCurveAtTime(det, Math.max(nowTime, tStart), dur);
     applyAdsrToCurve(timbreSpecAdsr(v.timbre), gain, vt, docDur, bv.uOff - bv.uOn); // timbre ADSR / 음색 ADSR
     gn.gain.setValueCurveAtTime(voiceModGainCurve(vm, gain, vt, docDur), Math.max(nowTime, tStart), dur);
     if (brightWarp) { // Manager Warp brightness / 매니저 곡률 밝기
@@ -211,7 +229,7 @@ const transport = createLiveTransport({
   masterGain: () => LIVE_MASTER,
   output: (ctx) => studioLiveOutput(ctx, 'tempo', () => getTempoParams().tremolo, getOutputBus(ctx)), // → studio output tremolo → bus / 스튜디오 출력 트레몰로 경유
   schedule: (ctx, master, { doc, bake, endSec }, { when, fromSec, nodes }) => {
-    scheduleTempoVoices(ctx, master, { doc, bake, nowTime: when, cueSec: fromSec, nodeList: nodes });
+    scheduleTempoVoices(ctx, master, { doc, bake, nowTime: when, cueSec: fromSec, nodeList: nodes, pitchWarp: focusedPitchHook('tempo') });
     return { events: buildPulseEvents(doc, bake, fromSec, endSec), next: 0, doc };
   },
   onPass: (pass) => {

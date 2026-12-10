@@ -155,7 +155,7 @@ function drawDim(targets) {
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = 'rgba(2, 6, 23, 0.74)';
+  ctx.fillStyle = 'rgba(11, 13, 17, 0.74)';
   ctx.fillRect(0, 0, w, h);
   for (const r of targets) ctx.clearRect(r.l - HOLE_PAD, r.t - HOLE_PAD, r.r - r.l + 2 * HOLE_PAD, r.b - r.t + 2 * HOLE_PAD);
 }

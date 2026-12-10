@@ -23,13 +23,14 @@
 
 import { clamp, roundTo, deepClone, evalPiecewiseBezierPoints, splitSplineSegmentPreservingShape, elevateSplineSegmentHandles, removeSplinePoint, findSplineSegmentIndex, normalizeSplinePoints } from '../core/math-utils.js';
 import { I18N, t } from '../core/i18n.js';
-import { createDefaultCurveParams } from '../core/state.js';
+import { createDefaultCurveParams, registerSelfCheck } from '../core/state.js';
 import { ENGINE_IDS } from '../core/state.js';
 import { captureCurveToCustomPoints, evaluateCurveObjectY, getEngineLabel } from '../modules/curve-engine.js';
 import { el } from './panels.js';
 import { HELP_DB } from './option-inspector.js';
 import { sizeCanvas2d } from './canvas-size.js';
 import { STUDIO_BTN as BTN, STUDIO_SELECT } from './studio-controls.js';
+import { createLineSelects } from './curve-slot.js';
 
 const EN = {
   'env.on': 'On',
@@ -110,8 +111,8 @@ const HELP = {
     ['x 범위', '엔벨로프 왼쪽 끝과 오른쪽 끝의 x 값.', '비워 두면 자동: 전체 지속시간(시간), 전체 경로(경로), 음원이 지나는 최근접…최원거리(거리). 범위 밖에서는 끝 값이 유지됩니다.'],
   ),
   'env.shape': H(
-    ['Shape', 'Start from one of the curve-engine shapes.', 'The chosen shape is converted to editable points at once (adaptive fit), so every envelope stays a point curve.'],
-    ['모양', '곡선 엔진의 모양 하나에서 시작합니다.', '고른 모양은 바로 편집 가능한 점으로 변환됩니다(적응형 근사). 모든 엔벨로프는 점 곡선으로 유지됩니다.'],
+    ['Shape', 'Start from one of the curve-engine shapes.', 'The chosen shape is converted to editable points at once (adaptive fit), so every envelope stays a point curve. A shape that goes above the top or below the bottom (a damped oscillation, an overshoot) is scaled to fit first, so nothing is cut off.'],
+    ['모양', '곡선 엔진의 모양 하나에서 시작합니다.', '고른 모양은 바로 편집 가능한 점으로 변환됩니다(적응형 근사). 모든 엔벨로프는 점 곡선으로 유지됩니다. 위나 아래로 넘치는 모양(감쇠진동, 오버슈트)은 먼저 범위에 맞게 축척하므로 잘리지 않습니다.'],
   ),
   'env.tools': H(
     ['Envelope tools', 'Reverse (mirror left ↔ right), invert (mirror up ↔ down), reset, copy and paste.', 'Copy / paste carries the shape between envelopes; the value range of the target stays as it is.'],
@@ -126,7 +127,7 @@ for (const [k, v] of Object.entries(HELP)) if (!HELP_DB[k]) HELP_DB[k] = v;
 
 let clipboard = null; // customPoints of the last copy (shared by every envelope window) / 마지막 복사 (모든 창 공용)
 const CURVE_DEFAULTS = createDefaultCurveParams();
-const SHAPES = ENGINE_IDS.filter((id) => id !== 'morph' && id !== 'custom');
+const SHAPES = ENGINE_IDS.filter((id) => id !== 'morph' && id !== 'custom' && id !== 'line');
 const PAD = { left: 44, right: 10, top: 8, bottom: 18 };
 const FONT = '11px ui-monospace, Menlo, monospace';
 
@@ -134,6 +135,26 @@ const FONT = '11px ui-monospace, Menlo, monospace';
 export function envelopePoints(curve) {
   if (curve?.engine === 'custom' && Array.isArray(curve.customPoints) && curve.customPoints.length >= 2) return normalizeSplinePoints(deepClone(curve.customPoints));
   return captureCurveToCustomPoints({ ...CURVE_DEFAULTS, ...(curve || {}), engine: curve?.engine || 'harmonic' }, { tolerance: 0.002, maxAnchors: 24, includeTransforms: true });
+}
+
+/**
+ * Fit points into the drawing: when the curve leaves 0…1 anywhere (a damped oscillation overshoots at the top), its
+ * lowest and highest values are found first and the whole shape — points and handles — is scaled so that it lies
+ * inside 0…1, instead of being cut off at the edge. A shape that already fits is returned unchanged.
+ * 점을 그림 안에 맞춤: 곡선이 0…1을 벗어나면(감쇠진동은 위로 넘침) 먼저 최소·최댓값을 구해 모양 전체(점·핸들)를
+ * 0…1 안에 들어오게 축척 — 가장자리에서 잘리지 않음. 이미 들어맞는 모양은 그대로.
+ */
+export function fitEnvelopePoints(pts) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = 0; i <= 960; i++) { const y = evalPiecewiseBezierPoints(pts, i / 960); if (y < lo) lo = y; if (y > hi) hi = y; }
+  for (const p of pts) { if (p.y < lo) lo = p.y; if (p.y > hi) hi = p.y; }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || (lo >= -1e-6 && hi <= 1 + 1e-6)) return pts;
+  const a = Math.min(0, lo);
+  const span = Math.max(1, hi) - a;
+  const f = (y) => roundTo((y - a) / span, 5);
+  for (const p of pts) { p.y = clamp(f(p.y), 0, 1); for (const h of p.handles || []) h.y = f(h.y); }
+  return pts;
 }
 
 /** A plain point curve from points. / 점 곡선 객체 */
@@ -152,6 +173,7 @@ const fmt = (v) => {
  * @param {(fn: (lane) => void, coalesceKey?: string|null) => void} o.edit   mutate the lane draft
  * @param {() => void} o.commit             close the undo gesture / 실행 취소 제스처 종료
  * @param {{ unit: string, lo: number, hi: number }} o.def   unit and hard limits of the value range
+ * @param {() => [number, number]} [o.limits]  value limits that can change (the ×15 range); default [def.lo, def.hi] / 바뀔 수 있는 한계
  * @param {boolean} [o.toggle]              show the on / off switch (default true) / 켜기 스위치
  * @param {string[]|null} [o.domains]       selectable x axes (null = fixed, no selector) / 고를 수 있는 x축
  * @param {() => { range: [number, number], overlay?: Array<[number, number]>, marker?: number, markers?: number[] }} [o.info]
@@ -186,8 +208,9 @@ export function createEnvelopeWindow(o) {
     class: 'px-2 py-0.5 rounded text-[11px]', text: t(`env.domain.${d}`), dataset: { help: 'env.domain', dom: d },
     on: { click: () => { edit((l) => { if (l.domain !== d) { l.domain = d; l.dom = null; } }); commit(); } },
   }))) : null;
-  const minBox = numBox('env.range', () => lane()?.min, (v, ck) => { if (v !== null) edit((l) => { l.min = clamp(v, def.lo, def.hi); }, ck); });
-  const maxBox = numBox('env.range', () => lane()?.max, (v, ck) => { if (v !== null) edit((l) => { l.max = clamp(v, def.lo, def.hi); }, ck); });
+  const lim = () => (o.limits ? o.limits() : [def.lo, def.hi]);
+  const minBox = numBox('env.range', () => lane()?.min, (v, ck) => { if (v !== null) edit((l) => { l.min = clamp(v, ...lim()); }, ck); });
+  const maxBox = numBox('env.range', () => lane()?.max, (v, ck) => { if (v !== null) edit((l) => { l.max = clamp(v, ...lim()); }, ck); });
   const x0Box = numBox('env.xrange', () => lane()?.dom?.[0] ?? null, (v, ck) => edit((l) => { const r = l.dom || autoRange().slice(); l.dom = v === null ? null : [v, Math.max(v + 1e-3, r[1])]; }, ck));
   const x1Box = numBox('env.xrange', () => lane()?.dom?.[1] ?? null, (v, ck) => edit((l) => { const r = l.dom || autoRange().slice(); l.dom = v === null ? null : [Math.min(r[0], v - 1e-3), v]; }, ck));
   x0Box.placeholder = t('env.autoRange');
@@ -198,10 +221,24 @@ export function createEnvelopeWindow(o) {
     const engine = e.target.value;
     e.target.value = '';
     if (!engine) return;
-    edit((l) => { l.curve = pointCurve(envelopePoints({ engine })); });
+    edit((l) => { l.curve = pointCurve(fitEnvelopePoints(envelopePoints({ engine }))); }); // fitted first, then drawn on the grid / 먼저 맞춘 뒤 격자에 그림
     commit();
   } } }, [el('option', { value: '', text: t('env.shape') }), ...SHAPES.map((s) => el('option', { value: s, text: getEngineLabel(s, { short: true }) }))]);
   shapeSel.addEventListener('keydown', (e) => e.stopPropagation());
+  // "Line from a studio": the line is drawn into the envelope as points (a stamp, like a shape) / 스튜디오의 선을 점으로 찍어 넣음
+  const lineBox = el('div', { class: 'hidden flex-col gap-1 w-full rounded-lg border border-slate-800 bg-slate-950/60 p-1.5', dataset: { help: 'slot.line' } });
+  const lineBtn = el('button', { class: BTN, text: t('slot.env.line'), dataset: { help: 'slot.line' }, on: { click: () => {
+    const open = lineBox.classList.contains('hidden');
+    lineBox.classList.toggle('hidden', !open);
+    lineBox.classList.toggle('flex', open);
+    if (!open) return;
+    lineBox.replaceChildren(...createLineSelects({ onTake: (cap) => {
+      edit((l) => { l.curve = pointCurve(fitEnvelopePoints(envelopePoints({ engine: 'line', lineY: cap.lineY, lineFit: 'range' }))); });
+      commit();
+      lineBox.classList.add('hidden');
+      lineBox.classList.remove('flex');
+    } }).rows);
+  } } });
   const tool = (key, fn) => el('button', { class: BTN, text: t(key), dataset: { help: 'env.tools' }, on: { click: fn } });
   const tools = [
     tool('env.reverse', () => { edit((l) => { const y = (x) => evaluateCurveObjectY({ ...CURVE_DEFAULTS, ...pointCurve(envelopePoints(l.curve)) }, 1 - x, { regions: false }); l.curve = pointCurve(captureCurveToCustomPoints({ ...CURVE_DEFAULTS, ...pointCurve(sample(y)) }, { tolerance: 0.002, maxAnchors: 32, includeTransforms: true })); }); commit(); }),
@@ -238,14 +275,14 @@ export function createEnvelopeWindow(o) {
     const { ctx, w, h } = sizeCanvas2d(canvas);
     const l = lane();
     M = metrics(w, h);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = '#0b0d11';
     ctx.fillRect(0, 0, w, h);
     if (!l) return;
     const active = !toggle || l.on;
     ctx.font = FONT;
-    ctx.fillStyle = 'rgba(30, 41, 59, 0.35)';
+    ctx.fillStyle = 'rgba(30, 35, 43, 0.35)';
     ctx.fillRect(PAD.left, PAD.top, M.pw, M.ph);
-    ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
+    ctx.strokeStyle = 'rgba(47, 54, 65, 0.45)';
     ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       ctx.beginPath(); ctx.moveTo(M.X(i / 4), PAD.top); ctx.lineTo(M.X(i / 4), PAD.top + M.ph); ctx.stroke();
@@ -254,7 +291,7 @@ export function createEnvelopeWindow(o) {
     const [xa, xb] = xRange();
     const inf = info ? info() : null;
     const pct = l.domain === 'path' && !l.dom;
-    ctx.fillStyle = '#64748b';
+    ctx.fillStyle = '#6b7482';
     ctx.textAlign = 'right';
     for (const y of [0, 0.5, 1]) ctx.fillText(fmt(valueOf(l, y)), PAD.left - 4, M.Y(y) + (y === 1 ? 8 : y === 0 ? 0 : 4));
     ctx.textAlign = 'center';
@@ -269,7 +306,7 @@ export function createEnvelopeWindow(o) {
     ctx.beginPath(); ctx.rect(PAD.left, PAD.top, M.pw, M.ph); ctx.clip();
     // reference curve and tick marks from the host / 호스트가 주는 참고 곡선과 눈금
     if (inf?.overlay?.length) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.strokeStyle = 'rgba(147, 155, 168, 0.35)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       inf.overlay.forEach(([x, y], i) => (i ? ctx.lineTo(M.X(toX01(x)), M.Y(y)) : ctx.moveTo(M.X(toX01(x)), M.Y(y))));
@@ -296,17 +333,17 @@ export function createEnvelopeWindow(o) {
       (pts[i].handles || []).forEach((_, k) => {
         const hp = handlePos(pts, i, k);
         const on = hover?.type === 'handle' && hover.i === i && hover.k === k;
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
+        ctx.strokeStyle = 'rgba(147, 155, 168, 0.5)';
         ctx.lineWidth = 1;
         ctx.beginPath(); ctx.moveTo(M.X(pts[i].x), M.Y(pts[i].y)); ctx.lineTo(M.X(hp.x), M.Y(hp.y)); ctx.lineTo(M.X(pts[i + 1].x), M.Y(pts[i + 1].y)); ctx.stroke();
-        ctx.fillStyle = on ? '#f8fafc' : '#94a3b8';
+        ctx.fillStyle = on ? '#f5f6f8' : '#939ba8';
         ctx.save(); ctx.translate(M.X(hp.x), M.Y(hp.y)); ctx.rotate(Math.PI / 4); ctx.fillRect(-3.5, -3.5, 7, 7); ctx.restore();
       });
     }
     pts.forEach((p, i) => {
       const on = hover?.type === 'point' && hover.i === i;
-      ctx.fillStyle = '#020617';
-      ctx.strokeStyle = on ? '#f8fafc' : color;
+      ctx.fillStyle = '#0b0d11';
+      ctx.strokeStyle = on ? '#f5f6f8' : color;
       ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(M.X(p.x), M.Y(p.y), on ? 5.5 : 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     });
@@ -432,10 +469,26 @@ export function createEnvelopeWindow(o) {
     canvas,
     el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
       axis, x0Box, el('span', { class: 'text-[11px] text-slate-600', text: '…' }), x1Box,
-      shapeSel, ...tools, sizeBtn,
+      shapeSel, lineBtn, ...tools, sizeBtn, lineBox,
     ]),
     el('span', { class: 'text-[11px] text-slate-500', text: t('env.hint') }),
   ]);
 
   return { root, sync, destroy() { ro?.disconnect(); } };
 }
+
+registerSelfCheck('Envelope window: a shape is fitted into 0…1 before it is drawn (nothing cut off)', (a) => {
+  const range = (pts) => { let lo = Infinity; let hi = -Infinity; for (let i = 0; i <= 960; i++) { const y = evalPiecewiseBezierPoints(pts, i / 960); lo = Math.min(lo, y); hi = Math.max(hi, y); } return [lo, hi]; };
+  const over = [];
+  for (const engine of SHAPES) {
+    const raw = range(envelopePoints({ engine }));
+    const [lo, hi] = range(fitEnvelopePoints(envelopePoints({ engine })));
+    if (raw[0] < -1e-3 || raw[1] > 1 + 1e-3) over.push(`${engine} ${raw[0].toFixed(2)}…${raw[1].toFixed(2)}`);
+    a.ok(lo >= -2e-3 && hi <= 1 + 2e-3, `${engine}: ${lo.toFixed(3)} … ${hi.toFixed(3)} after the fit (${raw[0].toFixed(3)} … ${raw[1].toFixed(3)} before)`);
+  }
+  a.ok(true, `shapes that left 0…1 before the fit: ${over.join(', ') || 'none'}`);
+  const ramp = [{ x: 0, y: 0.2, handles: [] }, { x: 1, y: 0.8, handles: [] }];
+  a.ok(JSON.stringify(fitEnvelopePoints(deepClone(ramp))) === JSON.stringify(ramp), 'a shape that fits is left as it is');
+  const big = fitEnvelopePoints([{ x: 0, y: 0, handles: [] }, { x: 0.5, y: 1.5, handles: [] }, { x: 1, y: 0.75, handles: [] }]);
+  a.ok(Math.abs(big[1].y - 1) < 1e-6 && Math.abs(big[2].y - 0.5) < 1e-6 && big[0].y === 0, 'an overshoot to 1.5 is scaled so the top is 1 and the proportions stay');
+}, { group: 'ui' });

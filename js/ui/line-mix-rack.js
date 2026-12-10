@@ -70,7 +70,7 @@ export function createLineMixRack({ studio, get, edit, onChange = null }) {
         return b;
       };
       const name = el('span', { class: 'flex-1 truncate text-[11px]', text: ln.name || key });
-      const dot = el('span', { class: 'w-2 h-2 rounded-full shrink-0', style: `background:${ln.color || '#94a3b8'}` });
+      const dot = el('span', { class: 'w-2 h-2 rounded-full shrink-0', style: `background:${ln.color || '#939ba8'}` });
       const gain = voiceGainControl({
         get: () => lineMixOf(get(), key).gain,
         set: (v, ck) => set(key, { gain: v }, `${ck}:${studio}:${key}`),

@@ -33,9 +33,15 @@ import {
   evalGuidingCurve,
   migrateFieldDoc,
   createFieldLayer,
+  transformBakedPoints,
+  lookupBakedSampleExt,
 } from './field/vector-field-engine.js';
+import { sanitizeLocks, applyLocks, lockWeight, registerLockFinder, touchingEnds } from '../core/point-lock.js';
 import { createFieldRegion, regionWeight } from './field/field-regions.js';
-import { layerWeight } from './field/field-layers.js';
+import { layerWeight, layerVector, createLayerFn, syncLayerFnVars, P_REF } from './field/field-layers.js';
+import { setFieldEnvSpan, fieldTimeSpan, createNodeLane, nodeAt, followTimeLane, writeLanePoint, normalizeNodeLane, fadeInLane, freezeFieldAt } from './field/field-node-env.js';
+import { compileLane } from './space/space-lanes.js';
+const compileLaneForCheck = (lane, x) => compileLane(normalizeNodeLane('midi', lane), [0, 10])(x);
 import { timbreSpecToVoiceFields } from '../modules/timbre-spec.js';
 
 export const FIELD_ID = 'field';
@@ -43,7 +49,9 @@ export const FIELD_ID = 'field';
 /** Field document = defaults overlaid with the saved params (deep). / 필드 문서 */
 export function getFieldParams() {
   // Pre-layer documents are converted to absolute layers on read / 레이어 이전 문서는 읽을 때 변환
-  return StudioRegistry.has(FIELD_ID) ? migrateFieldDoc(StudioRegistry.getParams(FIELD_ID)) : createDefaultFieldParams();
+  const p = StudioRegistry.has(FIELD_ID) ? migrateFieldDoc(StudioRegistry.getParams(FIELD_ID)) : createDefaultFieldParams();
+  setFieldEnvSpan(fieldTimeSpan(p)); // x range of node envelopes without their own range / 노드 엔벨로프의 자동 x 범위
+  return p;
 }
 
 /**
@@ -73,7 +81,7 @@ export function isParticleAudible(v, params = getFieldParams()) {
  * Fields linked pieces of a particle share (🔗): its physics and pitch range. Timing, play range, timbre
  * and gain stay each piece's own. / 링크된 조각이 공유하는 필드: 물리와 음고 범위.
  */
-export const FIELD_LINK_KEYS = Object.freeze(['f0Midi', 'f1Midi', 'mass', 'drag', 'launchAngle', 'launchSpeed', 'restitution', 'boundaryMode', 'coupling', 'retroMode']);
+export const FIELD_LINK_KEYS = Object.freeze(['f0Midi', 'f1Midi', 'mass', 'drag', 'launchAngle', 'launchSpeed', 'restitution', 'boundaryMode', 'coupling', 'retroMode', 'reverse', 'inverse']);
 
 /** Played window of a particle (its clip on the whole trajectory). / 입자의 재생 창 */
 export function particleWindow(v) {
@@ -108,9 +116,70 @@ export function splitParticle(id, sec) {
   return ok;
 }
 
-/** Baked points of every particle for the current document (memoised). / 현재 베이킹 결과 */
+/**
+ * Heard points of every particle for the current document: the memoised physics bake with each particle's
+ * Retrograde / Inverse applied (transformBakedPoints). Memoised by the bake and the switches.
+ * 현재 문서의 입자별 들리는 점: 캐시된 물리 베이크 + 입자별 역행 / 반전 (베이크와 스위치로 캐시).
+ */
+let heardCache = { raw: null, sig: '', map: null };
 export function getBakedMap(params = getFieldParams()) {
-  return bakeFieldVoices(params);
+  const raw = bakeFieldVoices(params);
+  const voices = migrateFieldDoc(params).voices || [];
+  const locks = sanitizeLocks(params?.locks);
+  let sig = voices.filter((v) => v.reverse || v.inverse).map((v) => `${v.id}:${v.reverse ? 1 : 0}${v.inverse ? 1 : 0}`).join(',');
+  if (locks.ids.length) sig += `|${JSON.stringify([locks, voices.map((v) => [v.id, v.startTime, v.duration, v.f0Midi, v.f1Midi, v.clip ?? 0, v.retroMode ?? 0])])}`;
+  if (!sig) return raw;
+  if (heardCache.raw === raw && heardCache.sig === sig) return heardCache.map;
+  const map = new Map(raw);
+  for (const v of voices) if ((v.reverse || v.inverse) && raw.has(v.id)) map.set(v.id, transformBakedPoints(v, raw.get(v.id)));
+  if (locks.ids.length) lockFieldLines(voices, map, locks);
+  heardCache = { raw, sig, map };
+  return map;
+}
+
+/**
+ * Ends that touch as placed, without the vector field (the pure paths along the guide), for "Lock touching
+ * ends". / 벡터장 없이(가이드만) 맞닿은 끝 — "맞닿은 점 모두 잠금"용
+ */
+export function fieldTouchingEnds(params = getFieldParams()) {
+  const pure = { ...params, fieldEnabled: false, locks: undefined };
+  const map = getBakedMap(pure);
+  const voices = migrateFieldDoc(pure).voices || [];
+  const lines = [];
+  for (const v of voices) {
+    const pts = map.get(v.id);
+    if (!pts?.length) continue;
+    const w = clipWindow(v.clip, v.startTime, v.duration);
+    const at = (u) => v.f0Midi + (v.f1Midi - v.f0Midi) * lookupBakedSampleExt(v, pts, u).y;
+    lines.push({ id: v.id, s0: w.s0, s1: w.s1, p0: at(w.u0), p1: at(w.u1) });
+  }
+  return touchingEnds(lines);
+}
+registerLockFinder('field', (doc) => fieldTouchingEnds(doc));
+
+/**
+ * End-point locks (core/point-lock.js) on the heard trajectories: the start of the later particle stays on
+ * the end of the earlier one in pitch, after the vector field moved them. / 끝점 잠금: 뒤 입자의 시작을 앞 입자의 끝에
+ */
+export function lockFieldLines(voices, map, locks) {
+  const byId = new Map(voices.map((v) => [v.id, v]));
+  const midiAt = (v, frac) => { const pts = map.get(v.id); return pts?.length ? v.f0Midi + (v.f1Midi - v.f0Midi) * lookupBakedSampleExt(v, pts, frac).y : null; };
+  const win = (v) => clipWindow(v.clip, v.startTime, v.duration);
+  return applyLocks(locks.ids, {
+    startOf: (id) => byId.get(id)?.startTime,
+    endMidi: (id) => midiAt(byId.get(id), win(byId.get(id)).u1),
+    startMidi: (id) => midiAt(byId.get(id), win(byId.get(id)).u0),
+    shift: (id, dMidi) => {
+      const v = byId.get(id);
+      const span = v.f1Midi - v.f0Midi;
+      const pts = map.get(id);
+      if (Math.abs(span) < 1e-6 || !pts?.length) return;
+      const { u0, u1 } = win(v);
+      const dy = dMidi / span;
+      const n = Math.max(1, pts.length - 1);
+      map.set(id, pts.map((p, i) => ({ ...p, y: p.y + dy * lockWeight(locks.mode, i / n, Math.max(0, u0), Math.min(1, u1)) })));
+    },
+  });
 }
 
 /**
@@ -174,7 +243,7 @@ export const FieldStudio = {
   defaultParams: createDefaultFieldParams,
   generateVoices(params, helpers) {
     params = migrateFieldDoc(params);
-    const baked = bakeFieldVoices(params);
+    const baked = getBakedMap(params); // with Retrograde / Inverse / 역행·반전 포함
     return params.voices.map((v, i) => particleToGlissandoVoice(v, baked.get(v.id), helpers, helpers.startIndex + i));
   },
 };
@@ -220,6 +289,24 @@ registerSelfCheck('Field studio: physics, edit-time bake cache, bake to Glissand
   });
 }, { group: 'studio' });
 
+registerSelfCheck('Field studio: a layer user function adds its typed field (variables found in the text)', (a) => {
+  const L = { id: 'fl_t', enabled: true, mode: 'add', amount: 1, range: { full: true }, nodes: [], fn: createLayerFn() };
+  const F = L.fn;
+  F.vx = '0'; F.vy = 'k*y'; F.vars = syncLayerFnVars(F, true);
+  a.equal(F.vars.map((v) => v.name).join(','), 'k', 'k found, x / y are coordinates');
+  F.vars[0].value = 2;
+  a.near(layerVector(L, 1, 60 + P_REF).vy, 2, 1e-12, 'ẏ = k·y with y = 1 one P_REF above C4');
+  a.near(layerVector(L, 1, 60).vy, 0, 1e-12, 'y = 0 at C4');
+  a.equal(layerVector({ ...L, fn: { ...F, on: false } }, 1, 84).vy, 0, 'off adds nothing');
+  a.equal(layerVector({ ...L, fn: { ...F, vy: 'k*(' } }, 1, 84).vy, 0, 'an error adds nothing');
+  a.equal(layerVector({ ...L, fn: { ...F, vy: '1/0' } }, 1, 84).vy, 0, 'not finite → 0');
+  const p = createDefaultFieldParams();
+  const m1 = bakeFieldVoices(p);
+  const q = deepClone(p);
+  q.layers[0].fn = createLayerFn();
+  a.ok(bakeFieldVoices(q) !== m1, 'adding a function re-bakes');
+}, { group: 'studio' });
+
 registerSelfCheck('Field studio: local regions modulate the field only inside', (a) => {
   const p = createDefaultFieldParams();
   a.ok(Array.isArray(p.regions) && p.regions.length === 0, 'no regions by default');
@@ -242,6 +329,111 @@ registerSelfCheck('Field studio: local regions modulate the field only inside', 
   const pushR = { ...r, gain: { guide: 1, nodes: 1, turb: 1, wells: 1 }, flowAngle: 90, flowStrength: 2 };
   const pushed = VectorFieldPluginEngine.evaluateFieldAt(0.5, 0.5, v, { ...p, regions: [pushR] }, p.guiding, []);
   a.near(pushed.vy - base.vy, 2, 1e-9, 'flow push adds (cos θ, sin θ)·s');
+}, { group: 'studio' });
+
+registerSelfCheck('Field studio: live view freezes the field at the moment (freezeFieldAt)', (a) => {
+  const p = createDefaultFieldParams();
+  const end = fieldTimeSpan(p);
+  const L = p.layers.find((x) => (x.nodes || []).length);
+  L.nodes[0].env = { sec: followTimeLane(end), midi: createNodeLane('midi', L.nodes[0].midi + 7, { span: end }) };
+  L.env = { amount: fadeInLane('amount', 1, end, end) };
+  p.fieldEnv = { amount: fadeInLane('field', 1, end / 2, end) };
+  const tau = end * 0.4;
+  const f = freezeFieldAt(p, tau);
+  a.ok(!f.fieldEnv && !(f.layers.find((x) => x.id === L.id).env?.amount?.on) && !f.layers.flatMap((x) => x.nodes || []).some((n) => n.env), 'no envelope left');
+  const v = p.voices[0];
+  const fr = { s: v.startTime, d: v.duration, m0: v.f0Midi, sp: v.f1Midi - v.f0Midi };
+  const tn = (tau - fr.s) / fr.d;
+  for (const yn of [0.2, 0.5, 0.8]) {
+    const live = VectorFieldPluginEngine.evaluateFieldAt(tn, yn, v, p, p.guiding, []);
+    const frozen = VectorFieldPluginEngine.evaluateFieldAt(tn, yn, v, f, f.guiding, []);
+    a.near(frozen.vy, live.vy, 1e-6, `same field at the moment (y ${yn})`);
+  }
+  a.ok(p.layers.find((x) => x.id === L.id).env?.amount?.on, 'the document itself is untouched');
+}, { group: 'studio' });
+
+registerSelfCheck('Field studio: field strength / layer strength envelopes (fade the field in)', (a) => {
+  const p = createDefaultFieldParams();
+  const end = fieldTimeSpan(p);
+  // strength 0 = no field: every particle rides its guiding curve / 세기 0 = 장 없음: 가이드 곡선을 그대로
+  const off = { ...deepClone(p), fieldAmount: 0 };
+  const m0 = bakeFieldVoices(off);
+  let dev = 0;
+  for (const v of off.voices) for (const q of m0.get(v.id)) dev = Math.max(dev, Math.abs(q.y - evalGuidingCurve(clamp(q.t, 0, 1), off.guiding)));
+  a.ok(dev < 1e-6, `strength 0 = the guiding curve (${dev})`);
+  a.ok(bakeFieldVoices({ ...deepClone(p), fieldAmount: 1 }) !== m0, 'strength is part of the bake signature');
+  // fade in over the whole piece: on the curve at the start, off it later / 페이드인: 처음엔 곡선 위, 나중엔 벗어남
+  const fade = { ...deepClone(p), fieldEnv: { amount: fadeInLane('field', 1, end, end) } };
+  const mf = bakeFieldVoices(fade);
+  const full = bakeFieldVoices(p);
+  const v = p.voices[0];
+  const fr = { s: v.startTime, d: v.duration };
+  const atSec = (pts, sec) => pts[Math.round(clamp((sec - fr.s) / fr.d, 0, 1) * (pts.length - 1))];
+  const early = atSec(mf.get(v.id), fr.s + fr.d * 0.02);
+  a.ok(Math.abs(early.y - evalGuidingCurve(clamp(early.t, 0, 1), p.guiding)) < 0.02, 'fade-in: near the curve at the start');
+  const late = mf.get(v.id)[mf.get(v.id).length - 1];
+  a.ok(Math.abs(late.y - full.get(v.id)[full.get(v.id).length - 1].y) > 1e-4 || Math.abs(late.y - evalGuidingCurve(1, p.guiding)) > 1e-4, 'fade-in: the field acts later');
+  // a layer strength envelope held at 0 = the layer at strength 0 / 레이어 세기 엔벨로프 0 = 세기 0
+  const z = deepClone(p);
+  z.layers[0].amount = 0;
+  const ze = deepClone(p);
+  ze.layers[0].env = { amount: createNodeLane('amount', 0, { span: end }) };
+  const a0 = bakeFieldVoices(z);
+  const a1 = bakeFieldVoices(ze);
+  let dd = 0;
+  for (const vv of p.voices) a0.get(vv.id).forEach((q, i) => { dd = Math.max(dd, Math.abs(q.y - a1.get(vv.id)[i].y)); });
+  a.ok(dd < 1e-6, `layer envelope at 0 = strength 0 (${dd})`);
+}, { group: 'studio' });
+
+registerSelfCheck('Field studio: force node envelopes (strength / radius / position over time)', (a) => {
+  const p = createDefaultFieldParams();
+  const L = p.layers.find((x) => (x.nodes || []).length);
+  a.ok(!!L, 'default document has a node');
+  const n = L.nodes[0];
+  const raw = bakeFieldVoices(p);
+  // a new lane holds the value: ticking it changes nothing / 새 레인은 값을 유지
+  const q = deepClone(p);
+  const qn = q.layers.find((x) => x.id === L.id).nodes[0];
+  qn.env = { strength: createNodeLane('strength', qn.strength, { span: 10 }), midi: createNodeLane('midi', qn.midi, { span: 10 }) };
+  const held = bakeFieldVoices(q);
+  a.ok(held !== raw, 'an envelope is part of the bake signature');
+  let diff = 0;
+  for (const v of p.voices) raw.get(v.id).forEach((pt, i) => { diff = Math.max(diff, Math.abs(pt.y - held.get(v.id)[i].y)); });
+  a.ok(diff < 1e-6, `held lanes = same paths (${diff})`);
+  // a ramp moves the value over the piece / 램프는 곡 동안 값을 바꿈
+  setFieldEnvSpan(10);
+  const ramp = { on: true, dom: [0, 10], min: 0, max: 2, curve: { engine: 'custom', reverse: false, inverse: false, customPoints: [{ x: 0, y: 0, handles: [] }, { x: 1, y: 1, handles: [] }] } };
+  const r = { ...n, env: { strength: ramp } };
+  a.near(nodeAt(r, 0).strength, 0, 1e-6, 'strength at 0 s');
+  a.near(nodeAt(r, 5).strength, 1, 1e-3, 'strength at 5 s');
+  a.near(nodeAt(r, 10).strength, 2, 1e-6, 'strength at 10 s');
+  a.ok(nodeAt(n, 3) === n, 'no envelope = the node itself');
+  const f = followTimeLane(10);
+  a.near(nodeAt({ ...n, env: { sec: f } }, 4).sec, 4, 1e-3, 'Follow time: X = now');
+  // dragging writes points; out-of-range values widen the range / 드래그 = 점 기록, 범위 확장
+  const lane = createNodeLane('midi', 60, { span: 10, midiRange: [48, 72] });
+  writeLanePoint('midi', lane, 5, 90, null);
+  a.near(compileLaneForCheck(lane, 5), 90, 0.05, 'written value read back');
+  a.near(compileLaneForCheck(lane, 0), 60, 0.05, 'old value kept after widening');
+  writeLanePoint('midi', lane, 8, 50, 5);
+  a.ok(lane.curve.customPoints.every((pt) => !(pt.x > 0.51 && pt.x < 0.79)), 'points between two steps are replaced');
+}, { group: 'studio' });
+
+registerSelfCheck('Field studio: particle Retrograde / Inverse', (a) => {
+  const p = createDefaultFieldParams();
+  const v = p.voices[0];
+  const raw = bakeFieldVoices(p).get(v.id);
+  const q = deepClone(p);
+  Object.assign(q.voices[0], { reverse: true, inverse: true });
+  a.ok(bakeFieldVoices(q) === bakeFieldVoices(p), 'switches do not re-integrate');
+  const both = getBakedMap(q).get(v.id);
+  a.equal(both.length, raw.length, 'same sample count');
+  a.near(both[0].y, 1 - raw[raw.length - 1].y, 1e-12, 'retrograde + inverse: first = mirrored last');
+  a.near(both[0].t, 1 - raw[raw.length - 1].t, 1e-12, 'retrograde: t → 1 − t');
+  a.ok(getBakedMap(p).get(v.id) === raw, 'switches off = the bake itself');
+  const r = deepClone(p);
+  r.voices[0].inverse = true;
+  a.near(lookupBakedSample(r.voices[0], getBakedMap(r).get(v.id), 0.3).y, 1 - lookupBakedSample(v, raw, 0.3).y, 1e-9, 'inverse: y → 1 − y');
 }, { group: 'studio' });
 
 registerSelfCheck('Field studio: vector field OFF = pure guiding curve', (a) => {
@@ -299,3 +491,10 @@ registerSelfCheck('Field studio: absolute layer stack — modes, order, range ed
   a.ok(migrateFieldDoc(mig) === mig, 'migration runs once');
   a.ok(bakeFieldVoices(old).size === p.voices.length, 'old documents still bake');
 }, { group: 'studio' });
+
+registerSelfCheck('Field: N-TET pitch wells (1–72 steps per octave)', (a) => {
+  const E = VectorFieldPluginEngine;
+  a.near(E.wellTargetMidi(60.2, 0, 'edo', 0, 0, 24), 60, 1e-9, '24 → quarter tone below');
+  a.near(E.wellTargetMidi(60.1, 0, 'edo', 0, 0, 72), 60 + 1 / 6, 1e-9, '72 → sixth tone');
+  a.near(E.wellTargetMidi(60.4, 0, 'edo', 0, 0, 19), 60 + 12 / 19, 1e-9, '19-TET');
+});

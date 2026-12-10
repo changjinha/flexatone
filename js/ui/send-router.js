@@ -2,6 +2,8 @@
  * Flexatone — ui/send-router.js
  * Layer 4 (ui): **⇄ Sends** — the order tool for trajectory sends (logic: studios/trajectory-link.js).
  * One window shows, at a glance:
+ *   (A box is an INSTANCE: a studio with several Manager instances has one box per instance that sends or
+ *   receives, so Glissando 1 → Grid 1 → Glissando 3 is a chain.)
  *   1. Flow: every studio in its stage (column) and every send as an arrow. A receiving studio is always
  *      in a later column than the studios it receives from, so a chain A → B → C reads left to right.
  *      The number on an arrowhead is that send's place in the receiving studio's order.
@@ -14,9 +16,9 @@
 import { t, I18N } from '../core/i18n.js';
 import { appState, subscribe } from '../core/state.js';
 import {
-  buildSendPlan, setSend, removeSend, moveInbound, moveSendTo, missingSendEdges, setVoiceLinksLocked, MASTER, MEAN_LINE, SEND_STUDIO_ORDER,
+  buildSendPlan, setSend, removeSend, moveInbound, moveSendTo, missingSendEdges, setVoiceLinksLocked, nodeStudio, nodeKey, MASTER, MEAN_LINE, SEND_STUDIO_ORDER,
 } from '../studios/trajectory-link.js';
-import { openSendWindow, onSendsChanged, studioLabel } from './trajectory-ui.js';
+import { openSendWindow, onSendsChanged, studioLabel, nodeLabel } from './trajectory-ui.js';
 import { HELP_DB } from './option-inspector.js';
 import { el } from './panels.js';
 
@@ -24,7 +26,7 @@ Object.assign(I18N.en, {
   'sends.btn': 'Sends',
   'sends.btnTitle': 'Send / receive order of trajectories between studios',
   'sends.title': 'Send / Receive order',
-  'sends.rules': 'Studios are evaluated left to right by stage: a studio always receives after every studio it receives from (A → B → C sends the B that already took A). Inside one studio its sends apply top to bottom — Replace starts again from that line, Add adds its motion on top.',
+  'sends.rules': 'Each box is one instance of a studio (several instances of one studio can take part: Glissando 1 → Grid → Glissando 3). Studios are evaluated left to right by stage: a studio always receives after every studio it receives from (A → B → C sends the B that already took A). Inside one studio its sends apply top to bottom — Replace starts again from that line, Add adds its motion on top.',
   'sends.flow': 'Flow',
   'sends.receivers': 'Receive order (per studio)',
   'sends.list': 'All sends (list order)',
@@ -42,7 +44,7 @@ Object.assign(I18N.en, {
   'sends.skipHere': 'Skip this studio (the Master send keeps going to the others)',
   'sends.status.loop': (path) => `⟲ loop — not applied (${path})`,
   'sends.status.off': 'off',
-  'sends.status.away': 'bound to another instance — applies when it is in the editor',
+  'sends.status.away': 'its receiving instance was removed — not applied',
   'sends.status.missing': 'source line not found',
   'sends.status.self': 'source itself',
   'sends.result': 'Result',
@@ -54,7 +56,7 @@ Object.assign(I18N.ko, {
   'sends.btn': '보내기',
   'sends.btnTitle': '스튜디오 간 궤적 보내기 / 받기 순서',
   'sends.title': '보내기 / 받기 순서',
-  'sends.rules': '스튜디오는 단계 순서(왼쪽 → 오른쪽)로 평가됩니다. 받는 스튜디오는 항상 자신에게 보내는 모든 스튜디오보다 뒤에 받습니다 (A → B → C면 C는 A를 이미 받은 B를 받음). 한 스튜디오 안에서는 위에서 아래로 적용됩니다 — 교체는 그 선에서 다시 시작, 윤곽 더하기는 위에 더함.',
+  'sends.rules': '상자 하나는 스튜디오의 인스턴스 하나입니다 (한 스튜디오의 인스턴스 여러 개가 함께 쓰일 수 있음: 글리산도 1 → 그리드 → 글리산도 3). 스튜디오는 단계 순서(왼쪽 → 오른쪽)로 평가됩니다. 받는 스튜디오는 항상 자신에게 보내는 모든 스튜디오보다 뒤에 받습니다 (A → B → C면 C는 A를 이미 받은 B를 받음). 한 스튜디오 안에서는 위에서 아래로 적용됩니다 — 교체는 그 선에서 다시 시작, 윤곽 더하기는 위에 더함.',
   'sends.flow': '흐름',
   'sends.receivers': '받는 순서 (스튜디오별)',
   'sends.list': '전체 보내기 (목록 순서)',
@@ -72,7 +74,7 @@ Object.assign(I18N.ko, {
   'sends.skipHere': '이 스튜디오만 건너뛰기 (마스터 보내기는 다른 스튜디오로 계속)',
   'sends.status.loop': (path) => `⟲ 순환 — 적용 안 됨 (${path})`,
   'sends.status.off': '꺼짐',
-  'sends.status.away': '다른 인스턴스에 묶임 — 그 인스턴스가 에디터에 있을 때 적용',
+  'sends.status.away': '받는 인스턴스가 삭제됨 — 적용 안 됨',
   'sends.status.missing': '원본 선을 찾을 수 없음',
   'sends.status.self': '원본 자신',
   'sends.result': '결과',
@@ -89,10 +91,10 @@ HELP_DB['app.sends'] = {
 let hooks = { showToast: () => {} };
 let win = null;
 
-const STUDIO_COLOR = { glissando: '#38bdf8', risset: '#a78bfa', field: '#34d399', draw: '#f472b6', chaos: '#fb923c', cloud: '#94a3b8', tempo: '#facc15', space: '#22d3ee', fractal: '#c084fc', wave: '#2dd4bf' };
-const lineName = (send) => (send.from.line === MEAN_LINE ? t('traj.mean') : send.from.name || send.from.line);
+const STUDIO_COLOR = { glissando: '#38bdf8', risset: '#a78bfa', field: '#34d399', draw: '#f472b6', chaos: '#fb923c', cloud: '#939ba8', tempo: '#facc15', space: '#22d3ee', fractal: '#c084fc', wave: '#2dd4bf' };
+const lineName = (send) => (send.from.line === MEAN_LINE ? t('traj.mean') : send.from.line === '*' ? (send.from.keys?.length && send.from.name ? send.from.name : t('traj.allLines')) : send.from.name || send.from.line);
 const statusText = (e, missing) => {
-  if (e.status === 'loop') return t('sends.status.loop', (e.path ? [...e.path, e.to] : [e.from, e.to]).map(studioLabel).join(' → '));
+  if (e.status === 'loop') return t('sends.status.loop', (e.path ? [...e.path, e.toNode] : [e.fromNode, e.toNode]).map(nodeLabel).join(' → '));
   if (e.status !== 'ok') return t(`sends.status.${e.status}`);
   if (missing.has(`${e.sendId}>${e.to}`)) return t('sends.status.missing');
   return '';
@@ -132,7 +134,7 @@ function buildFlow(plan) {
   });
   const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: 'fx-sends-flow' });
   root.append(svg('defs', {}, [
-    ...[['ok', '#38bdf8'], ['add', '#fbbf24'], ['bad', '#f87171'], ['off', '#475569']].map(([id, c]) => svg('marker', { id: `fxArrow-${id}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' }, [svg('path', { d: 'M0,0 L10,5 L0,10 z', fill: c })])),
+    ...[['ok', '#38bdf8'], ['add', '#fbbf24'], ['bad', '#f87171'], ['off', '#4a5361']].map(([id, c]) => svg('marker', { id: `fxArrow-${id}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' }, [svg('path', { d: 'M0,0 L10,5 L0,10 z', fill: c })])),
   ]));
   for (let ci = 0; ci < cols; ci++) {
     const lbl = svg('text', { x: 20 + ci * (NW + GAPX) + NW / 2, y: 16, 'text-anchor': 'middle', class: 'fx-sends-stage' });
@@ -143,17 +145,17 @@ function buildFlow(plan) {
   const missing = missingSendEdges();
   const slot = new Map(); // per target: running index of inbound / 받는 순서 번호
   for (const e of plan.edges) {
-    const a = pos.get(e.from);
-    const b = pos.get(e.to);
+    const a = pos.get(e.fromNode);
+    const b = pos.get(e.toNode);
     if (!a || !b) continue;
-    const list = plan.inbound.get(e.to) || [];
+    const list = plan.inbound.get(e.toNode) || [];
     const k = list.indexOf(e) + 1;
     const n = list.length;
-    const i = slot.get(e.to) || 0;
-    slot.set(e.to, i + 1);
+    const i = slot.get(e.toNode) || 0;
+    slot.set(e.toNode, i + 1);
     const bad = e.status === 'loop' || missing.has(`${e.sendId}>${e.to}`);
     const kind = bad ? 'bad' : e.status === 'ok' ? (e.mode === 'add' ? 'add' : 'ok') : 'off';
-    const color = { ok: '#38bdf8', add: '#fbbf24', bad: '#f87171', off: '#475569' }[kind];
+    const color = { ok: '#38bdf8', add: '#fbbf24', bad: '#f87171', off: '#4a5361' }[kind];
     const ya = a.y + NH / 2;
     const yb = b.y + 6 + ((NH - 12) * (n > 1 ? i / (n - 1) : 0.5));
     let d;
@@ -170,11 +172,11 @@ function buildFlow(plan) {
     }
     const path = svg('path', { d, fill: 'none', stroke: color, 'stroke-width': e.status === 'ok' ? 2 : 1.5, 'stroke-dasharray': e.viaMaster ? '6 4' : e.status === 'off' || e.status === 'away' ? '2 4' : null, 'marker-end': `url(#fxArrow-${kind})`, opacity: e.status === 'ok' ? 0.95 : 0.7 });
     const tip = svg('title');
-    tip.textContent = `${studioLabel(e.from)} ▸ ${lineName(e.send)} → ${studioLabel(e.to)} · ${t(`traj.mode.${e.mode}`)}${e.viaMaster ? ` · ${t('sends.viaMaster')}` : ''}${statusText(e, missing) ? ` · ${statusText(e, missing)}` : ''}`;
+    tip.textContent = `${nodeLabel(e.fromNode)} ▸ ${lineName(e.send)} → ${nodeLabel(e.toNode)} · ${t(`traj.mode.${e.mode}`)}${e.viaMaster ? ` · ${t('sends.viaMaster')}` : ''}${statusText(e, missing) ? ` · ${statusText(e, missing)}` : ''}`;
     path.append(tip);
     root.append(path);
     if (k > 0 && b.x > a.x) {
-      root.append(svg('circle', { cx: b.x - 14, cy: yb, r: 7, fill: '#0f172a', stroke: color, 'stroke-width': 1.2 }));
+      root.append(svg('circle', { cx: b.x - 14, cy: yb, r: 7, fill: '#12151b', stroke: color, 'stroke-width': 1.2 }));
       const num = svg('text', { x: b.x - 14, y: yb + 3.5, 'text-anchor': 'middle', class: 'fx-sends-num', fill: color });
       num.textContent = String(k);
       root.append(num);
@@ -183,11 +185,16 @@ function buildFlow(plan) {
   // nodes / 노드
   for (const n of nodes) {
     const p = pos.get(n);
-    const g = svg('g', { class: 'fx-sends-node', 'data-studio': n });
-    g.append(svg('rect', { x: p.x, y: p.y, width: NW, height: NH, rx: 8, fill: '#0f172a', stroke: STUDIO_COLOR[n] || '#64748b', 'stroke-width': 1.5 }));
-    g.append(svg('rect', { x: p.x, y: p.y, width: 5, height: NH, rx: 2, fill: STUDIO_COLOR[n] || '#64748b' }));
+    const col = STUDIO_COLOR[nodeStudio(n)] || '#6b7482';
+    const g = svg('g', { class: 'fx-sends-node', 'data-studio': nodeStudio(n), 'data-node': n });
+    g.append(svg('rect', { x: p.x, y: p.y, width: NW, height: NH, rx: 8, fill: '#12151b', stroke: col, 'stroke-width': 1.5 }));
+    g.append(svg('rect', { x: p.x, y: p.y, width: 5, height: NH, rx: 2, fill: col }));
     const txt = svg('text', { x: p.x + 12, y: p.y + NH / 2 + 4, class: 'fx-sends-label' });
-    txt.textContent = studioLabel(n).replace(/ Studio$| 스튜디오$/, '');
+    const full = nodeLabel(n, { short: true }).replace(/ Studio$| 스튜디오$/, '');
+    txt.textContent = full.length > 17 ? `${full.slice(0, 16)}…` : full;
+    const name = svg('title');
+    name.textContent = nodeLabel(n);
+    g.append(name);
     g.append(txt);
     root.append(g);
   }
@@ -221,10 +228,11 @@ function receiverCard(plan, to, missing) {
       el('span', { class: 'fx-sends-k', text: String(i + 1) }),
       el('span', { class: 'flex flex-col min-w-[150px] flex-1' }, [
         el('span', { class: 'truncate' }, [
-          el('span', { class: 'fx-sends-dot', style: `background:${STUDIO_COLOR[e.from] || '#64748b'}` }),
-          el('b', { text: studioLabel(e.from) }), ` ▸ ${lineName(s)}`,
+          el('span', { class: 'fx-sends-dot', style: `background:${STUDIO_COLOR[e.from] || '#6b7482'}` }),
+          el('b', { text: nodeLabel(e.fromNode) }), ` ▸ ${lineName(s)}`,
           e.viaMaster ? el('span', { class: 'fx-sends-badge', text: t('sends.viaMaster') }) : null,
-          e.from === 'glissando' ? el('button', { class: 'fx-sends-lock', text: s.locked ? '🔒' : '🔓', title: t(s.locked ? 'traj.lockTitleLocked' : 'traj.lockTitleLinked', studioLabel(e.to)), on: { click: () => setVoiceLinksLocked(s.from.line, !s.locked) } }) : null,
+          el('button', { class: `fx-sends-badge ${s.from.heard ? '' : 'opacity-40'}`, text: t('traj.heardShort'), title: t('traj.heardToggle'), 'aria-pressed': s.from.heard ? 'true' : 'false', on: { click: () => setSend(s.id, { heard: !s.from.heard }) } }),
+          e.from === 'glissando' ? el('button', { class: 'fx-sends-lock', text: s.locked ? '🔒' : '🔓', title: t(s.locked ? 'traj.lockTitleLocked' : 'traj.lockTitleLinked', nodeLabel(e.toNode)), on: { click: () => setVoiceLinksLocked(s.from.line, !s.locked) } }) : null,
         ]),
         st ? el('span', { class: e.status === 'loop' || st === t('sends.status.missing') ? 'text-rose-300 text-[10px]' : 'text-slate-500 text-[10px]', text: st }) : null,
         overridden ? el('span', { class: 'text-slate-500 text-[10px]', text: t('sends.overridden') }) : null,
@@ -234,15 +242,15 @@ function receiverCard(plan, to, missing) {
       el('button', { class: IBTN, text: '▲', title: t('sends.up'), disabled: i === 0, on: { click: () => moveInbound(to, s.id, -1) } }),
       el('button', { class: IBTN, text: '▼', title: t('sends.down'), disabled: i === list.length - 1, on: { click: () => moveInbound(to, s.id, +1) } }),
       e.viaMaster
-        ? el('button', { class: `${IBTN} hover:text-amber-300`, text: '⊘', title: t('sends.skipHere'), on: { click: () => setSend(s.id, { except: [...new Set([...s.except, to])] }) } })
+        ? el('button', { class: `${IBTN} hover:text-amber-300`, text: '⊘', title: t('sends.skipHere'), on: { click: () => setSend(s.id, { except: [...new Set([...s.except, nodeStudio(to)])] }) } })
         : el('button', { class: `${IBTN} hover:text-rose-300`, text: '×', title: t('sends.remove'), on: { click: () => removeSend(s.id) } }),
     ]);
   });
   return el('div', { class: 'fx-sends-card' }, [
     el('div', { class: 'flex items-center gap-2' }, [
       el('span', { class: 'fx-sends-stagechip', text: t('sends.stage', (plan.stage.get(to) || 0) + 1) }),
-      el('span', { class: 'fx-sends-dot', style: `background:${STUDIO_COLOR[to] || '#64748b'}` }),
-      el('b', { class: 'text-slate-100 text-xs', text: t('sends.receives', studioLabel(to)) }),
+      el('span', { class: 'fx-sends-dot', style: `background:${STUDIO_COLOR[nodeStudio(to)] || '#6b7482'}` }),
+      el('b', { class: 'text-slate-100 text-xs', text: t('sends.receives', nodeLabel(to)) }),
     ]),
     ...rows,
   ]);
@@ -254,13 +262,13 @@ function sendListCard(plan) {
     el('p', { class: 'text-[10px] text-slate-500', text: t('sends.listHint') }),
     ...sends.map((s, i) => {
       const edges = plan.edges.filter((e) => e.sendId === s.id);
-      const to = s.to === MASTER ? `${t('traj.masterShort')}${s.except.length ? ` − ${s.except.map(studioLabel).join(', ')}` : ''}` : studioLabel(s.to);
+      const to = s.to === MASTER ? `${t('traj.masterShort')}${s.except.length ? ` − ${s.except.map(studioLabel).join(', ')}` : ''}` : nodeLabel(edges[0]?.toNode || s.to);
       const loops = edges.filter((e) => e.status === 'loop').length;
       return el('div', { class: `fx-sends-row ${s.on ? '' : 'is-dim'}` }, [
         el('span', { class: 'fx-sends-k', text: String(i + 1) }),
         el('span', { class: 'truncate flex-1 min-w-0' }, [
-          el('span', { class: 'fx-sends-dot', style: `background:${STUDIO_COLOR[s.from.studio] || '#64748b'}` }),
-          el('b', { text: studioLabel(s.from.studio) }), ` ▸ ${lineName(s)} → `, el('b', { text: to }),
+          el('span', { class: 'fx-sends-dot', style: `background:${STUDIO_COLOR[s.from.studio] || '#6b7482'}` }),
+          el('b', { text: nodeLabel(edges[0]?.fromNode || nodeKey(s.from.studio, s.from.inst)) }), ` ▸ ${lineName(s)} → `, el('b', { text: to }),
           loops ? el('span', { class: 'text-rose-300 text-[10px] ml-1', text: `⟲ ${loops}` }) : null,
         ]),
         el('span', { class: 'text-[10px] text-slate-400', text: t(`traj.mode.${s.mode}`) }),
@@ -277,7 +285,7 @@ function render() {
   const plan = buildSendPlan();
   const missing = missingSendEdges();
   const receivers = plan.order.filter((n) => (plan.inbound.get(n) || []).length);
-  const key = JSON.stringify([plan.sends, [...missing], appState.lang, receivers]);
+  const key = JSON.stringify([plan.sends, [...missing], appState.lang, receivers, plan.order.map(nodeLabel), plan.edges.map((e) => e.status)]);
   if (win.key === key) return;
   win.key = key;
   const H = (text) => el('h3', { class: 'text-[10px] font-bold uppercase tracking-wider text-slate-400', text });

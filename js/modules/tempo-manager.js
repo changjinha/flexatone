@@ -33,7 +33,8 @@ export function applyTempoToVoices(voices, rate) {
     // beat unit: the rate is cycles per beat (unchanged), only the BPM moves; Hz unit: the rate moves.
     // 박 단위는 BPM만, Hz 단위는 속도를 스케일
     if (tr.rateUnit === 'beat') return { ...tr, bpm: (tr.bpm ?? 120) * rate };
-    return { ...tr, rate: tr.rate * rate, rateEnd: (tr.rateEnd ?? tr.rate) * rate };
+    const env = tr.rateEnv?.on ? { rateEnv: { ...tr.rateEnv, min: tr.rateEnv.min * rate, max: tr.rateEnv.max * rate } } : {}; // a drawn rate moves too / 그린 속도도 함께
+    return { ...tr, rate: tr.rate * rate, rateEnd: (tr.rateEnd ?? tr.rate) * rate, ...env };
   };
   return list.map((v) => {
     const out = { ...v, startTime: scaleSeconds(v.startTime || 0, rate), duration: scaleSeconds(v.duration || 0, rate) };

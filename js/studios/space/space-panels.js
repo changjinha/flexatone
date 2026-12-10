@@ -21,9 +21,11 @@ import { el, num } from '../../ui/panels.js';
 import { createStudioControls, STUDIO_BTN as BTN } from '../../ui/studio-controls.js';
 import { createTrajectoryImportButton } from '../../ui/trajectory-ui.js';
 import { createStudioTremoloRack } from '../../ui/studio-tremolo.js';
+import { createLegatoRack } from '../../ui/legato-rack.js'; // Legato Join toolbox (① Generate) / 레가토 연결 툴박스
 import { createZoomBar } from '../../ui/view-nav.js';
 import { createTimbreEditor } from '../../ui/timbre-editor.js';
 import { HELP_DB } from '../../ui/option-inspector.js';
+import { createCurveSlot } from '../../ui/curve-slot.js';
 import {
   SPACE_PATH_TYPES, rankineSpeed, PROFILE_ENGINES, SPACE_PRESETS, BAKE_RATES, PAN_MODES,
   createSpacePreset, createRandomScene, createSource, trajectoryPolyline, sampleBake, pathLength, effectiveC, getSpaceBakeCount,
@@ -32,7 +34,11 @@ import {
 import { SPACE_HELP } from './space-i18n.js';
 import { SPACE_HELP_EXT } from './space-i18n-ext.js';
 import { createEnvelopeWindow } from '../../ui/envelope-window.js';
-import { createNodeEditor, createExtraViews } from './space-scene3d.js';
+import { createNodeEditor, createExtraViews, viewCentre, perspListenerLock, perspScrollState, setPerspScroll, perspRotation } from './space-scene3d.js';
+import { createViewScrollBar } from '../../ui/view-scroll.js';
+import { VIEW_IDS, VIEW_PLANES, viewChecked, perspView, zoomCheckedViews, viewsLinked, setViewOffset, setViewZoom, setPerspOffset } from './space-views.js';
+import { VIEW_TURN, viewTurnOf, view3dOf, viewSettingsOf, viewKeyOf } from '../../core/view-rotation.js';
+import { createViewKeyBar, setViewLock } from '../../ui/view-rotation.js';
 import { worldNodes, splineClosed, setSplineDims, resetHandles, liftForZ } from './space-views.js';
 import { createNodeGraphs } from './space-node-graphs.js';
 import { effectiveHandles } from '../../modules/spline3d.js';
@@ -42,7 +48,7 @@ import { voiceGainControl } from '../../ui/voice-gain.js';
 import { createSpaceCanvases, sceneTime } from './space-canvases.js';
 import { createLocateButtons } from '../../ui/locate-tool.js';
 import { spaceLevelBound, prerenderStatus, onSpacePrerender } from './space-audio.js';
-import { PLAYBACK_MODES, playbackMode, trackLaps } from './space-engine.js';
+import { PLAYBACK_MODES, playbackMode, trackLaps, listenerStateAt } from './space-engine.js';
 import { currentOutputAmp } from '../../audio/output-bus.js';
 import { appState } from '../../core/state.js';
 import { exportSpaceJson, exportSpaceWav, refreshSpaceAudio, exportSpaceAmbix, importState, selfSpaceTarget, freezeImportSound, arraySetup, arrayLiveSupport, exportSpaceArray, playArrayTest } from './space-audio.js';
@@ -66,12 +72,13 @@ import './space-checks-b.js'; // audio self-checks of extension B / 확장 B 오
 import { createSpaceTimeline } from './space-timeline.js';
 import { getSpaceDocTarget, setSpaceDocTarget } from './space-doc.js';
 import { getSpaceMaster, editSpaceMaster, syncMasterSources } from './space-master-doc.js';
-import { listInstances, getFocusedInstance, channelRates } from '../../core/manager-state.js';
+import { listInstances, getFocusedInstance, trackRates } from '../../core/manager-state.js';
 import { cycleLength, fixedCycleLength } from '../../audio/manager-mixer.js';
 import { refreshSpaceMaster } from '../../audio/space-master.js';
 import { registerVideoStates } from '../../ui/studio-video.js';
-import { getEmphasis, setEmphasis, getNodeScale, setNodeScale } from './space-emphasis.js';
+import { getEmphasis, setEmphasis, getNodeScale, setNodeScale, prepareEmphasis, releaseEmphasis, isEmphasisFrozen } from './space-emphasis.js';
 import { dispatch } from '../../core/state.js';
+import { createLiveView, LIVE_VIEW } from '../../ui/live-view.js';
 
 // View states the video export can set for its recording (put back when its dialog closes): source-name size,
 // waves, views (top only / top + front + side + 3-D). / 동영상 내보내기가 녹화용으로 바꿀 수 있는 보기 상태
@@ -84,9 +91,26 @@ registerVideoStates(SPACE_ID, () => {
     // 강조: 지금 소리 나는 음원만 밝게 (동영상 기본값 켬; 그 아래 음량에 따른 밝기)
     { id: 'hlSound', label: t('space.vid.hlSound'), help: t('space.vid.hlSoundTip'), type: 'toggle', videoDefault: true, get: () => getEmphasis().sound, set: (v) => { setEmphasis({ sound: v }); dispatch({ type: 'space/emphasis', scope: ['space', 'studio', 'canvas'] }); } },
     { id: 'hlGain', label: t('space.vid.hlGain'), help: t('space.vid.hlGainTip'), type: 'toggle', videoDefault: true, parent: 'hlSound', get: () => getEmphasis().gain, set: (v) => { setEmphasis({ gain: v }); dispatch({ type: 'space/emphasis', scope: ['space', 'studio', 'canvas'] }); } },
-    { id: 'nodeSize', label: t('space.vid.nodeSize'), help: t('space.vid.nodeSizeTip'), type: 'range', min: 0, max: 2, step: 0.05, videoDefault: 0.5, fmt: (v) => (v > 0 ? Number(v).toFixed(2) : t('space.nameSize.off')), get: () => getNodeScale(), set: (v) => { setNodeScale(v); dispatch({ type: 'space/emphasis', scope: ['space', 'studio', 'canvas'] }); } },
-    { id: 'layout', label: t('space.vid.layout'), type: 'select', relayout: true, options: [['top', t('space.layout.top')], ['quad', t('space.layout.quad')]], get: () => getSpaceParams().view3d?.layout || 'top', set: (v) => view((d) => { d.view3d.layout = v === 'quad' ? 'quad' : 'top'; }) },
+    { id: 'nodeSize', label: t('space.vid.nodeSize'), help: t('space.vid.nodeSizeTip'), type: 'range', min: 0, max: 2, step: 0.05, videoDefault: 0, fmt: (v) => (v > 0 ? Number(v).toFixed(2) : t('space.nameSize.off')), get: () => getNodeScale(), set: (v) => { setNodeScale(v); dispatch({ type: 'space/emphasis', scope: ['space', 'studio', 'canvas'] }); } },
+    { id: 'layout', label: t('space.vid.layout'), type: 'select', relayout: true, videoDefault: 'quad', options: [['top', t('space.layout.top')], ['quad', t('space.layout.quad')]], get: () => getSpaceParams().view3d?.layout || 'top', set: (v) => view((d) => { d.view3d.layout = v === 'quad' ? 'quad' : 'top'; }) },
   ];
+}, {
+  // First layout: 3-D perspective large on the left, top / front / side small on the right (top to bottom)
+  // 첫 배치: 왼쪽 큰 칸에 3-D 원근, 오른쪽에 작게 위·정면·측면 (위에서 아래로)
+  defaultTiles: (list) => {
+    const find = (name) => list.find((m) => m.canvas?.dataset.videoName === name)?.key;
+    const persp = find('space.vid.persp');
+    const right = ['space.vid.top', 'space.vid.front', 'space.vid.side'].map(find).filter(Boolean);
+    if (!persp || !right.length) return null;
+    return { preset: 'focus', keys: [persp, ...right] }; // Focus preset: the first one large on the left / 첫 번째를 왼쪽에 크게
+  },
+  // Emphasis envelopes once before the frames, frozen while they are drawn / 프레임 전에 강조 엔벨로프를 한 번 준비
+  prepare: async ({ onStatus, cancelled }) => {
+    if (!getEmphasis().sound) return;
+    const r = await prepareEmphasis(getSpaceParams(), { cancelled, onProgress: (i, n) => onStatus(t('space.vid.prepEmph', i, n)) });
+    onStatus(t('space.vid.prepEmphDone', r.total, r.cached, r.rendered));
+  },
+  release: () => releaseEmphasis(),
 });
 
 // Help entries for the Option(Alt) inspector (existing keys win). / 도움말 등록 (기존 키 우선)
@@ -99,20 +123,31 @@ const SECTION = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3 flex fle
  * Mount the Space workspace into `root`. / 스페이스 작업 공간 마운트
  * @returns {{ render: (scopes: Set<string>) => void, destroy: () => void, fit: () => void }}
  */
+/** View level of the Space controls by label key (ui/studio-controls.js `levels`); not listed = Basic. / 스페이스 컨트롤의 표시 단계 */
+const SPACE_LEVELS = Object.freeze({
+  'space.panMode': 2, 'space.profileEngine': 2, 'space.airDist': 2, 'space.c': 2, 'space.cScale': 2, 'space.curveFromPct': 2, 'space.curveToPct': 2, 'space.from': 2, 'space.to': 2, 'space.heading': 2, 'space.hz0': 2, 'space.hz1': 2, 'space.importOffset': 2, 'space.importTrim': 2, 'space.lSpeed': 2, 'space.lx': 2, 'space.ly': 2, 'space.lz': 2, 'space.masterWet': 2, 'space.refDist': 2, 'space.reverbLevel': 2, 'space.reverbRt60': 2, 'space.reverbSend': 2, 'space.trackLaps': 2, 'space.ccw': 2, 'space.lEditPath': 2, 'space.lMove': 2, 'space.masterBypass': 2, 'space.onListener': 2, 'space.reverse': 2,
+  'space.bakeRate': 3, 'space.hoaOrder': 3, 'space.hoaWeight': 3, 'space.core': 3, 'space.curveCx': 3, 'space.curveCy': 3, 'space.curveCz': 3, 'space.curveUnit': 3, 'space.gamma': 3, 'space.lpitch': 3, 'space.lroll': 3, 'space.nodeCurv': 3, 'space.reverbDamp': 3, 'space.reverbPre': 3, 'space.reverbSeed': 3, 'space.roomCx': 3, 'space.roomCy': 3, 'space.roomD': 3, 'space.roomFloor': 3, 'space.roomH': 3, 'space.roomHf': 3, 'space.roomW': 3, 'space.xfRx': 3, 'space.xfRy': 3, 'space.xfRz': 3, 'space.xfSize': 3, 'space.arrayEnergy': 3, 'space.hrirCcw': 3, 'space.masterComp': 3, 'space.xfKeep': 3, 'space.xfRev': 3,
+});
+
 export function mountSpaceWorkspace(root, hooks) {
   let syncers = [];
   let key = '';
   let canvases = null;
   let extraViews = null;
+  let viewEls = null; // { top, front, side, persp } canvases of the scene (Fit All measures them) / 장면 캔버스
   let timeline = null;
   let envs = []; // envelope windows of the current build / 현재 빌드의 엔벨로프 창
   const commit = () => endHistoryGesture();
   // Spline node selection + drags, shared by every view (space-scene3d.js) / 모든 뷰가 공유하는 노드 편집기
   const nodeEditor = createNodeEditor({ requestRender: hooks.requestRender });
+  // View drags / wheel of every Space monitor: monitors only while moving, one write at the end (ui/live-view.js)
+  // 모든 Space 모니터의 보기 끌기·휠: 움직이는 동안 모니터만, 끝에 한 번 기록
+  const liveView = createLiveView({ keys: ['view', 'view3d'], doc: getSpaceParams, commit: (fn) => editSpace(fn, { history: false }), redraw: () => hooks.requestRender([LIVE_VIEW]) });
   // A background render of an imported sound finished → refresh the status badges / 가져온 소리 렌더 완료 → 상태 갱신
   const offImport = onInstanceBuffer(() => hooks.requestRender(['space']));
   let ambixNorm = false; // UI only / UI 전용
   let hrirCcw = true; // file names count the azimuth counter-clockwise (UI only) / 파일 이름의 방위가 반시계 방향 (UI 전용)
+  let lockPick = 'yaw'; // listener view lock mode kept while the box is off (UI only) / 체크 해제 중 기억하는 고정 방식 (UI 전용)
   const offHrir = onHrirChange(() => hooks.requestRender(['space']));
   const offPre = onSpacePrerender(() => hooks.requestRender(['space']));
   restoreHrirSets();
@@ -138,7 +173,7 @@ export function mountSpaceWorkspace(root, hooks) {
     if (!set && !(fixed !== null && inst.loop)) return { inst, sec: null };
     let real = set ? Number(inst.length) : fixed - (Number(inst.start) || 0);
     if (fixed !== null) real = Math.min(real, fixed - (Number(inst.start) || 0));
-    const rate = Number(channelRates(inst)?.rate) || 1; // track seconds → document seconds / 트랙 초 → 문서 초
+    const rate = Number(trackRates(inst)?.rate) || 1; // track seconds → document seconds / 트랙 초 → 문서 초
     const sec = real * rate;
     return { inst, sec: Number.isFinite(sec) && sec > 0 ? sec : null };
   }
@@ -154,7 +189,7 @@ export function mountSpaceWorkspace(root, hooks) {
     return true;
   }
 
-  const { slider, toggle, select, labelled, segment: sharedSegment } = createStudioControls({ push: (fn) => syncers.push(fn), commit, keyOf: (label) => `space:${label}` });
+  const { slider, toggle, select, labelled, segment: sharedSegment } = createStudioControls({ levels: SPACE_LEVELS,  push: (fn) => syncers.push(fn), commit, keyOf: (label) => `space:${label}` });
   /** Delete the active source (✕ button, Delete / Backspace); the last one stays. / 활성 음원 삭제 */
   function deleteActiveSource() {
     editSpace((d) => {
@@ -360,7 +395,69 @@ export function mountSpaceWorkspace(root, hooks) {
       ro.az.textContent = `${sampleBake(b, 'az', T).toFixed(1)}°`;
       ro.g.textContent = `${(20 * Math.log10(Math.max(1e-6, sampleBake(b, 'gain', T)))).toFixed(1)} dB`;
     });
-    const zoom = (f) => () => setView((d) => { d.view.span = roundTo(clamp(d.view.span * f, 10, 3000), 2); });
+    viewEls = { top: scene, front, side, persp };
+    // − / + act on the checked views (quad layout; every view checked or the single top view = the shared span)
+    // − / + 는 체크한 뷰에 적용 (quad 배치; 모두 체크했거나 상단 뷰 하나뿐이면 공용 span)
+    // ◆ Key of the perspective view: drag turns the scene, ✓ Set writes the pose as Timeline ⟳ view-rotation nodes at the
+    // playhead (ui/view-rotation.js, same as the Chaos portrait). / 원근 뷰의 ◆ 키: 드래그로 장면 회전, ✓ 확정 = 재생 위치에 노드 기록
+    const keyBar = createViewKeyBar('space', {
+      sec: () => sceneTime(),
+      camera: () => view3dOf('space').camera(),
+      usable: () => (viewSettingsOf(viewKeyOf('space')).tour.on ? t('vk.tour') : ''),
+      redraw: () => hooks.requestRender(['space']),
+      liveRedraw: () => hooks.requestRender([LIVE_VIEW]), // pose drag: monitors only / 포즈 끌기: 모니터만
+      toast: (m) => hooks.showToast(m),
+    });
+    syncers.push(keyBar.sync);
+    const zoom = (f) => () => {
+      let ok = true;
+      setView((d) => { ok = zoomCheckedViews(d, f); });
+      if (!ok) hooks.showToast(t('space.viewCheckNone'));
+    };
+    // A view's checkbox, at its top-left corner / 뷰의 체크박스 (왼쪽 위 모서리)
+    const viewBox = (id, canvas) => {
+      const cb = el('input', { type: 'checkbox', class: 'absolute left-1.5 top-1.5 z-10 w-3.5 h-3.5 accent-sky-500 cursor-pointer', title: t('space.viewCheck'), dataset: { help: 'space.viewCheck', viewCheck: id } });
+      cb.checked = viewChecked(getSpaceParams(), id);
+      cb.addEventListener('change', () => setView((d) => { d.view3d.vsel = { ...(d.view3d.vsel || {}), [id]: cb.checked }; }));
+      cb.addEventListener('pointerdown', (e) => e.stopPropagation());
+      syncers.push(() => { const on = viewChecked(getSpaceParams(), id); if (cb.checked !== on) cb.checked = on; });
+      if (id !== 'persp') return el('div', { class: 'relative min-h-0 min-w-0' }, [canvas, cb]);
+      // 3-D view: X / Y / Z scroll sliders under it (ui/view-scroll.js) / 3D 뷰: 아래에 X / Y / Z 스크롤 슬라이더
+      const bar = createViewScrollBar({
+        studio: 'space', unit: 'm',
+        read: () => { const p = getSpaceParams(); return perspScrollState(p, listenerStateAt(p, sceneTime())); },
+        // live while held, one write on release (ui/live-view.js) / 잡고 있는 동안 라이브, 놓을 때 한 번 기록
+        set: (axis, v) => liveView.set((d) => setPerspScroll(d, listenerStateAt(d, sceneTime()), axis, v), { settle: true }),
+        done: () => liveView.end(),
+        turn: {
+          read: () => { const r = viewTurnOf(getSpaceParams().view3d.vr); return Object.fromEntries(['x', 'y', 'z'].map((a, i) => [a, { value: r[i], min: -VIEW_TURN, max: VIEW_TURN, step: 1, home: 0 }])); },
+          set: (axis, v) => liveView.set((d) => { const r = viewTurnOf(d.view3d.vr); r[{ x: 0, y: 1, z: 2 }[axis]] = Math.round(v); d.view3d.vr = r; }, { settle: true }),
+        },
+      });
+      syncers.push(bar.sync);
+      return el('div', { class: 'min-h-0 min-w-0 flex flex-col gap-1' }, [el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [keyBar.btn, keyBar.bar]), el('div', { class: 'relative flex-1 min-h-0' }, [canvas, cb]), bar]);
+    };
+    // 🔒 Listener view next to Fit All: the perspective view locked to the listener (view settings lock, per document —
+    // 'space' / 'space@master'), so the video export follows it too. / 전체 맞춤 옆 청취자 시점 고정 (문서별 설정, 렌더도 따름)
+    function listenerLockControl() {
+      const cur = () => viewSettingsOf(viewKeyOf('space')).lock;
+      const cb = el('input', { type: 'checkbox', class: 'w-3.5 h-3.5 accent-sky-500 cursor-pointer', dataset: { spaceLock: '1' } });
+      const pick = el('select', { class: 'px-1 py-0.5 rounded bg-slate-950 border border-slate-700 text-[11px] text-sky-200', title: t('space.lockViewTip'), dataset: { spaceLockMode: '1' } },
+        ['yaw', 'full'].map((m) => el('option', { value: m, text: t(`space.lockView.${m}`) })));
+      cb.addEventListener('change', () => setViewLock('space', { lock: cb.checked ? pick.value : 'off' }));
+      pick.addEventListener('change', () => { lockPick = pick.value; if (cb.checked) setViewLock('space', { lock: pick.value }); });
+      const sync = () => {
+        const lk = cur();
+        cb.checked = lk !== 'off';
+        if (lk !== 'off') lockPick = lk;
+        pick.value = lockPick;
+        pick.disabled = lk === 'off';
+        pick.classList.toggle('opacity-50', lk === 'off');
+      };
+      sync();
+      syncers.push(sync);
+      return el('label', { class: 'inline-flex items-center gap-1 ml-1 text-[11px] text-slate-300 cursor-pointer select-none', title: t('space.lockViewTip'), dataset: { help: 'space.lockView' } }, [cb, el('span', { text: t('space.lockView') }), pick]);
+    }
     const toolbar = el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
       seg('space.tool', [['move', 'space.toolMove'], ['draw', 'space.toolDraw'], ['node', 'space.toolNode']], () => getSpaceParams().tool, (v) => setView((d) => { d.tool = v; })),
       el('span', { class: 'text-[11px] text-slate-500 ml-1', text: t('space.fitLayout') }),
@@ -372,25 +469,28 @@ export function mountSpaceWorkspace(root, hooks) {
       el('span', { class: 'text-[11px] text-slate-500 ml-1', text: t('space.zoom') }),
       el('button', { class: BTN, text: '−', dataset: { help: 'space.zoom' }, on: { click: zoom(1.25) } }),
       el('button', { class: BTN, text: '+', dataset: { help: 'space.zoom' }, on: { click: zoom(0.8) } }),
-      el('button', { class: BTN, text: t('zoom.fit'), dataset: { help: 'space.fit' }, on: { click: () => fitView() } }),
+      el('button', { class: BTN, text: t('zoom.fit'), dataset: { help: 'space.fit' }, on: { click: () => fitChecked() } }),
+      listenerLockControl(),
       el('span', { class: 'ml-auto text-[11px] text-slate-500', text: t('space.sceneHint') }),
     ]);
     const roRow = el('div', { class: 'flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400', dataset: { help: 'space.readout' } }, [
       el('span', {}, ['t ', ro.t]), el('span', {}, ['f_obs/f_s ', ro.fobs]), el('span', {}, [ro.ratio]),
       el('span', {}, ['v_r ', ro.vr]), el('span', {}, ['r ', ro.r]), el('span', {}, ['θ ', ro.az]), el('span', {}, ['g ', ro.g]),
     ]);
-    canvases = createSpaceCanvases({ scene, obs, lanes }, { requestRender: hooks.requestRender, nodeEditor });
-    extraViews = quad ? createExtraViews({ front, side, persp }, { requestRender: hooks.requestRender, nodeEditor, sceneTime }) : null;
+    canvases = createSpaceCanvases({ scene, obs, lanes }, { requestRender: hooks.requestRender, nodeEditor, liveView });
+    extraViews = quad ? createExtraViews({ front, side, persp }, { requestRender: hooks.requestRender, nodeEditor, sceneTime, pose: keyBar, liveView }) : null;
     // Quad layout: Top | Perspective over Front | Side, all the same size (one column when narrow)
     // quad 배치: 상단 | 원근, 그 아래 정면 | 측면 — 모두 같은 크기 (좁으면 한 열)
     const sceneBlock = quad
-      ? el('div', { class: 'grid grid-cols-1 md:grid-cols-2 auto-rows-fr gap-2 h-[1232px] md:h-[608px] min-h-0' }, [scene, persp, front, side])
+      ? el('div', { class: 'grid grid-cols-1 md:grid-cols-2 auto-rows-fr gap-2 h-[1232px] md:h-[608px] min-h-0' }, [viewBox('top', scene), viewBox('persp', persp), viewBox('front', front), viewBox('side', side)])
       : el('div', { class: 'flex flex-col h-[420px] min-h-0' }, [scene]);
     return el('div', { class: 'lg:col-span-7 flex flex-col gap-3 min-w-0' }, [
       // The scene is always the studio's window. Without the mark, ui/rack-layout.js takes the rack with
       // the LARGEST canvas: in the quad layout the four views are smaller than the pitch canvas below,
       // so the views were moved to the end of the toolbox column. / 장면은 항상 윈도우 (quad에서 뷰가 툴박스 열 끝으로 밀리던 문제)
-      el('section', { class: SECTION, dataset: { window: '1', rack: 'space-scene' } }, [toolbar, roRow, sceneBlock]),
+      // fixedHeight: the views keep their default size — a saved monitor height went to the top view's cell alone
+      // in the quad layout (video export) / 뷰 크기는 기본값 고정 (저장 높이가 quad에서 상단 뷰 칸에만 들어가던 문제)
+      el('section', { class: SECTION, dataset: { window: '1', rack: 'space-scene', fixedHeight: '1' } }, [toolbar, roRow, sceneBlock]),
       buildTimelineSection(), // window column: scene · timeline · voice tracks / 윈도우 열: 장면 · 타임라인 · 보이스 트랙
       el('section', { class: SECTION, dataset: { window: '0' } }, [
         el('div', { class: 'flex items-center justify-between gap-2' }, [
@@ -424,6 +524,55 @@ export function mountSpaceWorkspace(root, hooks) {
       el('div', { class: 'flex flex-wrap items-center gap-2' }, [el('h3', { class: 'text-xs font-semibold text-sky-300', text: t('space.tlTitle'), dataset: { help: 'space.timeline' } }), el('span', { class: 'text-[11px] text-slate-500', text: t('space.tlHint') })]),
       el('div', { class: 'max-h-[200px] overflow-y-auto min-h-0 rounded-lg' }, [cv]),
     ]);
+  }
+
+  /**
+   * Fit All of the toolbar. Every view checked (or the single-view layout): the scene is framed as before
+   * (shared centre + span, own offsets cleared), then front / side / perspective get their own size.
+   * Otherwise each checked view is framed on its own — its own centre offset and size; the shared centre and
+   * span, and so the unchecked views, stay as they are.
+   * 툴바의 전체 맞춤. 모두 체크(또는 단일 뷰): 예전처럼 장면을 맞춘 뒤(공용 중심·폭) 정면·측면·원근을 각자 크기로.
+   * 일부만 체크: 체크한 뷰만 자체 중심·크기로 맞춤 — 공용 중심·폭과 체크 안 한 뷰는 그대로.
+   */
+  function fitChecked() {
+    const p0 = getSpaceParams();
+    const quad = p0.view3d.layout === 'quad';
+    const ids = quad ? VIEW_IDS.filter((id) => viewChecked(p0, id)) : ['top'];
+    if (!ids.length) { hooks.showToast(t('space.viewCheckNone')); return; }
+    const linked = viewsLinked(p0);
+    if (linked) {
+      fitView();
+      setView((d) => { for (const id of ['top', 'front', 'side']) setViewOffset(d, id, 0, 0); setPerspOffset(d, [0, 0, 0]); setViewZoom(d, 'top', 1); });
+      if (!quad) return;
+    }
+    const p = getSpaceParams();
+    const c = viewCentre(p);
+    const pts = [{ x: p.listener.x, y: p.listener.y, z: Number(p.listener.z) || 0 }];
+    for (const s of p.sources) for (const q of trajectoryPolyline(s, p)) pts.push({ x: q.x, y: q.y, z: Number(q.z) || 0 });
+    const out = {};
+    for (const id of ids) {
+      if (id === 'top' && linked) continue;
+      const cv = viewEls?.[id];
+      const w = Math.max(50, cv?.clientWidth || 300);
+      const h = Math.max(50, cv?.clientHeight || 300);
+      if (id === 'persp') {
+        // framed without its own axis scroll, which Fit All puts back / 자체 축 스크롤 없이 맞춤 (전체 맞춤이 되돌림)
+        const p0v = { ...p, view3d: { ...p.view3d, vo: { ...p.view3d.vo, persp: [0, 0, 0] } } };
+        const pl = perspListenerLock(p0v, listenerStateAt(p, sceneTime()));
+        const v = perspView(w, h, pl.c, p.view.span, p.view3d, perspRotation(p, sceneTime()), 1, pl.lock);
+        let m = 1e-6;
+        for (const q of pts) for (const g of [q, { x: q.x, y: q.y, z: 0 }]) { const s = v.project(g); m = Math.max(m, Math.abs(s.x - w / 2) / (w / 2), Math.abs(s.y - h / 2) / (h / 2)); }
+        out[id] = { z: 0.88 / m, po: true };
+        continue;
+      }
+      // orthographic: the box of every point in the view's plane, with a margin / 정사영: 평면에서 모든 점의 상자 + 여백
+      const [a, b] = id === 'top' ? ['x', 'y'] : VIEW_PLANES[id];
+      let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+      for (const q of pts) { a0 = Math.min(a0, q[a]); a1 = Math.max(a1, q[a]); b0 = Math.min(b0, q[b]); b1 = Math.max(b1, q[b]); }
+      const need = Math.max(10, Math.max(a1 - a0, (b1 - b0) * (w / h)) * 1.12, 20 * 1.12);
+      out[id] = { z: p.view.span / need, o: [0.5 * (a0 + a1) - c[a], 0.5 * (b0 + b1) - c[b]] };
+    }
+    setView((d) => { for (const [id, r] of Object.entries(out)) { setViewZoom(d, id, r.z); if (r.o) setViewOffset(d, id, r.o[0], r.o[1]); if (r.po) setPerspOffset(d, [0, 0, 0]); } });
   }
 
   /** Frame every trajectory and the listener; time axis = audible end. / 보기 맞춤 */
@@ -1154,7 +1303,8 @@ export function mountSpaceWorkspace(root, hooks) {
   function buildSoundRack(src) {
     if (src.input.kind === 'track') { // Space Master: the sound is a Manager track / 소리 = 매니저 트랙
       const info = readout('space.master');
-      syncers.push(() => { const s = getActiveSource(); if (!s || s.input.kind !== 'track') return; const st = importState(s); info.textContent = t('space.importInfo', st.name || s.name, st.length ? st.length.toFixed(2) : '—', t(`space.importStatus.${st.status}`)); });
+      // not during a video render: the read-out would look the track up (and maybe render it) every frame / 동영상 렌더 중에는 건너뜀
+      syncers.push(() => { const s = getActiveSource(); if (!s || s.input.kind !== 'track' || isEmphasisFrozen()) return; const st = importState(s); info.textContent = t('space.importInfo', st.name || s.name, st.length ? st.length.toFixed(2) : '—', t(`space.importStatus.${st.status}`)); });
       return el('section', { class: SECTION, dataset: { rack: 'space-sound' } }, [
         el('div', { class: 'flex items-center justify-between gap-2' }, [el('h3', { class: 'text-xs font-bold uppercase tracking-wider text-cyan-300', text: t('space.soundTitle'), dataset: { help: 'space.master' } }), el('span', { class: 'text-[11px] text-fuchsia-200', text: t('space.masterTrack') })]),
         info,
@@ -1177,7 +1327,7 @@ export function mountSpaceWorkspace(root, hooks) {
     const status = readout('space.sound');
     syncers.push(() => {
       const s = getActiveSource();
-      if (!s || s.input.kind !== 'import') return;
+      if (!s || s.input.kind !== 'import' || isEmphasisFrozen()) return;
       const st = importState(s);
       status.textContent = t('space.importInfo', st.name || '—', st.length ? st.length.toFixed(2) : '—', t(`space.importStatus.${st.status}`));
       status.className = `font-mono text-[11px] ${st.status === 'ready' || st.status === 'frozen' ? 'text-emerald-300' : st.status === 'rendering' ? 'text-amber-300' : 'text-rose-300'}`;
@@ -1513,9 +1663,13 @@ export function mountSpaceWorkspace(root, hooks) {
   }
 
   function buildProfileRack(src) {
-    const engines = PROFILE_ENGINES.map((e) => [e, getEngineLabel(e, { short: true })]);
-    const curveCtl = (field, help) => el('div', { class: 'flex items-center gap-1.5' }, [
-      labelled('space.profileEngine', select('space.profileEngine', engines, () => getActiveSource()?.[field].curve.engine || 'harmonic', (v) => editActive((s) => { s[field].curve = { engine: v, reverse: !!s[field].curve.reverse, inverse: false }; })), 'space.profileEngine'),
+    // function list, parameters, line picker and operators: the shared curve slot / 공용 곡선 슬롯
+    const curveCtl = (field, help) => el('div', { class: 'flex flex-col gap-1.5 min-w-0' }, [
+      createCurveSlot({
+        slot: 'space.profile', key: `space:profile:${field}`, help, commit, push: (fn) => syncers.push(fn),
+        get: () => getActiveSource()?.[field]?.curve || null,
+        edit: (fn, ck) => editActive((s) => { fn(s[field].curve); }, ck),
+      }),
       toggle('space.reverse', help, () => !!getActiveSource()?.[field].curve.reverse, () => { editActive((s) => { s[field].curve.reverse = !s[field].curve.reverse; }); commit(); }),
     ]);
     const trackOpt = trackContext() || src.speed.mode === 'track' ? [['track', 'space.mode.track']] : []; // entered from the Manager / 매니저에서 들어온 경우
@@ -1615,7 +1769,7 @@ export function mountSpaceWorkspace(root, hooks) {
       buildHeader(params),
       el('div', { class: 'grid grid-cols-1 lg:grid-cols-12 gap-3' }, [
         buildCanvasCol(),
-        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildMediumRack(), buildOutputRack(), buildRoomRack(), buildSoundRack(src), buildPathRack(src), ((r) => { xfRack = r; return r; })(buildPathXfRack(src)), buildProfileRack(src), buildLanesRack(src), buildEffectsRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getSpaceParams, edit: editSpace }))]),
+        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildMediumRack(), buildOutputRack(), buildRoomRack(), buildSoundRack(src), buildPathRack(src), ((r) => { xfRack = r; return r; })(buildPathXfRack(src)), buildProfileRack(src), buildLanesRack(src), buildEffectsRack(), ((r) => { syncers.push(r.sync); return r.root; })(createStudioTremoloRack({ get: getSpaceParams, edit: editSpace, studio: 'space' })), ((r) => { syncers.push(r.sync); return r.root; })(createLegatoRack({ get: getSpaceParams, edit: editSpace, studio: 'space' }))]),
       ]),
     );
   }
@@ -1638,6 +1792,7 @@ export function mountSpaceWorkspace(root, hooks) {
       linkSyncs = 0;
       if (trackSyncs < 3 && syncTrackSpeed()) { trackSyncs++; hooks.requestRender(['space']); return; }
       trackSyncs = 0;
+      liveView.reapply(getSpaceParams()); // a full render during a view drag keeps the dragged view / 보기 끌기 중 전체 렌더도 끌던 보기 유지
       refreshSpaceMaster();
       const k = structureKey();
       if (k !== key) { key = k; build(); }
@@ -1647,11 +1802,18 @@ export function mountSpaceWorkspace(root, hooks) {
       timeline?.render();
       refreshSpaceAudio();
     },
+    /** A live view frame (ui/live-view.js): the scene monitors only. / 라이브 보기 프레임: 장면 모니터만 */
+    renderLive() {
+      liveView.reapply(getSpaceParams());
+      canvases?.renderScene();
+      extraViews?.render();
+    },
     fit: fitView,
     // Delete / Backspace (ui/studio-host.js): selected spline nodes first, otherwise the source
     // 선택된 스플라인 노드가 있으면 노드를, 없으면 음원을 삭제
     deleteSelection: () => { if (!nodeEditor.deleteSelection()) deleteActiveSource(); },
     destroy() {
+      liveView.end(); // a wheel step still waiting is written, not lost / 대기 중인 휠 단계 기록
       canvases?.destroy();
       canvases = null;
       extraViews?.destroy();

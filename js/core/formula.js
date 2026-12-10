@@ -10,6 +10,9 @@
  * Grammar: + − × ÷ % ^ (or **), unary ±, implicit multiplication (2pi t, 3(t+1)), f(args).
  * Variables: `t` (normalized time 0…1, alias `x`) and user variables a, b, c, … (single letters,
  * excluding t, x and e). / 변수: t(=x)와 사용자 변수 a, b, c … (t·x·e 제외 한 글자)
+ * Other coordinate sets (Field: x, y · Chaos: x, y, z, t) pass `coords` to compileFormula; the
+ * user variables of an expression are found by detectFormulaVars and kept in step by
+ * syncFormulaVars (each detected letter gets a slider). / 좌표 집합은 coords로; 변수는 자동 인식
  *
  * Imports: none. No DOM.
  */
@@ -210,29 +213,47 @@ function parse(tokens, slots) {
 }
 
 const cache = new Map();
-const CACHE_MAX = 64;
+const CACHE_MAX = 256;
+
+/** Coordinates of a curve formula: t and its alias x share slot 0. / 곡선 수식의 좌표 */
+export const CURVE_COORDS = Object.freeze({ t: 0, x: 0 });
+
+/** Coordinate map from a list of names (each its own slot, in order) or a ready { name: slot } map. */
+function coordMap(coords) {
+  if (Array.isArray(coords)) return Object.fromEntries(coords.map((n, i) => [n, i]));
+  return coords && typeof coords === 'object' ? coords : CURVE_COORDS;
+}
+
+/** A letter that can be a user variable under these coordinates. / 이 좌표에서 변수가 될 수 있는 글자 */
+export function isFormulaVarName(name, coords = CURVE_COORDS) {
+  const c = coordMap(coords);
+  return typeof name === 'string' && /^[a-z]$/.test(name) && !own(c, name) && name !== 'e';
+}
 
 /**
- * Compile an expression of t (and user variables) into fn(scope) where
- * scope = [t, var0, var1, …] in the order of `varNames`.
- * t(와 사용자 변수)의 수식을 fn(scope)로 컴파일. scope = [t, 변수0, 변수1, …].
+ * Compile an expression of the coordinates (and user variables) into fn(scope) where
+ * scope = [coord slots…, var0, var1, …] — for a curve [t, var0, var1, …] in the order of `varNames`.
+ * 좌표(와 사용자 변수)의 수식을 fn(scope)로 컴파일. 곡선은 scope = [t, 변수0, 변수1, …].
  * @param {string} expr e.g. 'a*sin(pi*t/2) + (1-a)*t^b'
  * @param {string[]} [varNames] e.g. ['a', 'b']
+ * @param {string[]|Record<string, number>} [coords] e.g. ['x', 'y'] (default: t = x = slot 0)
  * @returns {{ ok: true, fn: (scope: ArrayLike<number>) => number, error: null } |
  *           { ok: false, fn: null, error: FormulaError }}
  */
-export function compileFormula(expr, varNames = []) {
+export function compileFormula(expr, varNames = [], coords = CURVE_COORDS) {
   const src = String(expr ?? '').trim();
-  const names = varNames.filter((n) => typeof n === 'string' && /^[a-z]$/.test(n) && n !== 't' && n !== 'x' && n !== 'e');
-  const key = `${names.join(',')}|${src}`;
+  const cm = coordMap(coords);
+  const names = varNames.filter((n) => isFormulaVarName(n, cm));
+  const key = `${Object.entries(cm).map(([n, i]) => `${n}${i}`).join('')}|${names.join(',')}|${src}`;
   const hit = cache.get(key);
   if (hit) return hit;
   let result;
   try {
     if (!src) throw new FormulaError('empty');
     if (src.length > MAX_EXPR_LENGTH) throw new FormulaError('syntax', MAX_EXPR_LENGTH);
-    const slots = { t: 0, x: 0 };
-    names.forEach((n, i) => { slots[n] = i + 1; });
+    const slots = { ...cm };
+    const base = Math.max(-1, ...Object.values(cm)) + 1;
+    names.forEach((n, i) => { slots[n] = base + i; });
     result = { ok: true, fn: parse(tokenize(src), slots), error: null };
   } catch (err) {
     if (!(err instanceof FormulaError)) throw err;
@@ -242,3 +263,64 @@ export function compileFormula(expr, varNames = []) {
   cache.set(key, result);
   return result;
 }
+
+/**
+ * The user variables an expression uses, in order of first appearance: every single letter that is not a
+ * coordinate, a constant or a function name; a longer word of letters that is no function or constant is read
+ * as a product of letters ("ab" = a·b), as the compiler does. Words with digits or "_" are left to the compiler
+ * (it reports them as unknown). Works on half-typed text too.
+ * 수식이 쓰는 사용자 변수 (처음 나온 순서): 좌표·상수·함수가 아닌 한 글자. 함수·상수가 아닌 여러 글자는 글자의 곱.
+ * @param {string|string[]} exprs one expression or several sharing one variable list
+ * @param {string[]|Record<string, number>} [coords]
+ * @returns {string[]}
+ */
+const NAMES = Object.freeze([...Object.keys(FORMULA_FUNCTIONS), ...Object.keys(FORMULA_CONSTANTS)]);
+/** A word that could still grow into a function / constant name (s → sin). / 함수 이름이 될 수 있는 앞부분 */
+const namePrefix = (w) => NAMES.some((n) => n.length > w.length && n.startsWith(w));
+
+export function detectFormulaVars(exprs, coords = CURVE_COORDS, { typing = false } = {}) {
+  const cm = coordMap(coords);
+  const out = [];
+  const add = (c) => { if (isFormulaVarName(c, cm) && !out.includes(c)) out.push(c); };
+  for (const expr of Array.isArray(exprs) ? exprs : [exprs]) {
+    const src = String(expr ?? '');
+    const re = /[A-Za-z_][A-Za-z0-9_]*/g;
+    let m;
+    while ((m = re.exec(src))) {
+      const w = m[0].toLowerCase();
+      if (own(FORMULA_FUNCTIONS, w) || own(FORMULA_CONSTANTS, w) || own(cm, w)) continue;
+      // typing: the word at the very end may be the start of "sin", "pow" … — it waits for the next character
+      // 입력 중: 끝에 있는 단어가 함수 이름의 앞부분이면 다음 글자를 기다림
+      if (typing && m.index + m[0].length === src.trimEnd().length && namePrefix(w)) continue;
+      if (!/^[a-z]+$/.test(w)) continue;
+      for (const c of w) add(c);
+    }
+  }
+  return out.slice(0, MAX_FORMULA_VARS);
+}
+
+/**
+ * Keep a variable list in step with its expressions: a newly typed letter gets a variable with `defaults`
+ * (its slider appears), the ones already there keep their value and range. `prune` (on commit) drops the
+ * variables the expressions no longer use — while typing they stay, so a letter deleted and typed again keeps
+ * its value. Returns a new array; the order is that of the list, new letters at the end.
+ * 변수 목록을 수식과 맞춤: 새 글자 → 기본값으로 변수 추가(슬라이더), 기존 변수는 값·범위 유지. prune(확정 시)은 안 쓰는 변수 제거.
+ */
+export function syncFormulaVars(vars, exprs, { coords = CURVE_COORDS, prune = false, typing = false, defaults = { value: 1, min: -2, max: 2 } } = {}) {
+  const used = detectFormulaVars(exprs, coords, { typing });
+  const def = (name) => (typeof defaults === 'function' ? defaults(name) : defaults);
+  // while typing, an unused variable still at its defaults goes at once (a passing letter: s, si … of "sin")
+  // 입력 중: 기본값 그대로인 안 쓰는 변수는 바로 제거 (지나가는 글자)
+  const untouched = (v) => { const d = def(v.name); return v.value === d.value && v.min === d.min && v.max === d.max; };
+  const list = (Array.isArray(vars) ? vars : []).filter((v) => v && isFormulaVarName(v.name, coords));
+  const kept = prune ? list.filter((v) => used.includes(v.name)) : typing ? list.filter((v) => used.includes(v.name) || !untouched(v)) : list;
+  const have = new Set(kept.map((v) => v.name));
+  const fresh = used.filter((n) => !have.has(n)).map((name) => {
+    const d = def(name);
+    return { name, value: d.value, min: d.min, max: d.max };
+  });
+  return [...kept, ...fresh].slice(0, MAX_FORMULA_VARS);
+}
+
+/** Same names in the same order. / 같은 이름·순서 */
+export const sameFormulaVarNames = (a, b) => (a || []).map((v) => v.name).join(',') === (b || []).map((v) => v.name).join(',');

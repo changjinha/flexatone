@@ -31,6 +31,7 @@ import { clamp, roundTo, deepClone, createSeededRandom, uid, createMonotoneInter
 import { midiToFreq } from '../../core/units.js';
 import { createDefaultCurveParams } from '../../core/state.js';
 import { evaluateCurveObjectY } from '../../modules/curve-engine.js';
+import { slotEngineIds } from '../../modules/engine-traits.js';
 import { normalizeTremolo } from '../../core/tremolo-config.js';
 import { normalizeVoiceMod } from '../../core/voice-mod.js';
 import { buildSpline, normalizeSplineNodes, nodesFromPoints } from '../../modules/spline3d.js';
@@ -64,7 +65,7 @@ export function rankineSpeed(r, gamma, core) {
   return rr <= a ? (g * rr) / (a * a) : g / rr;
 }
 /** Curve engines offered for speed / pitch profiles (default params). / 프로파일용 곡선 엔진 */
-export const PROFILE_ENGINES = Object.freeze(['harmonic', 'expo', 'bezier', 'damped', 'bounce', 'plateau', 'chirp', 'trig']);
+export const PROFILE_ENGINES = Object.freeze(slotEngineIds('space.profile')); // the shared list of the slot (modules/engine-traits.js) / 슬롯 공용 목록
 export const SPACE_PRESETS = Object.freeze(['passby', 'orbit', 'spiral', 'sirens', 'swarm', 'vortex', 'comet', 'helix', 'flythrough', 'chase', 'openfield', 'hall']);
 export const PAN_MODES = Object.freeze(['equalPower', 'hrtf', 'binaural', 'array']); // 'array' = HOA decoded to a loudspeaker array (modules/speaker-arrays.js) / 스피커 배열 디코드
 /** Modes that pan through the HOA decoder. / HOA 디코더를 거치는 모드 */
@@ -483,6 +484,17 @@ export function normalizeSpaceDoc(raw) {
   d.view3d.rings = d.view3d.rings !== false; // wavefront rings shown (view only, default on) / 파면 링 표시 (뷰 전용, 기본 켬)
   d.view3d.nameSize = clamp(num(d.view3d.nameSize, 0.5), 0, 1); // source-name label size: 0 = hidden, 0.5 = 11 px (default), 1 = 22 px (view only) / 음원 이름 크기: 0 끔, 0.5 기본, 1 최대
   for (const [k, lo, hi, def] of [['az', -3600, 3600, 35], ['el', -89, 89, 28], ['dist', 0.4, 8, 1]]) d.view3d[k] = clamp(num(d.view3d[k], def), lo, hi);
+  // per-view size and checkbox (view only): vz = scale of that view, vsel = the toolbar's − / + / Fit All act on it
+  // 뷰별 크기·체크박스 (뷰 전용)
+  const vz0 = d.view3d.vz && typeof d.view3d.vz === 'object' ? d.view3d.vz : {};
+  const vs0 = d.view3d.vsel && typeof d.view3d.vsel === 'object' ? d.view3d.vsel : {};
+  d.view3d.vz = Object.fromEntries(['top', 'front', 'side', 'persp'].map((k) => [k, clamp(num(vz0[k], 1) || 1, 0.05, 40)]));
+  d.view3d.vsel = Object.fromEntries(['top', 'front', 'side', 'persp'].map((k) => [k, vs0[k] !== false]));
+  // per-view centre offset [da, db] in metres along the view's two axes (view only) / 뷰별 중심 오프셋
+  const vo0 = d.view3d.vo && typeof d.view3d.vo === 'object' ? d.view3d.vo : {};
+  d.view3d.vo = Object.fromEntries(['top', 'front', 'side'].map((k) => [k, [num(vo0[k]?.[0], 0), num(vo0[k]?.[1], 0)]]));
+  d.view3d.vo.persp = [0, 1, 2].map((i) => num(vo0.persp?.[i], 0));
+  d.view3d.vr = [0, 1, 2].map((i) => clamp(num(d.view3d.vr?.[i], 0), -180, 180)); // perspective view: static turn about X / Y / Z in degrees (axis sliders) / 원근 뷰: 축별 고정 회전(도) // perspective view: [dx, dy, dz] (axis scroll) / 원근 뷰: 축 스크롤
   const list = Array.isArray(src.sources) && src.sources.length ? src.sources : createDefaultSpaceParams().sources;
   d.sources = list.slice(0, 64).map((s, i) => {
     const n = createSource(i, { ...s, id: typeof s?.id === 'string' && s.id ? s.id : `s${i + 1}` });

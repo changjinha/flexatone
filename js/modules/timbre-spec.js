@@ -32,6 +32,29 @@ export const DEFAULT_TIMBRE_FUNC = Object.freeze({ source: 'formula', expr: 'sin
 /** Harmonics the studios have always used for their PeriodicWave (Glissando uses 64). */
 export const STUDIO_TIMBRE_HARMONICS = 32;
 
+/**
+ * Mix presets: one click sets the five weights (and the Mix mode). Pure waves first, then a few blends.
+ * `default` = the mix a new voice starts with. Shared by the Glissando panel and ui/timbre-editor.js.
+ * 믹스 프리셋: 한 번에 다섯 가중치(와 믹스 모드)를 정함. 순수 파형 먼저, 그다음 몇 가지 혼합.
+ */
+export const TIMBRE_PRESETS = Object.freeze([
+  { id: 'sine', mix: { sine: 1, tri: 0, saw: 0, sqr: 0, rich: 0 } },
+  { id: 'tri', mix: { sine: 0, tri: 1, saw: 0, sqr: 0, rich: 0 } },
+  { id: 'saw', mix: { sine: 0, tri: 0, saw: 1, sqr: 0, rich: 0 } },
+  { id: 'sqr', mix: { sine: 0, tri: 0, saw: 0, sqr: 1, rich: 0 } },
+  { id: 'rich', mix: { sine: 0, tri: 0, saw: 0, sqr: 0, rich: 1 } },
+  { id: 'default', mix: { sine: 0.75, tri: 0.25, saw: 0.12, sqr: 0.05, rich: 0.2 } },
+  { id: 'soft', mix: { sine: 0.8, tri: 0.45, saw: 0, sqr: 0, rich: 0 } },
+  { id: 'hollow', mix: { sine: 0.5, tri: 0, saw: 0, sqr: 0.6, rich: 0 } },
+  { id: 'bright', mix: { sine: 0.3, tri: 0, saw: 0.7, sqr: 0, rich: 0.5 } },
+].map((p) => Object.freeze({ ...p, mix: Object.freeze(p.mix) })));
+
+/** Id of the preset the weights match now, or ''. / 지금 가중치와 같은 프리셋 id */
+export function matchTimbrePreset(weights) {
+  const hit = TIMBRE_PRESETS.find((p) => TIMBRE_WAVES.every((w) => Math.abs((Number(weights?.[w]) || 0) - p.mix[w]) < 0.005));
+  return hit ? hit.id : '';
+}
+
 export const timbreSpecMode = (spec) => (spec && (spec.mode === 'func' || spec.mode === 'sample' || spec.mode === 'pulse') ? spec.mode : 'mix');
 
 /** The pulse block of a spec with defaults filled in. / 기본값을 채운 펄스 블록 */
@@ -170,4 +193,15 @@ registerSelfCheck('Timbre spec: Pulse mode (D-2) = the Risset pulse kernel spect
   a.ok(pv.mode === 'pulse' && pv.wave.length === 128 && Math.max(...pv.wave.map(Math.abs)) > 0.99, 'preview cycle');
   const s0 = timbreSpecCoefficients({ ...base, mode: 'pulse', pulse: { morph: 0 } });
   a.near(s0.imag[1], 1, 1e-7, 'morph 0 = sine');
+}, { group: 'timbre' });
+
+registerSelfCheck('Timbre presets: pure waves are one wave each, all match themselves, default = a new voice', (a) => {
+  a.equal(new Set(TIMBRE_PRESETS.map((p) => p.id)).size, TIMBRE_PRESETS.length, 'unique ids');
+  for (const w of TIMBRE_WAVES) {
+    const p = TIMBRE_PRESETS.find((x) => x.id === w);
+    a.ok(p && TIMBRE_WAVES.every((k) => p.mix[k] === (k === w ? 1 : 0)), `${w}: pure`);
+  }
+  for (const p of TIMBRE_PRESETS) a.equal(matchTimbrePreset(p.mix), p.id, `${p.id} matches itself`);
+  a.equal(matchTimbrePreset({ sine: 0.75, tri: 0.25, saw: 0.12, sqr: 0.05, rich: 0.2 }), 'default', 'default mix');
+  a.equal(matchTimbrePreset({ sine: 0.3, tri: 0.3 }), '', 'no match → empty');
 }, { group: 'timbre' });

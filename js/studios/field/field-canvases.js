@@ -18,24 +18,32 @@
  * Monitor: Speed → Gain (green) and Curvature → Bright (rose, dashed) over the baked s-axis.
  */
 
+import { drawPitchGridMarks } from '../../ui/pitch-ruler.js';
+import { gridOn } from '../../ui/monitor-grid.js';
 import { trimClip, splitByClip } from '../../core/line-clip.js';
 import { drawUnplayed } from '../../ui/line-link.js';
 import { lookupBakedSampleExt } from './vector-field-engine.js';
 import { clamp } from '../../core/math-utils.js';
+import { sanitizeEdo } from '../../modules/pitch-grid.js';
 import { midiToFreq, freqToMidi, midiToNoteName } from '../../core/units.js';
 import { t } from '../../core/i18n.js';
 import { appState, endHistoryGesture } from '../../core/state.js';
-import { VectorFieldPluginEngine, evalGuidingCurve, lookupBakedSample, hasRetrograde, particleFrame } from './vector-field-engine.js';
+import { VectorFieldPluginEngine, evalGuidingCurve, lookupBakedSample, hasRetrograde, particleFrame, logSpan } from './vector-field-engine.js';
 import { T_REF, P_REF, layerSdf } from './field-layers.js';
 import { regionSdf, REGION_TARGETS } from './field-regions.js';
+import { nodeAt, nodeHasEnv, normalizeNodeLane, writeLanePoint, fieldEnvSpan, freezeFieldAt } from './field-node-env.js';
+import { isWide } from '../../core/wide-range.js';
 import { getFieldParams, editField, getActiveParticle, isParticleAudible, getBakedMap, particleWindow, splitParticle } from '../field-studio.js';
+import { registerLegatoMonitor } from '../../ui/legato-overlay.js'; // Legato points on the main monitor / 메인 모니터 레가토 점
 import { drawCueLine, drawPlayheadLine } from '../../ui/transport-lines.js';
-import { wheelNavigate } from '../../ui/view-nav.js';
+import { playheadDots } from '../../ui/playhead-dots.js';
+import { wheelNavigate, scheduleFollow, followView } from '../../ui/view-nav.js';
 import { attachLocate, cueOrAudition } from '../../ui/locate-tool.js';
 import { sizeCanvas } from '../../ui/canvas-size.js';
+import { monitorBg, monitorPlot } from '../../ui/monitor-bg.js';
 
 const PAD = { left: 52, right: 16, top: 16, bottom: 24 };
-const NODE_COLORS = { attractor: '#10b981', repeller: '#f43f5e', vortex: '#a855f7' };
+const NODE_COLORS = { attractor: '#10b981', repeller: '#f43f5e', vortex: '#a855f7', dipole: '#f59e0b', magnet: '#38bdf8', lens: '#2dd4bf' };
 const LAYER_COLOR = '#a78bfa';
 const BLACK = new Set([1, 3, 6, 8, 10]);
 
@@ -62,7 +70,7 @@ export function fieldMetrics(canvas, view) {
     if (view.viewMode === 'norm') return { tn, yn: clamp((1 - (py - PAD.top) / m.plotH) * 1.5 - 0.25, -0.4, 1.4) };
     const f0 = midiToFreq(v.f0Midi);
     const f1 = midiToFreq(v.f1Midi);
-    const yn = Math.log(midiToFreq(m.yToMidi(py)) / f0) / Math.max(1e-4, Math.log(f1 / f0));
+    const yn = Math.log(midiToFreq(m.yToMidi(py)) / f0) / logSpan(f0, f1);
     return { tn, yn: clamp(yn, -0.4, 1.4) };
   };
   /** Like screenToNorm but without the edge clamps (regions may sit anywhere). / 클램프 없는 변환 */
@@ -71,7 +79,7 @@ export function fieldMetrics(canvas, view) {
     if (view.viewMode === 'norm') return { tn, yn: (1 - (py - PAD.top) / m.plotH) * 1.5 - 0.25 };
     const f0 = midiToFreq(v.f0Midi);
     const f1 = midiToFreq(v.f1Midi);
-    return { tn, yn: Math.log(midiToFreq(m.yToMidi(py)) / f0) / Math.max(1e-4, Math.log(f1 / f0)) };
+    return { tn, yn: Math.log(midiToFreq(m.yToMidi(py)) / f0) / logSpan(f0, f1) };
   };
   /** Absolute (sec, MIDI) ↔ screen. Norm view measures pitch in the active particle's y. / 절대 좌표 ↔ 화면 */
   m.absToScreen = (v, sec, midi) => {
@@ -97,20 +105,27 @@ export function fieldMetrics(canvas, view) {
 function drawGrid(ctx, m, params) {
   const view = params.view;
   if (view.viewMode === 'piano') {
+    const gKeys = gridOn(ctx, 'keys'); // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
+    const gOct = gridOn(ctx, 'octave');
+    const gSemi = gridOn(ctx, 'semi');
     for (let midi = Math.floor(view.midiMin); midi <= Math.ceil(view.midiMax); midi++) {
       const pc = ((midi % 12) + 12) % 12;
       const yTop = m.midiToY(midi + 0.5);
       const yBot = m.midiToY(midi - 0.5);
-      ctx.fillStyle = BLACK.has(pc) ? 'rgba(15, 23, 42, 0.85)' : 'rgba(30, 41, 59, 0.32)';
-      ctx.fillRect(PAD.left, yTop, m.plotW, Math.max(1, yBot - yTop));
+      if (gKeys) {
+        ctx.fillStyle = BLACK.has(pc) ? 'rgba(18, 21, 27, 0.85)' : 'rgba(30, 35, 43, 0.32)';
+        ctx.fillRect(PAD.left, yTop, m.plotW, Math.max(1, yBot - yTop));
+      }
       const g = params.wellGrid;
       const isWell = view.showWells && g !== 'none' && (g === '12tet' || g === '24tet' || (g === 'pentatonic' && [0, 2, 4, 7, 9].includes(pc)));
-      ctx.strokeStyle = isWell ? 'rgba(245, 158, 11, 0.24)' : pc === 0 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(51, 65, 85, 0.3)';
+      ctx.strokeStyle = isWell ? 'rgba(245, 158, 11, 0.24)' : pc === 0 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(47, 54, 65, 0.3)';
       ctx.lineWidth = pc === 0 ? 1.1 : 0.7;
-      ctx.beginPath();
-      ctx.moveTo(PAD.left, m.midiToY(midi));
-      ctx.lineTo(PAD.left + m.plotW, m.midiToY(midi));
-      ctx.stroke();
+      if (isWell || (pc === 0 ? gOct : gSemi)) { // wells stay with Show wells / 우물은 우물 보기 설정을 따름
+        ctx.beginPath();
+        ctx.moveTo(PAD.left, m.midiToY(midi));
+        ctx.lineTo(PAD.left + m.plotW, m.midiToY(midi));
+        ctx.stroke();
+      }
       if (view.showWells && g === '24tet') {
         ctx.strokeStyle = 'rgba(245, 158, 11, 0.12)';
         ctx.beginPath();
@@ -119,7 +134,19 @@ function drawGrid(ctx, m, params) {
         ctx.stroke();
       }
     }
-  } else {
+    if (view.showWells && params.wellGrid === 'edo') { // N-TET wells: every 12 / N semitones / N평균율 우물
+      const step = 12 / sanitizeEdo(params.wellEdo, 24);
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.2)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      for (let k = Math.ceil(view.midiMin / step); k * step <= view.midiMax; k++) {
+        const y = m.midiToY(k * step);
+        ctx.moveTo(PAD.left, y);
+        ctx.lineTo(PAD.left + m.plotW, y);
+      }
+      ctx.stroke();
+    }
+  } else if (gridOn(ctx, 'value')) {
     for (const ref of [0, 0.5, 1.0]) {
       const py = PAD.top + (1 - (ref + 0.25) / 1.5) * m.plotH;
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
@@ -143,6 +170,7 @@ function drawGrid(ctx, m, params) {
       ctx.stroke();
     }
   }
+  if (view.viewMode === 'piano') drawPitchGridMarks(ctx, { x0: PAD.left, x1: PAD.left + m.plotW, midiMin: view.midiMin, midiMax: view.midiMax, midiToY: m.midiToY, studio: 'field' }); // the track's pitch grid (ui/pitch-ruler.js) / 트랙의 음고 격자
 }
 
 /**
@@ -275,7 +303,7 @@ function drawLayers(ctx, m, params, v) {
     ctx.fillText(tag, Math.min(hd.lo.px, hd.hi.px) + 4, Math.min(hd.lo.py, hd.hi.py) + 11);
     if (on) {
       for (const h of [hd.lo, hd.hi]) {
-        ctx.fillStyle = '#0f172a';
+        ctx.fillStyle = monitorPlot();
         ctx.strokeStyle = LAYER_COLOR;
         ctx.lineWidth = 1.6;
         ctx.fillRect(h.px - 5, h.py - 5, 10, 10);
@@ -351,7 +379,7 @@ function drawRegions(ctx, m, params, v, activeId) {
     ctx.fillText(tags.join(' ') || t('field.region'), c.px, c.py - 6);
     if (on) {
       const hd = regionHandle(m, v, r);
-      ctx.fillStyle = '#0f172a';
+      ctx.fillStyle = monitorPlot();
       ctx.strokeStyle = REGION_COLOR;
       ctx.lineWidth = 1.6;
       ctx.fillRect(hd.px - 5, hd.py - 5, 10, 10);
@@ -381,14 +409,34 @@ function particleScreenLines(pv, pts, m) {
   if (u0 < 0) for (let k = 0; k < 24; k++) P.push(at(u0 + (-u0 * k) / 24));
   for (let i = 0; i < n; i++) { const q = m.normToScreen(pv, pts[i].t, pts[i].y); P.push({ x: q.px, y: q.py, u: n > 1 ? i / (n - 1) : 0 }); }
   if (u1 > 1) for (let k = 1; k <= 24; k++) P.push(at(1 + ((u1 - 1) * k) / 24));
-  if (!c) return { played: P.length > 1 ? [P] : [], ghost: [], start: P[0] || null, end: P[P.length - 1] || null };
-  const { played, ghost } = splitByClip(P, c);
+  // Octave Wrap: the jump from one edge to the other is not part of the path — break the line there
+  // 옥타브 랩: 한쪽 끝에서 반대쪽으로 넘어가는 순간은 궤적이 아님 — 선을 끊음
+  const wrapBreak = (lines) => {
+    if (pv.boundaryMode !== 'wrap') return lines;
+    const out = [];
+    // a wrap jumps one whole pitch span (y 0 ↔ 1): break at more than half of it on screen / 랩 = 음역 전체 점프: 화면에서 그 절반 넘게 뛰면 끊음
+    const lim = 0.5 * Math.abs(m.normToScreen(pv, 0, 1).py - m.normToScreen(pv, 0, 0).py);
+    for (const line of lines) {
+      let cur = [];
+      for (const q of line) {
+        if (cur.length && Math.abs(q.y - cur[cur.length - 1].y) > lim) { if (cur.length > 1) out.push(cur); cur = []; }
+        cur.push(q);
+      }
+      if (cur.length > 1) out.push(cur);
+    }
+    return out;
+  };
+  if (!c) return { played: P.length > 1 ? wrapBreak([P]) : [], ghost: [], start: P[0] || null, end: P[P.length - 1] || null };
+  const split = splitByClip(P, c);
+  const played = wrapBreak(split.played);
+  const ghost = wrapBreak(split.ghost);
   const first = played[0]?.[0] || null;
   const lastLine = played[played.length - 1];
   return { played, ghost, start: first, end: lastLine ? lastLine[lastLine.length - 1] : null };
 }
 
 export function createFieldCanvases(els, { requestRender }) {
+  registerLegatoMonitor('field', () => { const v = getFieldParams().view; if (v.viewMode === 'norm') return null; const m = fieldMetrics(els.main, v); return { canvas: els.main, timeToX: m.timeToX, midiToY: m.midiToY }; });
   const mainCtx = els.main.getContext('2d');
   const monCtx = els.monitor.getContext('2d');
   let drag = null; // { type: 'node' | 'region-move' | 'region-size', id, ... } | { type: 'pan', x, y, view }
@@ -464,7 +512,7 @@ export function createFieldCanvases(els, { requestRender }) {
     const v = getActiveParticle(params);
     const baked = getBakedMap(params);
     ctx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, m.w, m.h);
     ctx.save();
     ctx.beginPath();
@@ -473,7 +521,11 @@ export function createFieldCanvases(els, { requestRender }) {
     drawGrid(ctx, m, params);
     // Vector field OFF → no arrows / regions / nodes: only the pure glissando shape / 벡터장 OFF → 순수 글리산도만
     const fieldOn = params.fieldEnabled !== false;
-    if (fieldOn && view.showArrows && v) drawQuiver(ctx, m, params, v);
+    // Live view (playing): the arrows show the field of this moment — every envelope at its value now, nodes where
+    // they are now — and the paths grow up to the playhead. / 지금 보기 (재생 중): 화살표 = 이 순간의 장, 궤적은 플레이헤드까지 자람
+    const trn = appState.transport;
+    const live = view.liveNow !== false && trn.playing && trn.playheadSec >= 0 ? trn.playheadSec : null;
+    if (fieldOn && view.showArrows && v) drawQuiver(ctx, m, live === null ? params : freezeFieldAt(params, live), v);
     if (fieldOn && view.showLayers !== false && v) drawLayers(ctx, m, params, v);
     if (fieldOn && view.showRegions !== false && v) drawRegions(ctx, m, params, v, params.activeRegionId);
 
@@ -494,21 +546,48 @@ export function createFieldCanvases(els, { requestRender }) {
     }
 
     let retro = false;
+    const heard = []; // played polylines of audible particles, for the playhead dots / 플레이헤드 점용
     for (const pv of params.voices) {
       const pts = baked.get(pv.id) || [];
       if (!pts.length) continue;
       const isAct = v && pv.id === v.id;
       const L = particleScreenLines(pv, pts, m);
       drawUnplayed(ctx, L.ghost, pv.color, isAct); // trimmed parts: faint (◌) / 잘린 부분: 연하게
+      if (isParticleAudible(pv, params)) for (const line of L.played) heard.push({ line, color: pv.color });
       ctx.save();
       ctx.globalAlpha = isParticleAudible(pv, params) ? (isAct ? 1 : 0.55) : 0.22;
       ctx.strokeStyle = pv.color;
       ctx.lineWidth = isAct ? 3 : 1.8;
       if (isAct) { ctx.shadowColor = pv.color; ctx.shadowBlur = 8; }
+      // live: the path up to now solid, the rest faint, a head where the particle is / 지금 보기: 지금까지는 진하게, 나머지는 연하게, 머리 점
+      const uNow = live === null ? null : (live - pv.startTime) / Math.max(1e-6, pv.duration);
+      let head = null;
+      const stroke = (line) => { ctx.beginPath(); line.forEach((q, i) => { if (i === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y); }); ctx.stroke(); };
       for (const line of L.played) {
+        if (uNow === null) { stroke(line); continue; }
+        const past = [];
+        const future = [];
+        for (let i = 0; i < line.length; i++) {
+          const q = line[i];
+          if (q.u <= uNow) { past.push(q); continue; }
+          const p = line[i - 1];
+          if (p && p.u <= uNow) { // the exact point at now / 지금 시각의 점
+            const a = (uNow - p.u) / Math.max(1e-9, q.u - p.u);
+            const c = { x: p.x + (q.x - p.x) * a, y: p.y + (q.y - p.y) * a, u: uNow };
+            past.push(c);
+            future.push(c);
+          }
+          future.push(q);
+        }
+        if (past.length > 1) stroke(past);
+        if (past.length && future.length) head = past[past.length - 1];
+        if (future.length > 1) { const ga = ctx.globalAlpha; ctx.globalAlpha = ga * 0.16; ctx.shadowBlur = 0; stroke(future); ctx.globalAlpha = ga; if (isAct) ctx.shadowBlur = 8; }
+      }
+      if (head) {
+        ctx.fillStyle = pv.color;
         ctx.beginPath();
-        line.forEach((q, i) => { if (i === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y); });
-        ctx.stroke();
+        ctx.arc(head.x, head.y, isAct ? 6 : 4.5, 0, Math.PI * 2);
+        ctx.fill();
       }
       ctx.shadowBlur = 0;
       if (isAct) {
@@ -528,7 +607,7 @@ export function createFieldCanvases(els, { requestRender }) {
         }
       }
       const p0 = L.start ? { px: L.start.x, py: L.start.y } : m.normToScreen(pv, pts[0].t, pts[0].y);
-      ctx.fillStyle = '#0f172a';
+      ctx.fillStyle = monitorPlot();
       ctx.strokeStyle = pv.color;
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -545,11 +624,30 @@ export function createFieldCanvases(els, { requestRender }) {
 
     if (v && fieldOn) {
       for (const layer of params.layers || []) for (const node of layer.nodes || []) {
-        const sc = m.absToScreen(v, node.sec, node.midi);
+        const moving = nodeHasEnv(node, ['sec', 'midi']);
+        const at = moving ? nodeAt(node, nowSec()) : node;
+        const sc = m.absToScreen(v, at.sec, at.midi);
         const col = NODE_COLORS[node.type] || '#a855f7';
         const on = drag?.type === 'node' && drag.id === node.id;
         ctx.save();
         ctx.globalAlpha = layer.enabled === false ? 0.25 : layer.id === params.activeLayerId ? 1 : 0.5;
+        if (moving) {
+          // the node's path over the piece (position envelopes) / 곡 동안의 노드 경로
+          ctx.save();
+          ctx.strokeStyle = col;
+          ctx.globalAlpha *= 0.55;
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([3, 4]);
+          ctx.beginPath();
+          const span = fieldEnvSpan();
+          for (let i = 0; i <= 160; i++) {
+            const q = nodeAt(node, (span * i) / 160);
+            const s2 = m.absToScreen(v, q.sec, q.midi);
+            if (i) ctx.lineTo(s2.px, s2.py); else ctx.moveTo(s2.px, s2.py);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
         ctx.strokeStyle = col;
         ctx.fillStyle = `${col}22`;
         ctx.lineWidth = on ? 2.5 : 1.5;
@@ -557,7 +655,7 @@ export function createFieldCanvases(els, { requestRender }) {
         ctx.arc(sc.px, sc.py, 22, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = '#0f172a';
+        ctx.fillStyle = monitorPlot();
         ctx.beginPath();
         ctx.arc(sc.px, sc.py, 6, 0, Math.PI * 2);
         ctx.fill();
@@ -565,7 +663,7 @@ export function createFieldCanvases(els, { requestRender }) {
         ctx.fillStyle = col;
         ctx.font = 'bold 9.5px ui-monospace, Menlo, monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(t(`field.node.${node.type}`).toUpperCase(), sc.px, sc.py - 10);
+        ctx.fillText(`${moving ? '◆ ' : ''}${t(`field.node.${node.type}`).toUpperCase()}`, sc.px, sc.py - 10);
         ctx.restore();
       }
     }
@@ -573,10 +671,19 @@ export function createFieldCanvases(els, { requestRender }) {
     // Shared cue / playhead look (ui/transport-lines.js) / 공용 큐·플레이헤드 모양
     const tr = appState.transport;
     drawCueLine(ctx, m.timeToX(tr.cueSec), PAD.top, PAD.top + m.plotH);
-    if (tr.playing && tr.playheadSec >= 0) drawPlayheadLine(ctx, m.timeToX(tr.playheadSec), PAD.top, PAD.top + m.plotH);
+    if (tr.playing && tr.playheadSec >= 0) {
+      const x = m.timeToX(tr.playheadSec);
+      drawPlayheadLine(ctx, x, PAD.top, PAD.top + m.plotH);
+      // Playhead meets the line: a dot on each heard particle line (ui/playhead-dots.js) / 플레이헤드와 선이 만나는 점
+      const dots = playheadDots(x, { top: PAD.top, bottom: PAD.top + m.plotH });
+      for (const h of heard) dots.line(h.line, h.color);
+      dots.draw(ctx);
+    }
+    // Follow the playhead when it leaves the window (Settings) / 플레이헤드가 창을 벗어나면 따라감 (설정)
+    scheduleFollow('field', view.tMin, view.tMax, tr.playing ? tr.playheadSec : null, () => editField((d) => { followView(d.view, appState.transport.playing ? appState.transport.playheadSec : null); }, { history: false }));
     ctx.restore();
 
-    ctx.strokeStyle = '#1e293b';
+    ctx.strokeStyle = '#1e232b';
     ctx.strokeRect(PAD.left, PAD.top, m.plotW, m.plotH);
     ctx.font = '10px ui-monospace, Menlo, monospace';
     ctx.textAlign = 'right';
@@ -590,12 +697,12 @@ export function createFieldCanvases(els, { requestRender }) {
         ctx.fillText(midiToNoteName(midi), PAD.left - 6, py);
       }
     } else {
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = '#939ba8';
       for (const r of [0, 0.5, 1.0]) ctx.fillText(r.toFixed(1), PAD.left - 6, PAD.top + (1 - (r + 0.25) / 1.5) * m.plotH);
     }
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#939ba8';
     const span = view.tMax - view.tMin;
     const step = span > 12 ? 2 : span > 5 ? 1 : 0.5;
     for (let s = Math.ceil(view.tMin / step) * step; s <= view.tMax; s += step) {
@@ -619,7 +726,7 @@ export function createFieldCanvases(els, { requestRender }) {
     const { dpr, w, h } = sizeCanvas(els.monitor);
     const ctx = monCtx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     const params = getFieldParams();
     const v = getActiveParticle(params);
@@ -654,10 +761,10 @@ export function createFieldCanvases(els, { requestRender }) {
     });
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.strokeStyle = '#1e293b';
+    ctx.strokeStyle = '#1e232b';
     ctx.strokeRect(pL, pT, pw, ph);
     ctx.font = '10px ui-monospace, Menlo, monospace';
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#939ba8';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.fillText('1', pL - 6, pT);
@@ -666,7 +773,7 @@ export function createFieldCanvases(els, { requestRender }) {
     const tr = appState.transport;
     if (tr.playing && tr.playheadSec >= v.startTime && tr.playheadSec <= v.startTime + v.duration) {
       const x = pL + ((tr.playheadSec - v.startTime) / v.duration) * pw;
-      ctx.strokeStyle = '#f8fafc';
+      ctx.strokeStyle = '#f5f6f8';
       ctx.beginPath();
       ctx.moveTo(x, pT);
       ctx.lineTo(x, pT + ph);
@@ -678,14 +785,18 @@ export function createFieldCanvases(els, { requestRender }) {
     }
   }
 
-  /** Node under the pointer (active layer first, then top → bottom). / 포인터 아래 노드 */
+  /** The cue, or the playhead while playing: the moment a moving node is shown / recorded at. / 큐 또는 재생 중 플레이헤드 */
+const nowSec = () => (appState.transport.playing && appState.transport.playheadSec >= 0 ? appState.transport.playheadSec : appState.transport.cueSec || 0);
+
+/** Node under the pointer (active layer first, then top → bottom). / 포인터 아래 노드 */
   function hitNode(p, m, params, v) {
     if (params.fieldEnabled === false) return null;
     const layers = [...(params.layers || [])].reverse().sort((a, b) => (b.id === params.activeLayerId) - (a.id === params.activeLayerId));
     for (const layer of layers) {
       if (layer.enabled === false) continue;
       for (const node of layer.nodes || []) {
-        const sc = m.absToScreen(v, node.sec, node.midi);
+        const at = nodeAt(node, nowSec()); // where it is now (position envelopes) / 지금 위치
+        const sc = m.absToScreen(v, at.sec, at.midi);
         if (Math.hypot(p.x - sc.px, p.y - sc.py) < 20) return { node, layer };
       }
     }
@@ -732,7 +843,14 @@ export function createFieldCanvases(els, { requestRender }) {
     const nh = v && hitNode(p, m, params, v);
     if (nh) {
       if (nh.layer.id !== params.activeLayerId) editField((d) => { d.activeLayerId = nh.layer.id; }, { history: false });
-      drag = { type: 'node', id: nh.node.id };
+      drag = { type: 'node', id: nh.node.id, lastP: p, lastT: null };
+      // a node with a position envelope keeps recording while the playhead runs, even when the mouse rests
+      // 위치 엔벨로프가 있는 노드: 마우스가 멈춰 있어도 플레이헤드가 가는 동안 계속 기록
+      if (nodeHasEnv(nh.node, ['sec', 'midi'])) {
+        const d0 = drag;
+        const tick = () => { if (drag !== d0) return; if (appState.transport.playing) moveNode(d0, d0.lastP); requestAnimationFrame(tick); };
+        requestAnimationFrame(tick);
+      }
       return;
     }
     const lh = v && hitLayer(p, m, params, v);
@@ -759,15 +877,7 @@ export function createFieldCanvases(els, { requestRender }) {
     const params = getFieldParams();
     const m = fieldMetrics(els.main, params.view);
     if (drag.type === 'node') {
-      const v = getActiveParticle(params);
-      const abs = m.screenToAbs(v, p.x, p.y);
-      // Each move re-bakes (edit-time) and merges into one undo step / 이동마다 재베이킹, 실행 취소 1단계
-      editField((d) => {
-        for (const L of d.layers || []) {
-          const n = (L.nodes || []).find((x) => x.id === drag.id);
-          if (n) { n.sec = Number(Math.max(0, abs.sec).toFixed(3)); n.midi = Number(clamp(abs.midi, 0, 127).toFixed(2)); }
-        }
-      }, { coalesceKey: 'field-node-drag' });
+      moveNode(drag, p);
     } else if (drag.type === 'layer-move' || drag.type === 'layer-corner') {
       const v = getActiveParticle(params);
       const abs = m.screenToAbs(v, p.x, p.y);
@@ -824,6 +934,34 @@ export function createFieldCanvases(els, { requestRender }) {
       editField((d) => { Object.assign(d.view, { tMin, tMax: tMin + tSpan, midiMin, midiMax: midiMin + mSpan }); }, { history: false });
     }
   };
+  /**
+   * Move a node to the pointer. A coordinate without an envelope is set; one with an envelope is written into it at the
+   * cue / playhead (from the time of the previous step, so a drag while playing records the path).
+   * Each move re-bakes (edit-time) and merges into one undo step.
+   * 노드를 포인터로: 엔벨로프 없는 좌표는 값 설정, 있는 좌표는 큐·플레이헤드 시각에 기록 (재생 중 드래그 = 경로 녹음). 실행 취소 1단계.
+   */
+  function moveNode(dr, p) {
+    const params = getFieldParams();
+    const m = fieldMetrics(els.main, params.view);
+    const v = getActiveParticle(params);
+    if (!v) return;
+    const abs = m.screenToAbs(v, p.x, p.y);
+    const sec = Number(Math.max(0, abs.sec).toFixed(3));
+    const midi = Number(clamp(abs.midi, 0, 127).toFixed(2));
+    const tau = nowSec();
+    editField((d) => {
+      for (const L of d.layers || []) {
+        const n = (L.nodes || []).find((x) => x.id === dr.id);
+        if (!n) continue;
+        for (const [k, val] of [['sec', sec], ['midi', midi]]) {
+          if (n.env?.[k]?.on) n.env = { ...n.env, [k]: writeLanePoint(k, normalizeNodeLane(k, n.env[k], isWide(n, k)), tau, val, dr.lastT) };
+          else n[k] = val;
+        }
+      }
+    }, { coalesceKey: 'field-node-drag' });
+    dr.lastP = p;
+    dr.lastT = tau;
+  }
   const onUp = (e) => {
     if (drag && drag.type !== 'pan') endHistoryGesture();
     drag = null;

@@ -65,6 +65,7 @@ function peaksOf(entry, cols) {
  *   get: () => object | null | undefined,                 the voice's sample spec (null = nothing selected)
  *   edit: (fn: (spec: object) => void, key?: string|null) => void,   mutate the spec of that one voice
  *   toast?: (msg: string) => void,
+ *   hintKey?: string,                            i18n key of the hint under the waveform (default 'sample.hint')
  *   readPos?: (sec: number) => number | null,   region seconds the voice reads at a transport second (playhead)
  * }} binding
  * @returns {{ root: HTMLElement, sync: () => void }}
@@ -115,7 +116,8 @@ export function createSampleEditor(binding) {
   // ---- waveform
   const canvas = el('canvas', { class: 'w-full h-full block cursor-col-resize touch-none' });
   const wave = el('div', { class: 'relative h-20 rounded bg-slate-950 border border-slate-800 overflow-hidden' }, [canvas]);
-  const hint = tr(el('p', { class: 'text-[10px] text-slate-500', text: t('sample.hint') }), 'sample.hint', 'text');
+  const hintKey = binding.hintKey || 'sample.hint'; // a studio whose sample may be shared gives its own text / 공용 샘플이 있는 스튜디오는 자체 문구
+  const hint = tr(el('p', { class: 'text-[10px] text-slate-500', text: t(hintKey) }), hintKey, 'text');
   const info = el('p', { class: 'text-[10px] text-slate-400 font-mono truncate' });
 
   // ---- parameters
@@ -327,10 +329,10 @@ export function createSampleEditor(binding) {
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = '#0b0d11';
     ctx.fillRect(0, 0, w, h);
     if (!entry) {
-      ctx.fillStyle = 'rgba(148,163,184,0.55)';
+      ctx.fillStyle = 'rgba(147,155,168,0.55)';
       ctx.font = '11px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(s.id ? t('sample.missing') : t('sample.empty'), w / 2, h / 2 + 4);
@@ -347,7 +349,7 @@ export function createSampleEditor(binding) {
     for (let c = 0; c < cols; c++) {
       const x = (c / cols) * w;
       const inside = x >= xa && x <= xb;
-      ctx.fillStyle = inside ? '#a78bfa' : 'rgba(148,163,184,0.45)';
+      ctx.fillStyle = inside ? '#a78bfa' : 'rgba(147,155,168,0.45)';
       const y0 = mid - hi[c] * (mid - 2);
       const y1 = mid - lo[c] * (mid - 2);
       ctx.fillRect(x, y0, Math.max(1, w / cols), Math.max(1, y1 - y0));

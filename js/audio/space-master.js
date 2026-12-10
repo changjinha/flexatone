@@ -31,7 +31,7 @@ import { bakeSpace, sampleBake } from '../studios/space/space-engine.js';
 import { getSpaceMaster } from '../studios/space/space-master-doc.js';
 import { scheduleSpaceSource, hoaMonitorOptions } from '../studios/space/space-audio.js';
 import { isHoaMode } from '../studios/space/space-engine.js';
-import { setTrackRouter, rerouteTracks, getCyclePosition, activeChannelCount } from './manager-mixer.js';
+import { setTrackRouter, rerouteTracks, getCyclePosition, activeTrackCount } from './manager-mixer.js';
 import { getOutputBus } from './output-bus.js';
 import { createBinauralSpeakers, binauralSupported } from './hoa-bus.js';
 import { panGains } from '../modules/ambisonics.js';
@@ -184,7 +184,7 @@ function start() {
   timer = setInterval(() => {
     refreshSpaceMaster();
     if (!chains.size) { clearInterval(timer); timer = null; freeT0 = null; return; }
-    if (activeChannelCount() === 0) freeT0 = null; // nothing sounds: the free clock starts again with the next launch / 무음이면 자유 시계 초기화
+    if (activeTrackCount() === 0) freeT0 = null; // nothing sounds: the free clock starts again with the next launch / 무음이면 자유 시계 초기화
     follow();
   }, TICK_MS);
 }

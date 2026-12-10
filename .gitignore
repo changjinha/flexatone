@@ -2,3 +2,12 @@
 .claude/settings.local.json
 .backup/
 __pycache__/
+# the user's own presets, saved by the app through the dev server / 앱이 저장하는 사용자 프리셋
+user-presets/
+# kept local, listed in LOCAL_ONLY.md (user's decision 2026-12-10) / 로컬 전용, 목록은 LOCAL_ONLY.md
+LOCAL_ONLY.md
+example/*.wav
+example/compressed/
+notes/*.docx
+docs/CROSS_PROJECT.md
+docs/microphony_cross_project_prompt.md

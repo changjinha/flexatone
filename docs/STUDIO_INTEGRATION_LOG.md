@@ -1890,10 +1890,33 @@ needs no UI edit; (2) draw Risset's phase-space paths in the Master View as an o
 - **UI:** ports on every signal toolbox (gen / proc / post) list all inputs / outputs; ⇄ in the toolbox grip opens / closes them (not on the Utility
   toolbox); port click = checkbox popover; the Signal flow toolbox (④ Utility, rack key `tool-chain`) is the vertical patcher.
 - **Why vertical:** the first (horizontal) drawing of 8 boxes was 1428 px wide inside a 300 px toolbox — a cord could not be dragged across the hidden part.
-- **What it does NOT do:** drive the audio. Toolboxes such as timbre, vibrato, space, gain are parameter sets of one studio engine; only the studio tremolo
+- **What it did NOT do (0.49.0):** drive the audio. Toolboxes such as timbre, vibrato, space, gain are parameter sets of one studio engine; only the studio tremolo
   is a real series stage (`audio/studio-fx.js` `connectStudioOutput`). Candidates for making the flow real: the studio tremolo before / after the output,
   Space (room → output), parallel studio outputs into the Manager. Each needs its own decision on what "order" means for that engine.
 - **Storage:** `localStorage` per studio (like the module tray and toolbox order), not in the project file.
+
+### Heard: Discretize ↔ vibrato (0.104.0) / 소리에 반영: 이산화 ↔ 비브라토
+
+- **Only the sound stages are patched** (`PITCH_STAGES` in `core/signal-flow.js`): `discretize` and the vibrato of `voice-mod` / `risset-voice-mod`.
+  Every other toolbox is a parameter set of the engine or multiplies the level (gain, Lines, voice / output tremolo) — its order changes nothing — so it
+  has no ports and is listed under the patcher as "order-free". Default serial order = Discretize → vibrato (what every renderer did before), not the
+  ▲ / ▼ order. `lastChain.steps` still lists every switched-on signal toolbox (automation reads it); `lastChain.stages` is the patch.
+- **Reading the order:** `pitchOrder(studio)` reads the STORED cords through `setFlowSource` (the ui store registers it): vibFirst = a path runs from
+  the vibrato box to Discretize. Not affected by which toolboxes are shown. Parallel (neither reaches the other) is drawn but plays the default.
+- **Renderers:** the discretization is the LAST part of the renderer's `pitchWarp` (`renderWarp` = Manager bend → discretize); `pitchHook` marks it
+  (`isDisc`) and `chainPitchWarp` keeps the split (`splitDiscretize`). With vibrato first, `vibratoFirst(studio, warp, vm)` hands the renderer the
+  part before it (`base`); the renderer builds its frequency curve with `base` only (no held-time read) and finishes it with
+  `vibThenDiscretize(curve, vm, { vt0, vdur, real0, realDur, disc })` = vibrato (dense, voice time) → `holdSeries` with `disc.time` → `disc` per
+  sample. Detune-vibrato renderers (Chaos, Cloud, Tempo) put the vibrato into the frequency / cents curve instead of detune in that order.
+  Wired: Glissando, Draw, Field, Chaos, Wave (Ridge only), Fractal, Cloud, Grid, Tempo, Space. Not: Risset (vibrato inside its DSP loop), Wave spectral
+  modes (the warp moves energy between bins).
+- **Caches / live:** `docContextParts` adds `pitchOrderKey(studio)` when the track has a discretization; `setFlow` → `flowChanged()` → the mixer
+  re-keys (`touchKeys` + `syncMixer`) and a studio's live transport re-schedules from the playhead.
+- **Stored in the project (0.106.0):** `studioParams._signalFlow[studio]` (custom patches only; absent = default). `ui/signal-flow.js` `setFlow`
+  dispatches with history; a state subscription compares the stored patches and calls `flowChanged()` on any change (edit, undo / redo, load).
+  Load: `filterProjectStudios` keeps the chosen studios' patches, `appendProjectStudios` fills (a studio already here keeps its own),
+  `mergeProjectStudios` takes the earlier patches of the chosen studios. `adoptLegacyFlows()` (main.js `restoreSession`) moves the pre-0.106
+  localStorage patches (`flexatone.signalFlow.v1`) into a project without its own, then `resetHistory()`. Port visibility stays in localStorage.
 
 ---
 
@@ -1921,3 +1944,143 @@ Plan: `docs/ROADMAP_PLANS.md` section D (Control → Source → Host).
   Sample tab in the studio-wide-timbre studios (D-6). The colour analysis (`risset-core.js` `addWaveHarmonics`) still has its own copy of the
   pulse harmonic formula (analysis only; left so its float order stays the same).
 
+
+## Wave media extension (0.135.0)
+
+- **Where things live.** `wave-spectral.js` — FFT + ETDRK2 (`createSpectralSim`; SH, Cahn–Hilliard, KS, CGL, NLS). `wave-media.js` — explicit
+  solvers (Allen–Cahn, Fisher, Brusselator, porous medium, peakon particles, Dirac lattice walk). `wave-models.js` — Toda / Hertz chain,
+  Kuramoto chain, coupled map lattice, cellular automaton, Oslo sandpile. `wave-extra.js` — parameter ranges, defaults, sanitize, physics
+  readouts and `simulateWaveExtra(p, env)`, called from the `extra` branch of `simulateWave`. φ⁴, Kirchhoff, pump and moving drivers are
+  inside `createWaveSim` in `wave-engine.js`; the coupled strings are their own branch there.
+- **Conventions.** A new medium = one entry in `WAVE_EXTRA_EQS` + ranges group + a case in `simulateWaveExtra` + an `EXTRA` panel row +
+  formula lines + i18n rows. Sims expose `cfl, dt, steps, clamped`. φ⁴ is heard as (u+1)/2 (vacuum −1 is silence). KS is always periodic;
+  Cahn–Hilliard treats fixed ends as free.
+- **Open.** Not listened to. No composition of media yet (field algebra, cascade, time concatenation). Curve Engine is not connected:
+  c(x) is custom points only, no Wave entry in `js/ui/curve-places.js`, coefficients are constant in time. Bloch preset needs V0 ≈ 12
+  (lower values lose the packet to Landau–Zener tunnelling).
+
+## Wave composing media (0.136.0)
+
+- **Model.** `p.compose = { on, slot, media, links }`. The medium being edited lives in the document's own keys (`WAVE_MEDIUM_KEYS`
+  in `wave-compose.js`); `selectWaveMedium` swaps keys with `media[slot]`. So every existing panel, canvas editor and formula works on any
+  medium without knowing about composition. `on: false` bakes only the edited medium (solo).
+- **Bake.** `simulateWave` → `composeWave(p, sig, eng)` when active. Order: (1) base A, with all "terms" media mixed into its string
+  solver through `mod` (`simulateTerms`); (2) every other medium in order: build `ext` from the result so far (`buildFeed`), bake it with
+  `simulateMedium(doc, '', ext)`, lay it on with `combineWaveFields` under the mask of `waveLinkMask`. `wave-compose.js` imports nothing
+  from the engine; the engine hands its functions in.
+- **Conventions.** Levels are matched before an operation (peak of B → peak of the result), except after a State feed, where B keeps the
+  units of the result so the hand-over has no jump. Feeds read the normalised result û = u / max|u|, weighted by the region mask.
+  Strengths at amount 1: `FEED_K`, `FEED_V`, `FEED_F`, `FEED_R`, `WAVE_WARP_ST`, `WAVE_WARP_SEC` at the top of `wave-compose.js`.
+- **Limits.** Terms: string media only, damping and boundary of A are used. Speed / Potential / Source feeds: see `waveFeedOk` (none of
+  the 0.135 media take them yet — their loops are inside `simulateWaveExtra`). A State feed into a quantum medium has no phase. The
+  energy badge is off for composed documents. Regions are rectangles in the rest range (a moving range edge spreads them with the field).
+- **Open.** Not listened to. Curve Engine link (region shape / amount as curves, c(x) as a slot) not built. Dragging a region on the
+  monitor is not built (sliders only).
+
+## Fractal generator registry · parameter envelopes (0.137.0)
+
+- **Registry.** `fractal-engine.js` `registerFractalGenerator(def)` / `getFractalGenerator` / `unregisterFractalGenerator`; `FRACTAL_GENERATORS`
+  (Map), `FRACTAL_MODES`, `CURVE_MODES` (live arrays). `kind: 'curve'` → `maxLevel(p)`, `sample(p, levels, n, x0, x1, at)` (raw values;
+  `at(id)` → null | (x ∈ [0, 1]) ⇒ value), `norm: 'range' | 'unit'`, `theoryDimension(p)`, optional `boxJMax`, `analyse`, `resolutionWarning`.
+  `kind: 'voices'` → `bake(p, { info, voices, analysis, rate0, finishMidi })` pushes voices with `gainRate` (gains are built after, in one
+  place). `params(p)` lists the continuous parameters that can follow an envelope (id = dotted document path). Optional `defaults()` /
+  `normalize(section)` / `name` / per-parameter `label` for a generator outside the six; the panel falls back to `genericRack`.
+- **Envelopes.** `doc.env[id]` = the Chaos lane (`normalizeEnvLane`, `createEnvLane` from chaos-engine; `compileLane` from space-lanes).
+  Ids: the generator's `params` + `map.lo`, `map.hi` (curve generators) + `gain.level`. `fractalEnvDefs(p)`, `findFractalEnvDef`,
+  `fractalMotion(p)` → `{ ids, key, at, level(endSec) }`, `fractalParamsAt(p, x)`, `curveMidiMapper(p, n, x0, x1)` (bake and lens share it).
+  Shape / range lanes: x = seconds along the line (auto range 0 … length); level: seconds of the piece (auto 0 … endSec).
+  `fractalSignature` appends `motion.key` only when something moves, so documents without envelopes keep their old signature.
+- **Rule kept.** With no lane on, every code path is the one of before (checked sample for sample against the previous engine).
+- **Seed sum (0.139.0).** Generator `seedSum` (section `seedSum`: a, b, terms, wrap 'mirror' | 'repeat', curve = curve-engine object).
+  `seedTable(curve)` (4097 values, `evaluateCurveObjectY(…, { regions: false })`), `seedPeriodic(g, wrap)`, `seedLevels(G, aArr, bArr, levels, n, x0, x1)`.
+  The first generator that uses `defaults` / `normalize`; `RESERVED_SECTIONS` guards the shared field names. Place `fractal:seedSum.curve`.
+- **FIF on a base curve (0.141.0).** `fif.base: 'points' | 'curve'`, `fif.curve` (curve-engine object; default = the default polyline).
+  `fifCurveEval(f, xs, d, x, depth, f0, f1)` (α-fractal function), `fifBaseFn(p)` (table, one-entry memo by the curve's JSON — the
+  canvases call it per frame). The `fif` generator branches on `base`; the Points path is untouched. Place `fractal:fif.curve`.
+  `trajectory-targets.js` stores the received line as `fif.curve` as well. `envRow(…, { wide })` puts the checkbox under the slider.
+- **Operator `fractalize` (0.144.0).** `core/curve-ops.js`: the same rule with equal pieces and one factor as a curve operator
+  (`copies`, `scale`, `depth`, `sign`), written as a loop (Depth + 3 evaluations of the chain before it). Check in
+  `fractal-studio.js` holds it against `fifCurveEval` to 1e-9. A new operator needs: type + schema in `curve-ops.js`, labels
+  (`curveOp.type.<id>`, `curveOp.<key>`) and the help text in `ui/curve-slot.js`, a line in `opLine` (`curve-final-formula.js`),
+  `OP_BRIEF` in `curve-recipes.js`.
+- **Open.** L-system / canon parameters, integer parameters, FIF point heights yₖ as envelopes; FIF handles at the moving range;
+  phase-integrated b(x) for Weierstrass; envelopes as Timeline automation lanes.
+
+## Cloud: numbers as curves · drawn distribution · tendency mask (0.140.0)
+
+- **Curves beside numbers.** `cloud-engine.js` `EXTRA_CURVES[key] = { at: [holder, field], min, max, step, unit }`; the curve is stored as
+  `doc[holder][field + 'Curve']` (absent = the number, old arithmetic). `getCurve(doc, key)` attaches a flat curve on first use,
+  `storedCurve` reads without attaching, `curveMoves`, `dropCurve`. Key lists: `CURVE_KEYS` (the six), `EXTRA_CURVE_KEYS`, `MASK_KEYS`
+  (`maskLo`, `maskHi`), `SHAPE_KEYS` (`pdf`, `pdfEnd`, `grain`, `env` — x is not time, lo = 0 / hi = 1), `ALL_CURVE_KEYS`. In generation a
+  number is read with `xv(key, tn, fallback)`. A new curved number = one `EXTRA_CURVES` row + `xv` at its use + a `numSl` in the panel.
+- **Band.** `cloudBandAt(doc, tn)` → centre, width, lo, hi (mask or centre / width). Use it, never `centre ± width / 2` by hand.
+- **Laws.** `'custom'` (`buildPdfSampler(points)` → inverse CDF; `pdfMorph` chooses the end sampler with probability tn), `'pink'`
+  (`createPinkSource`), `'ou'`. Timing: `timing.shape` (Gamma renewal in Λ; `sampleGamma`), `timing.exact` (place inside the table cell
+  = (E − Λ_cell) / (λ·dt); false = the grid of documents from before 0.140; `stats.timeGrid`).
+- **Grain shape.** `ev.shapes` / `ev.shapeIx` (tables per module; `eventShapeU`, `eventBent(ev, i)`), `ev.envTable`
+  (`envelopeAt(type, x, dur, attack, table)`). A drawn path bakes 17 points per grain.
+- **Places.** `ui/curve-places.js` modules `cloud.mask`, `cloud.numbers` (optional places: listed when the curve exists).
+- **Open.** λ(t, pitch); avalanche / Ising temperature as curves; per-module timing and envelope; operator slot; sample grains.
+- **Function text (0.160.0).** `cloud/cloud-formula.js` (pure): `cloudFormulaSections(p)` → `[{ id, title, group, general[], final[] }]`
+  (law · band · plasma · time · dur · glide · gain · sound · third), `cloudFormulaText(p)`, `CLOUD_LAW_FORMULA`, `CLOUD_WHOLE_FORMULA`.
+  It mirrors `generateCloudEvents`: **a change of the generation arithmetic or a new document number needs its line here** — the
+  self-check "Cloud: the Function text" fails when a number of the document does not show in the text. Rack `cloud-function`
+  (`data-tool-cat="top"`: always on).
+
+## Studio Stacks (0.143.0)
+
+- **What.** A stack = studios (Manager instances) under one entry. `kind: 'folder'` only groups (▶ plays the members side by side);
+  `kind: 'summing'` lets members act on each other through stack links. Rules: an instance belongs to one stack; max 8 members;
+  a summing stack may sit inside a folder stack, nothing sits inside a summing stack; dissolving releases the members, links stay.
+- **Data.** `manager.stacks = [{ id 'st_…', kind, name, members: [instId], parent, sel, fold, layers: { [instId]: { show, alpha } } }]`
+  (`core/stack-config.js` `normalizeStacks`; in `managerSnapshot` / `restoreManager`, so undoable). `manager.stackView` = the stack on
+  screen (view state). A link lives in the RECEIVING member's document: `doc.stackIn = [{ id, from: instId, use, qty, amount, on }]`.
+- **Actions.** `core/studio-stack.js`: `newStack({ kind, name, members: [{ inst } | { studio }], copy, parent })`, `addStackMember`,
+  `removeStackMember`, `moveStackMember`, `setStack`, `setStackLayer`, `dissolveStack`, `deleteStack(id, { members })`, `openStack`,
+  `stackFlow(id)` → `{ order, stage, edges, loops, outside, leaving, off }`, `addStackLink` (refuses a loop), `setStackLink`,
+  `removeStackLink`, `linkChoices`, `isStackBaked(inst)` (Risset member).
+- **Ports (how a studio joins).** Engines stay pure: they call `stackPorts(doc.stackIn)` (`core/stack-port.js`), which returns
+  `[{ use, amount, grid | lines }]` from the resolver installed by `studios/stack-ports.js` (memo 60 ms + `flushStackPorts()` on every
+  state change). Grid format `{ sig, t0, t1, m0, m1, nt, nm, data }` (|v| ≤ 1), helpers `gridAt`, `gridGrad`, `lineAt`. A studio's bake
+  signature must include `stackSig(list)`; the Manager's `docKeyRaw` appends it too.
+  - To SEND a field: `registerFieldPort(studio, { qtys, grid(doc, qty) })` + a row in `STACK_QTYS`. Lines are taken from `listSourceLines`.
+  - To RECEIVE: a row in `STACK_USES[studio]` (`carry: 'field' | 'line'`) + the use in the engine (Field: `evaluateFieldAt`; Wave: `stackExt(p)`).
+- **Uses now.** Field ← field: `index` (ln n = amount·1.5·v), `force` (0.12·∇v, toward large values), `mask`. Wave ← line: `driver`
+  (≤ 16 moving sources); Wave ← field: `medium` (c = c₀·exp(−amount·1.5·v); wave / kg / sg / phi4 / kirchhoff only).
+- **UI.** `ui/studio-stack.js`: rail block `#railStacks`, `#btnNewStack`, dialog, tray row (`setTrayExtra` in `rack-layout.js`),
+  Stack toolbox (`data-rack="stack-util"`, `toolCat: 'top'`, forced first), Stack monitor (`data-rack="stack-monitor"`,
+  `data-shared-monitor`, `data-own-play`, ranked first in the monitor column). The shown member is the focused instance of its studio,
+  so the toolboxes are the studio's own. `ui/shell.js` hides members from the normal studio list.
+- **Risset.** `isStackBaked` → `toggleLaunch` plays `stackBakedRisset` (one `renderRissetBuffer` of `stackBakedLength`, memo per instance)
+  instead of the live engine. Only the launch path (stack ▶); mono, no channel tremolo.
+- **Open.** Playhead in the Stack monitor; links into Wave's composed media / 0.135 media; `medium` for polar / coupled; Glissando as a
+  receiver; the stack as a group in the Manager and the Studio flow card; range per link; stacks in the settings export; Risset lock for
+  the timeline and its own transport; stack-level processing.
+
+## End-point lock + Legato on the main monitor (0.158.0)
+- Locks: `doc.locks = { ids, mode: 'bend'|'shift' }` (`core/point-lock.js` `applyLocks(ids, io)`). A studio applies them to its own heard lines (Field: `getBakedMap` → `lockFieldLines`), and registers `registerLockFinder(studio, doc => ids)` for "Lock touching ends". Lock ids = Legato join ids. Only Field has locks (`LOCK_STUDIOS` in ui/legato-rack.js).
+- Main monitor: a studio registers `registerLegatoMonitor(studio, () => ({ canvas, timeToX, midiToY }) | null)` (CSS px of the canvas; null when the view is not time × pitch). `openLegatoOverlay` draws over it and takes only the clicks that hit a point (window capture).
+
+## Legato Join unified (0.157.0)
+- One block (`ui/legato-rack.js`), one document field `legato = { on, glideMs, gapMs, picks, manual }` in every studio. Glissando: `studioParams.glissando.legato` (falls back to the old prefs `legatoJoin` / `joinGlideMs`), mounted in the multi-voice module (`#glissLegatoHost`, main.js `syncGlissLegato`). Other studios: own toolbox in ① Generate (`data-rack="legato"`, tool-groups `legato: 'gen'`).
+- Which joins: `core/legato.js legatoPlan(items, L, { idOf, spanOf, keyOf, pitchOf })` → candidates (end→start within gapMs, ±2 ms), picks (null = all), manual ids `"a>b"`; manual first, then nearest pitch, then smallest gap; one join per end. A studio that joins registers `registerLegatoSource(studio, params => ({ items, fns, pitchAt }))` so the block can draw its pieces.
+- Timbres: `chainReader(..., { groupOf })` → one oscillator per group on the shared frequency curve, equal-gain crossfade over the glide (min 3 ms half). Glissando: `sampleChainCurves` crossfade spans the glide when groups differ; Sampler↔synth = new read (equal power).
+- Samplers outside Glissando: keyOf null → never joined, keep their fades.
+
+## Legato Join outside Glissando (0.156.0)
+
+- **What.** `core/legato.js` (pure): `buildChains(items, legatoOf(doc), { spanOf, keyOf, pitchOf })` groups pieces that meet back to
+  back (overlap ≤ 2 ms, gap ≤ `gapMs`) with equal `keyOf` (null = never joins); at a branch the nearest start pitch continues.
+  `chainReader(chain, spanOf, glideSec).partsAt(sec)` → one or two `{ k, sec, w }` (each join owns `[a − g/2, b + g/2]`, smootherstep;
+  pieces read clamped to their own span); `blendHz` (log) / `blendLin`. Ready-made joins: `joinSampledChain` (regular arrays
+  `{ startSec, rate, hz, gain }`, Fractal) and `joinPointChain` (point lists `{ t, …numbers }`, Grid).
+- **Studios.** Grid `getGridTimeline` → `joinGridRuns` (merged run, `run.joined`); Field `fieldChains` + `scheduleFieldChain` (a chain
+  of one = `scheduleBakedVoice`, unchanged); Draw `joinDrawPieces` → virtual piece `{ t0, dur, legato: { pitchAt, gainAt } }`, read
+  through `itemPitchAt` / `itemGainAt` (also in `audio/studio-clips.js`); Fractal `fractalPlayVoices` (line mix + join).
+  Fades only at chain ends; one ADSR / voice-mod evaluator per chain (first piece's id).
+- **UI.** `ui/legato-rack.js` `createLegatoRack({ get, edit, studio })`, mounted by `createStudioTremoloRack` (every panel passes
+  `studio`). `LEGATO_STUDIOS` lists the studios that join; the rest show the block off with `slegato.off.<studio>`.
+- **To add a studio:** build its pieces, call `buildChains` with its sound key, schedule a chain as one oscillator, add it to
+  `LEGATO_STUDIOS` + a hint text, `...LEGATO` in `recipe-labels-manual.js`, a check in `audio/legato-checks.js`.
+- **Open.** Wave ridges and Space sources; joins across different timbres (Glissando does it with phase-locked oscillator groups
+  and an equal-gain crossfade — here only same-sound pieces join); Field's Master-view / Draw's Master lines show joined pieces only for Draw.

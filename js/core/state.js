@@ -63,10 +63,12 @@ import { createDefaultTremolo, normalizeTremolo } from './tremolo-config.js';
 import { createDefaultWarp, normalizeWarp } from './warp-config.js';
 import { createDefaultTake, normalizeTake } from './take-config.js';
 import { normalizeMods } from './mod-config.js';
+import { normalizeStacks } from './stack-config.js';
 import { normalizeScenes, SCENE_QUANT, SCENE_FOLLOW } from './scene-config.js';
 import { serializeSamples, loadSamples, referencedSampleIds } from './sample-library.js';
 import { normalizeClip, normalizeLink, splitLineAt, syncLinkedShapes, shapeSignature, linkedPeers } from './line-clip.js';
 import { createDefaultAdsr, normalizeAdsr } from './adsr.js';
+import { normalizeCurveOps, normalizeLineY, LINE_FITS } from './curve-ops.js';
 
 // ==========================================================================
 // Constants / 상수
@@ -80,7 +82,7 @@ export const VOICE_COLORS = Object.freeze([
 export const ENGINE_IDS = Object.freeze([
   'harmonic', 'damped', 'anticipation', 'ratchet', 'chirp', 'bounce',
   'bezier', 'plateau', 'polynomial', 'morph', 'custom',
-  'expo', 'trig', 'formula', 'flow',
+  'expo', 'trig', 'formula', 'flow', 'line',
 ]);
 /** Fluid-profile kinds of engine 15 (Flow). / 15번 유체 프로파일 엔진의 종류 */
 export const FLOW_KINDS = Object.freeze(['poiseuille', 'blasius', 'rankine', 'stokes']);
@@ -399,6 +401,10 @@ function normalizeCurveConfig(target, defaults) {
       return { name: fv.name, value: Number.isFinite(Number(fv.value)) ? Number(fv.value) : 0, min, max };
     });
   target.customPoints = ensurePoints(target.customPoints, createLinearSplinePoints(0, 1));
+  // Function operators and the stored line of engine 16 (only kept when present) / 함수 연산자 · 16번 엔진의 선
+  if (target.ops !== undefined) { target.ops = normalizeCurveOps(target.ops); if (!target.ops.length) delete target.ops; }
+  if (target.lineY !== undefined) { const ys = normalizeLineY(target.lineY); if (ys) target.lineY = ys; else delete target.lineY; }
+  if (target.lineFit !== undefined && !LINE_FITS.includes(target.lineFit)) target.lineFit = 'ends';
   target.morphNodes = (Array.isArray(target.morphNodes) && target.morphNodes.length ? target.morphNodes : defaults.morphNodes).map(
     (n) => ({ ...createDefaultMorphNode(n.engine, n.weight), ...n, id: n.id || uid('mn_', 6) }),
   );
@@ -475,11 +481,11 @@ export function normalizeVoice(raw = {}, index = 0) {
 /** Empty manager block; instances are created by core/manager-state.js ensureManager(). */
 export function createDefaultManagerState() {
   // extensions: log of the Extend tool (core/manager-extend.js), newest last / 연장 도구 기록 (최신이 마지막)
-  return { instances: [], focus: {}, cycleLoop: true, cycleMode: 'auto', cycleLen: null, open: false, regions: [], tempo: createDefaultTempoConfig(), extensions: [], mods: [], scenes: [], sceneQuant: 'now', sceneFollow: 'off', sceneWrite: null }; // mods: Modulation matrix (core/mod-config.js); scenes: core/manager-scenes.js / 모듈레이션·씬
+  return { instances: [], focus: {}, cycleLoop: true, cycleMode: 'auto', cycleLen: null, open: false, regions: [], tempo: createDefaultTempoConfig(), extensions: [], mods: [], scenes: [], sceneQuant: 'now', sceneFollow: 'off', sceneWrite: null, stacks: [], stackView: null }; // mods: Modulation matrix (core/mod-config.js); scenes: core/manager-scenes.js / 모듈레이션·씬
 }
 
 /** Manager mixer fields kept across undo/redo (not part of the document). / 실행 취소 대상이 아닌 믹서 필드 */
-export const MANAGER_MIXER_KEYS = Object.freeze(['gainDb', 'mute', 'solo', 'start', 'length', 'loop', 'fadeIn', 'fadeOut', 'inCycle', 'tempo', 'tremolo']);
+export const MANAGER_MIXER_KEYS = Object.freeze(['gainDb', 'mute', 'solo', 'start', 'length', 'loop', 'fadeIn', 'fadeOut', 'inCycle', 'tempo', 'tremolo', 'quant']);
 
 function managerSnapshot() {
   const m = appState.manager || createDefaultManagerState();
@@ -495,6 +501,7 @@ function managerSnapshot() {
     focus: m.focus,
     mods: m.mods || [], // Modulation matrix routes (undoable) / 모듈레이션 라우트
     scenes: m.scenes || [], // Scenes (undoable) / 씬
+    stacks: m.stacks || [], // Studio Stacks (core/stack-config.js, undoable) / 스튜디오 스택
     sceneOpts: { quant: m.sceneQuant, follow: m.sceneFollow },
     // Extend tool: its log, the regions it made and the cycle length it set (restored only when undo / redo
     // crosses an Extend / Remove step) / 연장 도구: 기록·생성한 구간·사이클 길이 (연장 단계를 넘나들 때만 복원)
@@ -522,6 +529,8 @@ function restoreManager(snap) {
   m.focus = { ...(snap.focus || {}) };
   m.mods = Array.isArray(snap.mods) ? snap.mods : [];
   m.scenes = Array.isArray(snap.scenes) ? snap.scenes : [];
+  m.stacks = Array.isArray(snap.stacks) ? snap.stacks : [];
+  if (m.stackView && !m.stacks.some((x) => x.id === m.stackView)) m.stackView = null;
   if (snap.sceneOpts) { m.sceneQuant = snap.sceneOpts.quant || 'now'; m.sceneFollow = snap.sceneOpts.follow || 'off'; }
   const ids = (list) => (Array.isArray(list) ? list : []).map((x) => x.id).join();
   if (snap.ext && ids(snap.ext.list) !== ids(m.extensions)) {
@@ -576,6 +585,10 @@ export function createInitialState() {
     locateMode: false,
     selectMode: false, // Select tool: drag on the canvas to create local regions / 선택 도구
     locateSnap: true,
+    locateSnapMode: 'grid', // 'grid' = 0.1 s + pitch grid · 'curve' = nearest line's start / end / anchors / 스냅 종류
+    curveSnapPx: 12, // curve snap reach on screen (px) / 곡선 스냅 거리 (ui/curve-snap.js)
+    curveSnapExtrema: true, // curve snap also to the other lines' local min / max / 로컬 최소·최대에도 스냅
+    curveSnapLocal: 0.1, // local range: ± this share of a line's length decides what is a local min / max / 로컬 범위
     scrubAudio: false,
     customFreehand: false,
     viewport: { midiMin: 42, midiMax: 78, timeMin: 0, timeMax: 3.5, normYMin: -0.1, normYMax: 1.1 },
@@ -644,6 +657,39 @@ export function createDefaultOutputConfig() {
     lockMaxBoostDb: 12, // Loudness Lock ceiling above 0 dB / 최대 부스트
     limiter: false, // end-of-chain limiter button / 끝단 리미터
     limiterCeilDb: -1, // limiter ceiling (dBFS) / 리미터 천장
+    eq: createDefaultOutputEq(), // basic 5-band EQ before the limiter / 리미터 앞 기본 5밴드 EQ
+  };
+}
+
+/**
+ * Loudness Manager EQ (modules/output-eq.js): low cut · low shelf · mid peak · high shelf · high cut.
+ * Cuts are 12 dB/oct Butterworth; gains ±18 dB. / 라우드니스 매니저 EQ
+ */
+export function createDefaultOutputEq() {
+  return {
+    on: false,
+    lowCut: { on: false, f: 40 },
+    low: { f: 120, g: 0 },
+    mid: { f: 1000, g: 0, q: 0.9 },
+    high: { f: 8000, g: 0 },
+    highCut: { on: false, f: 16000 },
+  };
+}
+
+/** Validate an output EQ config. / 출력 EQ 검증 */
+export function normalizeOutputEq(src) {
+  const d = createDefaultOutputEq();
+  const o = src && typeof src === 'object' ? src : {};
+  const n = (v, lo, hi, def) => (Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : def);
+  const obj = (v) => (v && typeof v === 'object' ? v : {});
+  const lc = obj(o.lowCut), lo = obj(o.low), mi = obj(o.mid), hi = obj(o.high), hc = obj(o.highCut);
+  return {
+    on: o.on === true,
+    lowCut: { on: lc.on === true, f: n(lc.f, 20, 1000, d.lowCut.f) },
+    low: { f: n(lo.f, 20, 2000, d.low.f), g: n(lo.g, -18, 18, d.low.g) },
+    mid: { f: n(mi.f, 40, 16000, d.mid.f), g: n(mi.g, -18, 18, d.mid.g), q: n(mi.q, 0.3, 8, d.mid.q) },
+    high: { f: n(hi.f, 500, 20000, d.high.f), g: n(hi.g, -18, 18, d.high.g) },
+    highCut: { on: hc.on === true, f: n(hc.f, 1000, 20000, d.highCut.f) },
   };
 }
 
@@ -666,6 +712,7 @@ export function normalizeOutputConfig(src) {
     lockMaxBoostDb: n(o.lockMaxBoostDb, 0, 24, d.lockMaxBoostDb),
     limiter: o.limiter === true,
     limiterCeilDb: n(o.limiterCeilDb, -12, 0, d.limiterCeilDb),
+    eq: normalizeOutputEq(o.eq),
   };
   return out;
 }
@@ -742,6 +789,16 @@ function deliver(event) {
       console.error('[Flexatone] subscriber error:', err);
     }
   }
+}
+
+/**
+ * Run `fn` without delivering state events: for a temporary change that is put back before anyone looks
+ * (core/manager-state.js `withInstanceInEditor`). / 상태 이벤트를 보내지 않고 fn 실행 (곧 되돌릴 임시 변경용)
+ */
+export function withMutedNotify(fn) {
+  const was = notifyMuted;
+  notifyMuted = true;
+  try { return fn(); } finally { notifyMuted = was; }
 }
 
 function notify(event) {
@@ -967,6 +1024,26 @@ export function selectAllVoices() {
   });
 }
 
+/**
+ * Select a set of voices (box selection). additive = add to the current selection. The active
+ * voice stays active when it is in the set, else the first of the set becomes active. An empty set
+ * without additive leaves only the active voice selected.
+ * 보이스 묶음 선택 (박스 선택). additive=기존 선택에 더함. 빈 묶음이면 활성 보이스만 남김.
+ */
+export function selectVoices(ids, { additive = false } = {}) {
+  return dispatch({
+    type: 'voice/select',
+    scope: ['selection', 'panels', 'canvas', 'gain', 'matrix', 'timbre'],
+    mutate: (s) => {
+      const want = new Set([...(additive ? s.selectedVoiceIds : []), ...ids]);
+      const sel = s.voices.map((v) => v.id).filter((id) => want.has(id));
+      if (!sel.length) { s.selectedVoiceIds = s.activeVoiceId ? [s.activeVoiceId] : []; return; }
+      s.selectedVoiceIds = sel;
+      if (!sel.includes(s.activeVoiceId)) s.activeVoiceId = ids.find((id) => sel.includes(id)) || sel[0];
+    },
+  });
+}
+
 export function addVoice(overrides = {}) {
   return dispatch({
     type: 'voice/add',
@@ -1009,6 +1086,53 @@ export function duplicateVoice(id = appState.activeVoiceId, { afterEnd = false }
       s.activeVoiceId = copy.id;
       s.selectedVoiceIds = [copy.id];
       return copy;
+    },
+  });
+}
+
+/**
+ * Duplicate every selected voice (Shift+R). With { afterEnd: true } the copies move as one block
+ * so they start where the selection ends, keeping their offsets to each other; the copies follow
+ * the last selected voice in the list and become the new selection. One undo step.
+ * / 선택된 보이스 전부 복제 — afterEnd: 선택 전체의 끝점 뒤에 서로 간격을 유지한 채 배치
+ * @returns {object} event; `result` = the copies, or null when nothing is selected
+ */
+export function duplicateVoices(ids = appState.selectedVoiceIds, { afterEnd = false } = {}) {
+  return dispatch({
+    type: 'voice/duplicate',
+    history: true,
+    scope: 'all',
+    mutate: (s) => {
+      const want = new Set(ids?.length ? ids : [s.activeVoiceId]);
+      const originals = s.voices.filter((v) => want.has(v.id));
+      if (!originals.length) return null;
+      let shift = 0;
+      if (afterEnd) {
+        const start = Math.min(...originals.map((v) => v.startTime || 0));
+        const end = Math.max(...originals.map((v) => getVoiceEnd(v)));
+        shift = end - start;
+      }
+      const pool = [...s.voices];
+      let activeCopy = null;
+      const copies = originals.map((v) => {
+        const copy = deepClone(v);
+        copy.id = uid('v_', 7);
+        copy.name = `${v.name} copy`;
+        copy.color = nextVoiceColor(pool);
+        pool.push(copy);
+        copy.solo = false;
+        if (afterEnd) copy.startTime = clamp((v.startTime || 0) + shift, 0, MAX_TIME);
+        delete copy.link; // a copy is a line of its own / 복제본은 별개의 선
+        for (const n of copy.morphNodes || []) n.id = uid('mn_', 6);
+        for (const n of copy.gainEngineObj?.morphNodes || []) n.id = uid('mn_', 6);
+        if (v.id === s.activeVoiceId) activeCopy = copy;
+        return copy;
+      });
+      const lastIdx = s.voices.indexOf(originals[originals.length - 1]);
+      s.voices.splice(lastIdx + 1, 0, ...copies);
+      s.selectedVoiceIds = copies.map((c) => c.id);
+      s.activeVoiceId = (activeCopy || copies[0]).id;
+      return copies;
     },
   });
 }
@@ -1285,7 +1409,7 @@ export function clearVersions() {
 // Project (de)serialisation / 프로젝트 저장·불러오기
 // ==========================================================================
 
-const SERIALIZED_PREFS = ['lang', 'studio', 'layout', 'uiZoom', 'viewMode', 'gridSub', 'showDeriv', 'locateSnap', 'durEditMode', 'groupApplyMode', 'groupEditMode', 'legatoJoin', 'sampleJoin', 'joinGlideMs', 'clipGhost', 'screenshotMode', 'screenshotSvg', 'output'];
+const SERIALIZED_PREFS = ['lang', 'studio', 'layout', 'uiZoom', 'viewMode', 'gridSub', 'showDeriv', 'locateSnap', 'locateSnapMode', 'curveSnapPx', 'curveSnapExtrema', 'curveSnapLocal', 'durEditMode', 'groupApplyMode', 'groupEditMode', 'legatoJoin', 'sampleJoin', 'joinGlideMs', 'clipGhost', 'screenshotMode', 'screenshotSvg', 'output'];
 
 /**
  * Plain JSON-safe project object (caller stringifies / downloads).
@@ -1390,6 +1514,12 @@ export function listProjectStudios(obj) {
   const sp = obj.studioParams;
   if (sp && typeof sp === 'object' && !Array.isArray(sp)) for (const k of Object.keys(sp)) if (isValidStudioId(k)) found.add(k);
   for (const i of Array.isArray(obj.manager?.instances) ? obj.manager.instances : []) if (i && isValidStudioId(i.studio)) found.add(i.studio);
+  // A "Save studios…" file names what it holds: the default Glissando voice it carries is not content
+  // "스튜디오 저장" 파일은 담은 스튜디오를 적어 둠: 기본 글리산도 보이스는 내용이 아님
+  if (Array.isArray(obj.fileStudios)) {
+    const named = new Set(obj.fileStudios.filter(isValidStudioId));
+    if (named.size) for (const id of [...found]) if (!named.has(id)) found.delete(id);
+  }
   const order = ['glissando', 'risset', 'field', 'draw', 'chaos', 'cloud', 'tempo', 'space', 'fractal', 'wave', 'grid'];
   return [...found].sort((a, b) => {
     const ia = order.indexOf(a); const ib = order.indexOf(b);
@@ -1417,6 +1547,12 @@ export function filterProjectStudios(obj, keep) {
   if (obj.studioParams && typeof obj.studioParams === 'object' && !Array.isArray(obj.studioParams)) {
     // "_" keys are project-wide (Space Master, sends, tempo, automation…), never a studio / "_" 키는 프로젝트 전체 설정
     out.studioParams = Object.fromEntries(Object.entries(obj.studioParams).filter(([k]) => keepSet.has(k) || k.startsWith('_')));
+    // the Signal flow patches are per studio: only the kept ones / 시그널 플로우 패치는 스튜디오별: 남긴 것만
+    const sf = out.studioParams._signalFlow;
+    if (sf && typeof sf === 'object') {
+      const kept = Object.fromEntries(Object.entries(sf).filter(([k]) => keepSet.has(k)));
+      if (Object.keys(kept).length) out.studioParams._signalFlow = kept; else delete out.studioParams._signalFlow;
+    }
   }
   if (obj.manager && typeof obj.manager === 'object') {
     const m = { ...obj.manager };
@@ -1465,6 +1601,12 @@ export function mergeProjectStudios(cur, prev, keep) {
     if (prev.studioParams && k in prev.studioParams) sp[k] = prev.studioParams[k];
     else delete sp[k];
   }
+  // Signal flow patches of the chosen studios come back too / 선택한 스튜디오의 시그널 플로우 패치도 이전 것으로
+  const sfCur = sp._signalFlow && typeof sp._signalFlow === 'object' ? sp._signalFlow : {};
+  const sfPrev = prev.studioParams?._signalFlow && typeof prev.studioParams._signalFlow === 'object' ? prev.studioParams._signalFlow : {};
+  const sf = { ...sfCur };
+  for (const k of keepSet) { if (sfPrev[k]) sf[k] = sfPrev[k]; else delete sf[k]; }
+  if (Object.keys(sf).length) sp._signalFlow = sf; else delete sp._signalFlow;
   out.studioParams = sp;
   const pm = prev.manager || {};
   const cm = cur.manager || {};
@@ -1500,10 +1642,17 @@ export function mergeProjectStudios(cur, prev, keep) {
  * @param {object} cur      serializeProject() of the current work
  * @param {object} incoming parsed project file
  * @param {string[]} keep   studio ids taken from the file
- * @param {{ recolor?: (studio: string, used: Set<string>) => string }} [opts] colour for a track whose
- *   colour is already in use
+ * @param {{ recolor?: (studio: string, used: Set<string>) => string, mergeDoc?: Function, report?: Array }} [opts]
+ *   recolor: colour for a track whose colour is already in use.
+ *   mergeDoc(studio, curDoc, fileDoc) → { doc, how, added, dropped, rename } | null (studios/project-merge.js):
+ *   when given, the file's EDITOR document of a studio the current work already has is merged into the
+ *   current editor document (voices, strokes, regions … added; Grid combined; single things from the file)
+ *   instead of coming in as one more track, and what refers to the file's focused track (Modulation routes,
+ *   Scenes, regions, automation) is pointed at the current one. The file's other tracks of that studio are
+ *   still added as tracks. `report` (an array) receives { studio, how, added, dropped } per merged studio.
+ *   mergeDoc: 현재 작업에 이미 있는 스튜디오는 파일의 에디터 문서를 새 트랙으로 넣지 않고 현재 에디터 문서에 병합.
  */
-export function appendProjectStudios(cur, incoming, keep, { recolor = null } = {}) {
+export function appendProjectStudios(cur, incoming, keep, { recolor = null, mergeDoc = null, report = null } = {}) {
   const keepSet = new Set(keep);
   const inc = filterProjectStudios(incoming || {}, keep);
   const cm = cur.manager || {};
@@ -1542,17 +1691,19 @@ export function appendProjectStudios(cur, incoming, keep, { recolor = null } = {
     regions: (Array.isArray(im.regions) ? im.regions : []).filter(Boolean).map((r) => { const c = { ...r }; delete c.ext; return c; }),
     mods: (Array.isArray(im.mods) ? im.mods : []).filter((m) => m && incIds.has(m.src?.inst) && incIds.has(m.dst?.inst)),
     scenes: Array.isArray(im.scenes) ? im.scenes : [],
+    stacks: (Array.isArray(im.stacks) ? im.stacks : []).filter((x) => x && typeof x.id === 'string'), // Studio Stacks come along with their members / 스택은 멤버와 함께
     spaceMaster: incSp0._spaceMaster ?? null,
     sends: (Array.isArray(incSp0._sends?.list) ? incSp0._sends.list : []).filter((x) => x && ofKeep(x.from?.studio)),
     automation: Object.fromEntries(Object.entries(isObj(incSp0._automation) ? incSp0._automation : {}).filter(([k]) => ofKeep(k))),
     tempo: Object.fromEntries(Object.entries(isObj(incSp0._tempo) ? incSp0._tempo : {}).filter(([k]) => ofKeep(k))),
     toSpace: Object.fromEntries(Object.entries(isObj(incSp0._toSpace) ? incSp0._toSpace : {}).filter(([k]) => ofKeep(k))),
+    signalFlow: Object.fromEntries(Object.entries(isObj(incSp0._signalFlow) ? incSp0._signalFlow : {}).filter(([k]) => ofKeep(k))),
   };
 
   // Ids already used here → new ids for the incoming copies / 이미 있는 id는 새 id로
   const used = new Set();
   const addIds = (list) => { for (const x of Array.isArray(list) ? list : []) if (x && typeof x.id === 'string') used.add(x.id); };
-  addIds(curInst); addIds(cm.regions); addIds(cm.mods); addIds(cm.scenes); addIds(curSp._sends?.list);
+  addIds(curInst); addIds(cm.regions); addIds(cm.mods); addIds(cm.scenes); addIds(cm.stacks); addIds(curSp._sends?.list);
   for (const v of Object.values(isObj(curSp._automation) ? curSp._automation : {})) addIds(v?.lanes);
   const rename = new Map();
   const claim = (id, prefix) => {
@@ -1563,6 +1714,7 @@ export function appendProjectStudios(cur, incoming, keep, { recolor = null } = {
   for (const r of payload.regions) claim(r.id, 'rg_');
   for (const m of payload.mods) claim(m.id, 'md_');
   for (const s of payload.scenes) claim(s?.id, 'sc_');
+  for (const s of payload.stacks) claim(s.id, 'st_');
   for (const s of payload.sends) claim(s.id, 'sd_');
   for (const v of Object.values(payload.automation)) for (const l of Array.isArray(v?.lanes) ? v.lanes : []) claim(l?.id, 'al_');
   if (rename.size) {
@@ -1588,6 +1740,44 @@ export function appendProjectStudios(cur, incoming, keep, { recolor = null } = {
   const has = (studio) => studio === 'glissando' || curInst.some((i) => i.studio === studio) || isObj(curSp[studio]);
   const sp = { ...curSp };
   const outFocus = { ...(isObj(cm.focus) ? cm.focus : {}) };
+
+  // Add into the editor documents (studios/project-merge.js) / 에디터 문서에 병합
+  let outVoices = null;
+  if (mergeDoc) {
+    const idMap = new Map(); // file id → current id (focused tracks, renamed items) / 파일 id → 현재 id
+    for (const studio of keep) {
+      if (!has(studio) || !payload.focus[studio]) continue;
+      const f = payload.insts.find((i) => i.id === payload.focus[studio]);
+      if (!f || !isObj(f.doc)) continue;
+      const curDoc = studio === 'glissando'
+        ? { voices: Array.isArray(cur.voices) ? cur.voices : [], activeVoiceId: cur.activeVoiceId ?? null, params: curSp.glissando ?? null }
+        : (isObj(curSp[studio]) ? curSp[studio] : null);
+      let res = null;
+      try { res = mergeDoc(studio, curDoc, f.doc); } catch (err) { console.error(`[Flexatone] merge of ${studio} failed — added as a track instead:`, err); }
+      if (!res || !isObj(res.doc)) continue;
+      if (studio === 'glissando') {
+        outVoices = { voices: res.doc.voices, activeVoiceId: res.doc.activeVoiceId ?? cur.activeVoiceId ?? null };
+        if (res.doc.params != null) sp.glissando = res.doc.params;
+      } else sp[studio] = res.doc;
+      for (const [a, b] of Array.isArray(res.rename) ? res.rename : []) idMap.set(a, b);
+      const mineId = isObj(cm.focus) && curInst.some((i) => i.id === cm.focus[studio] && i.studio === studio) ? cm.focus[studio] : curInst.find((i) => i.studio === studio)?.id;
+      if (mineId) {
+        // the file's focused track is now part of the current one / 파일의 포커스 트랙은 이제 현재 트랙의 일부
+        payload.insts = payload.insts.filter((i) => i !== f);
+        idMap.set(f.id, mineId);
+      } else { f.doc = null; outFocus[studio] = f.id; } // no track of this studio here yet: the file's track carries the editor / 이 스튜디오의 트랙이 없으면 파일의 트랙이 에디터를 가짐
+      delete payload.focus[studio];
+      if (report) report.push({ studio, how: res.how, added: res.added || 0, dropped: res.dropped || 0 });
+    }
+    if (idMap.size) {
+      const map = new Map();
+      for (const [a, b] of idMap) { map.set(JSON.stringify(a), JSON.stringify(b)); map.set(JSON.stringify(`trk_${a}`), JSON.stringify(`trk_${b}`)); }
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp([...map.keys()].map(esc).join('|'), 'g');
+      const { insts: keepInsts, ...rest } = payload; // the remaining tracks keep their documents as they are / 남은 트랙의 문서는 그대로
+      payload = { ...JSON.parse(JSON.stringify(rest).replace(re, (m) => map.get(m))), insts: keepInsts.map((i) => ({ ...i, warp: i.warp ? JSON.parse(JSON.stringify(i.warp).replace(re, (m) => map.get(m))) : i.warp })) };
+    }
+  }
   for (const studio of keep) {
     if (has(studio) || !payload.focus[studio]) continue;
     const f = payload.insts.find((i) => i.id === payload.focus[studio]);
@@ -1596,10 +1786,11 @@ export function appendProjectStudios(cur, incoming, keep, { recolor = null } = {
     if (f.doc) sp[studio] = f.doc;
     f.doc = null; // focused: its document is the editor's / 포커스 트랙은 에디터 문서 사용
   }
-  for (const [k, v] of Object.entries(incSp0)) if (k.startsWith('_') && !(k in sp) && !['_spaceMaster', '_sends', '_automation', '_tempo', '_toSpace'].includes(k)) sp[k] = deepClone(v);
+  for (const [k, v] of Object.entries(incSp0)) if (k.startsWith('_') && !(k in sp) && !['_spaceMaster', '_sends', '_automation', '_tempo', '_toSpace', '_signalFlow'].includes(k)) sp[k] = deepClone(v);
   const fill = (key, add) => { if (Object.keys(add).length) sp[key] = { ...add, ...(isObj(curSp[key]) ? curSp[key] : {}) }; };
   fill('_tempo', payload.tempo);
   fill('_toSpace', payload.toSpace);
+  fill('_signalFlow', payload.signalFlow); // a studio already here keeps its patch / 이미 있는 스튜디오는 현재 패치 유지
   if (payload.sends.length) sp._sends = { ...(isObj(curSp._sends) ? curSp._sends : {}), list: [...(Array.isArray(curSp._sends?.list) ? curSp._sends.list : []), ...payload.sends] };
   if (Object.keys(payload.automation).length) {
     const au = { ...(isObj(curSp._automation) ? curSp._automation : {}) };
@@ -1619,6 +1810,7 @@ export function appendProjectStudios(cur, incoming, keep, { recolor = null } = {
 
   return {
     ...cur,
+    ...(outVoices || {}),
     studioParams: sp,
     manager: {
       ...cm,
@@ -1627,6 +1819,7 @@ export function appendProjectStudios(cur, incoming, keep, { recolor = null } = {
       regions: [...(Array.isArray(cm.regions) ? cm.regions : []), ...payload.regions],
       mods: [...(Array.isArray(cm.mods) ? cm.mods : []), ...payload.mods],
       scenes: [...(Array.isArray(cm.scenes) ? cm.scenes : []), ...payload.scenes],
+      stacks: [...(Array.isArray(cm.stacks) ? cm.stacks : []), ...payload.stacks],
     },
     ...(Array.isArray(incoming?.samples) ? { samples: incoming.samples } : {}),
   };
@@ -1687,6 +1880,8 @@ export function normalizeManagerState(raw, open = false) {
       tremolo: normalizeTremolo(i.tremolo),
       warp: normalizeWarp(i.warp, i.studio),
       take: normalizeTake(i.take),
+      // discretization spec of the track (modules/discretize.js validates it on use) / 트랙의 이산화 사양
+      ...(i.quant && typeof i.quant === 'object' ? { quant: JSON.parse(JSON.stringify(i.quant)) } : {}),
       ...(typeof i.ext === 'string' && i.ext ? { ext: i.ext } : {}),
     });
   }
@@ -1720,6 +1915,7 @@ export function normalizeManagerState(raw, open = false) {
   }
   m.mods = normalizeMods(raw.mods, ids); // Modulation matrix / 모듈레이션 매트릭스
   m.scenes = normalizeScenes(raw.scenes, ids); // Scenes / 씬
+  m.stacks = normalizeStacks(raw.stacks, ids); // Studio Stacks / 스튜디오 스택
   m.sceneQuant = SCENE_QUANT.includes(raw.sceneQuant) ? raw.sceneQuant : 'now';
   m.sceneFollow = SCENE_FOLLOW.includes(raw.sceneFollow) ? raw.sceneFollow : 'off';
   m.sceneWrite = raw.sceneWrite && Array.isArray(raw.sceneWrite.prev) ? raw.sceneWrite : null;
@@ -2216,6 +2412,28 @@ registerSelfCheck('Load → Add: incoming studios appended, ids kept unique', (a
     Object.assign(appState, createInitialState());
     a.ok(loadProjectData(twice).ok, 'result loads');
     a.equal(appState.manager.instances.length, 5);
+  });
+}, { group: 'state' });
+
+registerSelfCheck('Signal flow patch travels with the project, per studio', (a) => {
+  const vf = { custom: true, edges: [['voice-mod', 'discretize']] };
+  const df = { custom: true, edges: [['discretize', 'voice-mod']] };
+  const base = (sf) => ({ format: PROJECT_FORMAT, version: PROJECT_VERSION, voices: [{ id: 'v_x' }], studioParams: { draw: {}, field: {}, _signalFlow: sf }, manager: { instances: [], focus: {} } });
+  const file = base({ draw: vf, field: vf });
+  const only = filterProjectStudios(file, ['draw']);
+  a.equal(Object.keys(only.studioParams._signalFlow).join(), 'draw', 'filter keeps only the chosen studios');
+  a.ok(!('_signalFlow' in filterProjectStudios(file, ['glissando']).studioParams), 'none left → key removed');
+  const cur = base({ draw: df });
+  const added = appendProjectStudios(cur, file, ['draw', 'field']);
+  a.equal(JSON.stringify(added.studioParams._signalFlow.draw), JSON.stringify(df), 'Add: a studio already here keeps its patch');
+  a.equal(JSON.stringify(added.studioParams._signalFlow.field), JSON.stringify(vf), 'Add: a new studio brings its patch');
+  const back = mergeProjectStudios(cur, base({ field: vf }), ['draw', 'field']);
+  a.equal(Object.keys(back.studioParams._signalFlow).join(), 'field', 'go back: the chosen studios take the earlier patches');
+  withIsolatedState(() => {
+    Object.assign(appState, createInitialState());
+    a.ok(loadProjectData(file).ok);
+    const again = serializeProject({ samples: false });
+    a.equal(JSON.stringify(again.studioParams._signalFlow), JSON.stringify(file.studioParams._signalFlow), 'save → load round trip');
   });
 }, { group: 'state' });
 

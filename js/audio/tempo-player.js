@@ -15,6 +15,7 @@ import { t } from '../core/i18n.js';
 import { studioRates } from '../core/studio-tempo.js';
 import { applyTempoToVoices, applyTempoToFieldParams } from '../modules/tempo-manager.js';
 import { ensureAudioCtx, getAudioCtx, getPlayableTimeline, renderOfflineBuffer, encodeWav, triggerDownload, EXPORT_SAMPLE_RATE, TRANSPORT_FADE_SEC } from './audio-engine.js';
+import { glissLegato } from '../core/legato.js';
 import { getOutputBus, createOfflineOutput } from './output-bus.js';
 import { renderFieldBuffer, getFieldTimeline } from '../studios/field/field-audio.js';
 import { getFieldParams } from '../studios/field-studio.js';
@@ -67,7 +68,7 @@ function renderKey(studio, docR) {
 /** Render the studio at its pitch-preserving scale (no output stage). / 음고 유지 배율로 렌더 */
 async function renderAt(studio, docR, sampleRate) {
   if (studio === 'glissando') {
-    return renderOfflineBuffer({ voices: applyTempoToVoices(appState.voices, docR), sampleRate, voiceMod: glissParams()?.voiceMod ?? null, legato: appState.legatoJoin, glideMs: appState.joinGlideMs });
+    return renderOfflineBuffer({ voices: applyTempoToVoices(appState.voices, docR), sampleRate, voiceMod: glissParams()?.voiceMod ?? null, legatoCfg: glissLegato(glissParams()) });
   }
   if (studio === 'field') return renderFieldBuffer({ params: applyTempoToFieldParams(getFieldParams(), docR), sampleRate, outputStage: false });
   if (isClipStudio(studio)) return renderClipStudio(studio, clipParams(studio), sampleRate, { rate: docR });
@@ -239,20 +240,30 @@ export function tempoTransport(studio) {
   };
 }
 
-/** WAV of the studio at its tempo (output stage included). / 템포가 적용된 WAV */
-export async function exportTempoWav(studio, { download = true } = {}) {
+/**
+ * The studio's sound at its tempo, output stage included (what the header Play and Export WAV give); null = silent.
+ * Also the sound of a studio video (ui/studio-video.js). / 템포가 적용된 소리 (출력단 포함) — WAV·동영상 공용
+ */
+export async function renderTempoBuffer(studio, sampleRate = EXPORT_SAMPLE_RATE) {
   const pr = playRates(studio);
-  const buf = await renderAt(studio, pr.docR, EXPORT_SAMPLE_RATE);
-  if (!buf) return { ok: false, message: t('toast.noAudio') };
-  const len = Math.ceil((buf.duration / pr.v + 0.05) * EXPORT_SAMPLE_RATE);
+  const buf = await renderAt(studio, pr.docR, sampleRate);
+  if (!buf) return null;
+  const len = Math.ceil((buf.duration / pr.v + 0.05) * sampleRate);
   const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
-  const ctx = new Offline(2, len, EXPORT_SAMPLE_RATE);
+  const ctx = new Offline(2, len, sampleRate);
   const src = ctx.createBufferSource();
   src.buffer = buf;
   src.playbackRate.value = pr.v;
   src.connect(createOfflineOutput(ctx));
   src.start(0);
-  const out = await ctx.startRendering();
+  return ctx.startRendering();
+}
+
+/** WAV of the studio at its tempo (output stage included). / 템포가 적용된 WAV */
+export async function exportTempoWav(studio, { download = true } = {}) {
+  const pr = playRates(studio);
+  const out = await renderTempoBuffer(studio, EXPORT_SAMPLE_RATE);
+  if (!out) return { ok: false, message: t('toast.noAudio') };
   const wav = encodeWav(out);
   const filename = `${studio}_x${pr.rate.toFixed(2)}_T${out.duration.toFixed(2)}s.wav`;
   const blob = new Blob([wav], { type: 'audio/wav' });

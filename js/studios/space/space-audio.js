@@ -20,6 +20,7 @@
  * 재생 중 편집: 베이킹이 바뀌면 현재 플레이헤드에서 12 ms 크로스페이드로 다시 스케줄.
  */
 
+import { holdSeries, focusedPitchHook, eachBranch, vibratoFirst, vibThenDiscretize } from '../../modules/discretize.js';
 import { applyAdsrToCurve } from '../../core/adsr.js';
 import { timbreSpecAdsr } from '../../modules/timbre-spec.js';
 import { clamp } from '../../core/math-utils.js';
@@ -207,9 +208,13 @@ export function scheduleSpaceSource(ctx, dest, src, b, { nowTime, cueSec, nodes,
     if (nodes) nodes.push(node, mono);
     head = mono;
   } else {
-    if (pitchWarp) {
+    // Signal flow vibrato → Discretize: the curve is built without the discretization, finished below / 비브라토 → 이산화
+    const vf = vibratoFirst('space', pitchWarp, createVoiceModEvaluator(voiceMod, voiceModIndex(src.id), 69 + 12 * Math.log2(Math.max(10, freq[0]) / 440)));
+    const warp = vf ? vf.base : pitchWarp;
+    if (warp) {
+      if (warp.time && m > 1) { const held = holdSeries(freq, from / ts, docDur / (m - 1) / ts, warp.time); for (let i = 0; i < m; i++) freq[i] = held[i]; } // Discretize time axis / 이산화 시간 축
       // Manager Warp at the heard pitch (listener sec, Hz) / 매니저 곡률 (청취 시간, 들리는 주파수)
-      for (let i = 0; i < m; i++) freq[i] = clamp(pitchWarp((from + (i / (m - 1)) * docDur) / ts, freq[i]), 10, nyq);
+      for (let i = 0; i < m; i++) freq[i] = clamp(warp((from + (i / (m - 1)) * docDur) / ts, freq[i]), 10, nyq);
     }
     if (ampMask) {
       // Manager shape mask at the heard pitch (listener sec, Hz) / 매니저 모양 마스크 (청취 시간, 들리는 주파수)
@@ -228,7 +233,10 @@ export function scheduleSpaceSource(ctx, dest, src, b, { nowTime, cueSec, nodes,
     // is on, so every older render stays sample-identical.
     // 반사가 있으면 음원과 영상 사이의 위상이 곧 소리(콤)이므로 첫 샘플부터 주파수가 맞아야 함. 방이 켜진 경우에만 설정.
     if (phaseExact) osc.frequency.setValueAtTime(freq[0], 0);
-    osc.frequency.setValueCurveAtTime(voiceModFreqCurve(vm, freq, from - b.t0, docDur), t0, playDur);
+    const heard = vf
+      ? vibThenDiscretize(freq, vm, { vt0: from - b.t0, vdur: docDur, real0: from / ts, realDur: docDur / ts, disc: vf.disc })
+      : voiceModFreqCurve(vm, freq, from - b.t0, docDur);
+    osc.frequency.setValueCurveAtTime(heard, t0, playDur);
     amp.gain.setValueCurveAtTime(voiceModGainCurve(vm, gain, from - b.t0, docDur), t0, playDur);
     // Timbre lane: a second oscillator with timbre B, equal-power crossfade A ↔ B (only when the lane is on)
     // 음색 레인: 음색 B의 두 번째 오실레이터, A ↔ B 등전력 크로스페이드 (레인이 켜진 음원만)
@@ -237,7 +245,7 @@ export function scheduleSpaceSource(ctx, dest, src, b, { nowTime, cueSec, nodes,
       const oscB = ctx.createOscillator();
       oscB.setPeriodicWave(buildWave(ctx, src.timbreB));
       if (phaseExact) oscB.frequency.setValueAtTime(freq[0], 0);
-      oscB.frequency.setValueCurveAtTime(voiceModFreqCurve(vm, freq, from - b.t0, docDur), t0, playDur);
+      oscB.frequency.setValueCurveAtTime(heard, t0, playDur);
       const gA = ctx.createGain();
       const gB = ctx.createGain();
       gA.gain.setValueCurveAtTime(slice(b, 'morph', from, W.t1, m, (v) => Math.cos((clamp(v, 0, 1) * Math.PI) / 2)), t0, playDur);
@@ -577,7 +585,12 @@ function createReverb(ctx, dest, room, spatial, nodes) {
 }
 
 /** Schedule every audible source (live or offline). / 모든 발음 음원 스케줄 */
-export function scheduleSpace(ctx, dest, { params = getSpaceParams(), nowTime, cueSec, nodes, ampMask = null, pitchWarp = null, brightWarp = null, imports = null, ambix = null, arrayBus = null, liveArray = false, timeScale = 1 }) {
+/** scheduleSpace once per branch of the Signal flow (modules/discretize.js eachBranch: parallel patches are heard). / 시그널 플로우 가지마다 */
+export function scheduleSpace(ctx, dest, opts) {
+  return eachBranch('space', ctx, dest, (d) => scheduleSpaceBranch(ctx, d, opts), opts?.nodes);
+}
+
+function scheduleSpaceBranch(ctx, dest, { params = getSpaceParams(), nowTime, cueSec, nodes, ampMask = null, pitchWarp = null, brightWarp = null, imports = null, ambix = null, arrayBus = null, liveArray = false, timeScale = 1 }) {
   const { bake, audible } = getSpaceTimeline(params);
   const bufs = imports || liveImports(params, ctx.sampleRate);
   // Direction stage shared by every source: ambiX bus (export) or the virtual loudspeakers of the
@@ -746,7 +759,7 @@ const transport = createLiveTransport({
       node.connect(master);
       node.start(when, Math.max(0, fromSec));
       if (nodes) nodes.push(node);
-    } else scheduleSpace(ctx, master, { params, nowTime: when, cueSec: fromSec, nodes, liveArray: true });
+    } else scheduleSpace(ctx, master, { params, nowTime: when, cueSec: fromSec, nodes, liveArray: true, pitchWarp: focusedPitchHook('space') });
     return { key: audioKey(params, bake) };
   },
   onClear: () => { if (pendingRestart !== null) clearTimeout(pendingRestart); pendingRestart = null; },

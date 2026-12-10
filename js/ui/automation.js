@@ -11,6 +11,9 @@
  *   curvature) are shown under the Timeline, follow the drag live and can be typed or stepped with ▲ / ▼.
  *   Playback: while the transport plays, every lane that is on writes its value at the playhead into its
  *   slider's place in the document (control rate, ~3 per second, no undo steps), the way a DAW reads automation.
+ *   Choice (mode) parameters: a toolbox marks a row of option buttons with data-au-choice="<caption>" and each
+ *   button with data-au-value (and aria-pressed on the chosen one); its lane steps from option to option at
+ *   the nodes (no interpolation, no curves). / 선택형(모드) 파라미터: data-au-choice 버튼 줄, 노드에서 계단식 전환.
  *   In Glissando the write goes to the lane's own voice. It is heard wherever an edit while playing is heard
  *   (studios on the shared live transport, any studio at tempo ≠ 1); Glissando's own player reads its voices at Play. Model and maths: core/automation.js.
  * 계층 4 (ui): 공용 타임라인 모니터의 오토메이션. ◆ 오토메이션 → 모듈에 적용된 툴박스 → 파라미터 →
@@ -23,9 +26,12 @@ import { appState, dispatch, endHistoryGesture, withoutHistory, updateVoices } f
 import { StudioRegistry } from '../studios/registry.js';
 import { t, I18N } from '../core/i18n.js';
 import { clamp, roundTo, uid } from '../core/math-utils.js';
-import { AUTOMATION_KEY, normalizeLane, valueAt, segmentAt, snap, shape, handleOf, curvatureOf, MAX_NODES, diffLeaves, setPath } from '../core/automation.js';
+import { AUTOMATION_KEY, normalizeLane, valueAt, laneValueAt, choiceOf, segmentAt, snap, shape, handleOf, curvatureOf, MAX_NODES, MAX_CHOICES, diffLeaves, setPath } from '../core/automation.js';
 import { getToolChain } from './rack-layout.js';
 import { HELP_DB } from './option-inspector.js';
+import { isViewLane, viewKeyOf } from '../core/view-rotation.js';
+import { moduleMixSupported, moduleMixOf, setModuleMix } from '../studios/module-mix.js';
+import { isPlaying as glissandoPlaying, resyncPlayback as resyncGlissando, setPassEndHook, getPlayableTimeline } from '../audio/audio-engine.js';
 
 Object.assign(I18N.en, {
   'au.btn': '◆ Automation',
@@ -35,7 +41,8 @@ Object.assign(I18N.en, {
   'au.tools': 'Toolboxes applied',
   'au.noTools': 'No toolbox is switched on — switch one on in the module tray.',
   'au.params': 'Parameters',
-  'au.noParams': 'This toolbox has no continuous parameter (slider).',
+  'au.noParams': 'This toolbox has no parameter to automate (slider or mode).',
+  'au.choice': 'mode',
   'au.lanes': 'Lanes',
   'au.noLanes': 'No automation on this module yet — pick a parameter above.',
   'au.show': 'Show / hide the lane under the module',
@@ -50,6 +57,12 @@ Object.assign(I18N.en, {
   'au.empty': 'Double-click to add a node',
   'au.moved': (name) => `This studio-wide parameter was automated under “${name}” — its lane moved here.`,
   'au.missing': 'parameter not found (toolbox off or changed)',
+  'au.mixTool': 'Voice S / M',
+  'au.mixSolo': 'Solo',
+  'au.mixMute': 'Mute',
+  'au.mixOff': 'Off',
+  'au.mixOn': 'On',
+  'au.mixTip': 'Solo / mute this module along the timeline (switches at the nodes)',
 });
 Object.assign(I18N.ko, {
   'au.btn': '◆ 오토메이션',
@@ -59,7 +72,8 @@ Object.assign(I18N.ko, {
   'au.tools': '적용된 툴박스',
   'au.noTools': '켜진 툴박스가 없습니다 — 모듈 트레이에서 켜세요.',
   'au.params': '파라미터',
-  'au.noParams': '이 툴박스에는 연속 파라미터(슬라이더)가 없습니다.',
+  'au.noParams': '이 툴박스에는 오토메이션할 파라미터(슬라이더·모드)가 없습니다.',
+  'au.choice': '모드',
   'au.lanes': '레인',
   'au.noLanes': '이 모듈에는 아직 오토메이션이 없습니다 — 위에서 파라미터를 고르세요.',
   'au.show': '모듈 아래 레인 보이기 / 숨기기',
@@ -74,10 +88,16 @@ Object.assign(I18N.ko, {
   'au.empty': '더블클릭으로 노드 추가',
   'au.moved': (name) => `스튜디오 전체 파라미터라 “${name}” 아래에 있던 레인을 이 모듈로 옮겼습니다.`,
   'au.missing': '파라미터를 찾을 수 없음 (툴박스가 꺼졌거나 바뀜)',
+  'au.mixTool': '보이스 S / M',
+  'au.mixSolo': '솔로',
+  'au.mixMute': '뮤트',
+  'au.mixOff': '끔',
+  'au.mixOn': '켬',
+  'au.mixTip': '이 모듈의 솔로·뮤트를 타임라인을 따라 전환 (노드에서 바뀜)',
 });
 HELP_DB['app.automation'] = {
-  en: { title: 'Automation', summary: 'Move a toolbox parameter along the timeline: select a module, press ◆ Automation, pick one of the toolboxes applied to it, then a parameter — an envelope lane opens under the module in the Timeline.', detail: 'Double-click the lane to add a node, click the line to curve that segment (drag its ◇ handle to set how much), two-finger click (right click) a node to remove it (on a ◇: straight again), drag a node to move it in time and value. The selected node\'s time and value are shown under the Timeline while you drag; type them or use ▲ / ▼ (Shift = ×10). While playing, every lane that is on (●) writes its value at the playhead into the parameter about three times a second, without undo steps — like reading automation in a DAW. It is heard wherever an edit made while playing is heard (Draw, Field, Fractal, Grid, Tempo, and any studio played at a tempo other than 1); Glissando\'s normal player reads its voices when Play starts. In Glissando each lane drives its own voice; in the other studios most toolboxes are studio-wide, so one lane per parameter. Saved with the project.', formula: 'v = v₀ + (v₁ − v₀)·(e^{c·u} − 1)/(e^{c} − 1)' },
-  ko: { title: '오토메이션', summary: '툴박스 파라미터를 타임라인을 따라 움직입니다: 모듈을 선택하고 ◆ 오토메이션을 누른 뒤, 그 모듈에 적용된 툴박스와 파라미터를 고르면 타임라인의 모듈 아래에 엔벨로프 레인이 열립니다.', detail: '레인을 더블클릭하면 노드 추가, 선을 클릭하면 그 구간이 곡선이 되고(◇ 핸들을 끌어 곡률 조절), 노드를 두 손가락 클릭(오른쪽 클릭)하면 제거(◇에서는 다시 직선), 노드를 끌면 시간·값 이동. 선택한 노드의 시간과 값은 드래그하는 동안 타임라인 아래에 실시간으로 표시되며, 직접 입력하거나 ▲ / ▼로 조정합니다(Shift = ×10). 재생 중에는 켜진(●) 레인이 재생 헤드 위치의 값을 초당 약 3번 파라미터에 씁니다(실행 취소 기록 없음) — DAW의 오토메이션 읽기와 같습니다. 재생 중 편집이 들리는 곳에서 들립니다(드로우·필드·프랙탈·그리드·템포, 그리고 템포 1이 아닌 모든 스튜디오). 글리산도의 기본 플레이어는 재생을 시작할 때 보이스를 읽습니다. 글리산도에서는 레인마다 자기 보이스를 움직이고, 다른 스튜디오는 대부분 스튜디오 전체 툴박스라 파라미터마다 레인 하나입니다. 프로젝트에 저장됩니다.', formula: 'v = v₀ + (v₁ − v₀)·(e^{c·u} − 1)/(e^{c} − 1)' },
+  en: { title: 'Automation', summary: 'Move a toolbox parameter along the timeline: select a module, press ◆ Automation, pick one of the toolboxes applied to it, then a parameter — an envelope lane opens under the module in the Timeline.', detail: 'Double-click the lane to add a node, click the line to curve that segment (drag its ◇ handle to set how much), two-finger click (right click) a node to remove it (on a ◇: straight again), drag a node to move it in time and value. The selected node\'s time and value are shown under the Timeline while you drag; type them or use ▲ / ▼ (Shift = ×10). While playing, every lane that is on (●) writes its value at the playhead into the parameter about three times a second, without undo steps — like reading automation in a DAW. It is heard wherever an edit made while playing is heard (Draw, Field, Fractal, Grid, Tempo, and any studio played at a tempo other than 1); Glissando\'s normal player reads its voices when Play starts. In Glissando each lane drives its own voice; in the other studios most toolboxes are studio-wide, so one lane per parameter. Voice S / M (first in the toolbox list) gives every module its own Solo and Mute lanes: Off / On steps that switch at the nodes, checked every frame while playing (Glissando\'s own player picks the change up from the playhead); a module silenced by them stays in the Timeline as a dim row, so its lanes can still be edited. Saved with the project.', formula: 'v = v₀ + (v₁ − v₀)·(e^{c·u} − 1)/(e^{c} − 1)' },
+  ko: { title: '오토메이션', summary: '툴박스 파라미터를 타임라인을 따라 움직입니다: 모듈을 선택하고 ◆ 오토메이션을 누른 뒤, 그 모듈에 적용된 툴박스와 파라미터를 고르면 타임라인의 모듈 아래에 엔벨로프 레인이 열립니다.', detail: '레인을 더블클릭하면 노드 추가, 선을 클릭하면 그 구간이 곡선이 되고(◇ 핸들을 끌어 곡률 조절), 노드를 두 손가락 클릭(오른쪽 클릭)하면 제거(◇에서는 다시 직선), 노드를 끌면 시간·값 이동. 선택한 노드의 시간과 값은 드래그하는 동안 타임라인 아래에 실시간으로 표시되며, 직접 입력하거나 ▲ / ▼로 조정합니다(Shift = ×10). 재생 중에는 켜진(●) 레인이 재생 헤드 위치의 값을 초당 약 3번 파라미터에 씁니다(실행 취소 기록 없음) — DAW의 오토메이션 읽기와 같습니다. 재생 중 편집이 들리는 곳에서 들립니다(드로우·필드·프랙탈·그리드·템포, 그리고 템포 1이 아닌 모든 스튜디오). 글리산도의 기본 플레이어는 재생을 시작할 때 보이스를 읽습니다. 글리산도에서는 레인마다 자기 보이스를 움직이고, 다른 스튜디오는 대부분 스튜디오 전체 툴박스라 파라미터마다 레인 하나입니다. 보이스 S / M(툴박스 목록의 첫 항목)은 모듈마다 솔로·뮤트 레인을 줍니다: 끔 / 켬 계단이 노드에서 바뀌고 재생 중 매 프레임 확인합니다(글리산도 기본 플레이어는 재생 헤드 위치에서 바뀐 상태로 이어 재생). 이 레인으로 꺼진 모듈도 타임라인에 흐린 줄로 남아 레인을 계속 편집할 수 있습니다. 프로젝트에 저장됩니다.', formula: 'v = v₀ + (v₁ − v₀)·(e^{c·u} − 1)/(e^{c} − 1)' },
 };
 
 const CHIP = 'px-2 py-0.5 rounded-md text-[10.5px] border transition';
@@ -88,7 +108,7 @@ const STEP_BTN = 'px-1 leading-none rounded bg-slate-800 hover:bg-slate-700 bord
 const HIT = 7; // px / 노드·핸들 클릭 반경
 
 const ui = { open: false, tool: null, lane: null, node: -1, seg: -1 };
-let hooks = { redraw: () => {}, toast: () => {}, pos: null };
+let hooks = { redraw: () => {}, toast: () => {}, pos: null, renderView: null };
 let els = null;
 
 const mk = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
@@ -108,7 +128,7 @@ export function lanesOf(studio) {
 }
 
 /** Edit the lanes of a studio. history: an undo step; silent: no app render (live drag). / 레인 편집 */
-function editLanes(studio, fn, { history = true, silent = false, coalesceKey = null } = {}) {
+export function editLanes(studio, fn, { history = true, silent = false, coalesceKey = null } = {}) {
   dispatch({
     type: 'automation/set',
     history,
@@ -119,14 +139,19 @@ function editLanes(studio, fn, { history = true, silent = false, coalesceKey = n
       const all = { ...(st.studioParams?.[AUTOMATION_KEY] || {}) };
       const lanes = lanesOf(studio).map((l) => ({ ...l, nodes: l.nodes.map((n) => ({ ...n })) }));
       fn(lanes);
-      all[studio] = { lanes };
+      all[studio] = { ...(all[studio] || {}), lanes }; // other fields stay (view-rotation settings) / 다른 필드 유지
       st.studioParams = { ...(st.studioParams || {}), [AUTOMATION_KEY]: all };
     },
   });
   if (silent) hooks.redraw();
 }
 
-const laneById = (studio, id) => lanesOf(studio).find((l) => l.id === id) || null;
+/** The lane the gestures act on (view-rotation lanes: ui/view-rotation.js). / 선택된 레인 */
+export const selectedLaneId = () => ui.lane;
+
+export const laneById = (studio, id) => lanesOf(studio).find((l) => l.id === id) || null;
+/** Where the lane `id` is kept: the studio, or the studio's view-rotation key (core/view-rotation.js). / 레인이 저장된 키 */
+const keyOfLane = (studio, id) => (id && !laneById(studio, id) && laneById(viewKeyOf(studio), id) ? viewKeyOf(studio) : studio);
 
 /** Lanes shown under a module in the Timeline. / 모듈 아래에 보이는 레인 */
 export function shownLanes(studio, mod) {
@@ -164,8 +189,34 @@ export function paramsOf(node) {
     const label = captionOf(r) || `#${i + 1}`;
     out.push({ pid: `${i}|${label}`, label, min, max, step: Number(r.step) > 0 ? Number(r.step) : 0, range: r });
   });
+  // choice (mode) rows: data-au-choice + buttons with data-au-value / 선택형(모드) 버튼 줄
+  [...node.querySelectorAll('[data-au-choice]')].forEach((g, i) => {
+    const hidden = g.closest('.hidden');
+    if (hidden && hidden !== node && node.contains(hidden)) return;
+    const buttons = [...g.querySelectorAll('[data-au-value]')].slice(0, MAX_CHOICES);
+    if (buttons.length < 2) return;
+    const label = g.dataset.auChoice || captionOf(g) || `${t('au.choice')} ${i + 1}`;
+    const choices = buttons.map((b) => ({ v: b.dataset.auValue, label: b.textContent.trim() || b.dataset.auValue }));
+    out.push({ pid: `c${i}|${label}`, label, min: 0, max: choices.length - 1, step: 1, choices, group: g, buttons });
+  });
   return out;
 }
+
+/**
+ * Voice S / M: a toolbox of its own (key MIX_TOOL) in every studio with S / M per module (studios/module-mix.js).
+ * Its two parameters are choice lanes Off / On; they write the module's solo / mute, one lane per module.
+ * 보이스 S / M: 모듈별 솔로·뮤트 (끔 / 켬 선택형 레인), 모듈마다 레인 하나.
+ */
+export const MIX_TOOL = '@mix';
+const isMixLane = (lane) => lane?.tool === MIX_TOOL;
+function mixParams() {
+  const choices = [{ v: 'off', label: t('au.mixOff') }, { v: 'on', label: t('au.mixOn') }];
+  return ['solo', 'mute'].map((f) => ({ pid: f, label: t(f === 'solo' ? 'au.mixSolo' : 'au.mixMute'), min: 0, max: 1, step: 1, choices, mix: f }));
+}
+const mixTool = () => ({ key: MIX_TOOL, title: t('au.mixTool'), node: null, mix: true });
+
+/** Index of the chosen option of a choice row (aria-pressed), or -1. / 선택된 선택지 번호 */
+const chosenIndex = (p) => p.buttons.findIndex((b) => b.getAttribute('aria-pressed') === 'true');
 
 /** The switched-on toolboxes of the studio on screen (what a module's signal runs through). / 적용된 툴박스 */
 function appliedTools(studio) {
@@ -182,14 +233,66 @@ function toolNode(studio, key) {
 
 /** The slider a lane drives (exact id, else the same label, else the same place). / 레인이 움직이는 슬라이더 */
 function findParam(studio, lane) {
+  if (isMixLane(lane)) return moduleMixSupported(studio) ? mixParams().find((p) => p.pid === lane.pid) || null : null;
   const list = paramsOf(toolNode(studio, lane.tool));
-  const [idx] = lane.pid.split('|');
-  return list.find((p) => p.pid === lane.pid) || list.find((p) => p.label === lane.label) || list[Number(idx)] || null;
+  const kind = list.filter((p) => !!p.choices === !!lane.choices); // a slider lane never drives a mode row / 종류가 같은 것만
+  return kind.find((p) => p.pid === lane.pid) || kind.find((p) => p.label === lane.label) || kind.find((p) => sameParam(lane, p)) || null;
 }
+
+/**
+ * The same parameter in another language: the names in pid / label are the words shown when the lane was
+ * made, so a mode row is matched by its option values and a slider by its place in the toolbox.
+ * 다른 언어에서도 같은 파라미터: 이름은 레인을 만들 때의 표시 언어이므로 선택형은 선택지 값, 슬라이더는 위치로 맞춤.
+ */
+function sameParam(lane, p) {
+  if (lane.pid === p.pid) return true;
+  if (lane.tool === MIX_TOOL || p.mix) return false; // Solo and Mute have the same options: matched by id only / 솔로·뮤트는 id로만
+  if (!!lane.choices !== !!p.choices) return false;
+  if (lane.choices) return lane.choices.map((c) => c.v).join('\u0001') === p.choices.map((c) => c.v).join('\u0001');
+  return lane.pid.split('|')[0] === p.pid.split('|')[0];
+}
+
+/**
+ * A lane's names in the language shown now: toolbox title, parameter, option names, read from the toolbox
+ * on screen (the stored words — the language at creation — when it is not mounted).
+ * 지금 언어의 레인 이름 (툴박스 제목·파라미터·선택지): 화면의 툴박스에서 읽고, 없으면 저장된 이름.
+ */
+const nameCache = new Map(); // lane id → { lang, tool, label, choices }
+function namesOf(studio, lane) {
+  const lang = appState.lang;
+  const hit = nameCache.get(lane.id);
+  if (hit && hit.lang === lang && hit.pid === lane.pid) return hit;
+  const tool = isMixLane(lane) ? t('au.mixTool') : appliedTools(studio).find((x) => x.key === lane.tool)?.title || null;
+  const p = findParam(studio, lane);
+  const out = {
+    lang,
+    pid: lane.pid,
+    tool: tool || lane.toolTitle,
+    label: p?.label || lane.label,
+    choices: lane.choices ? lane.choices.map((c) => p?.choices?.find((q) => q.v === c.v)?.label || c.label) : null,
+  };
+  if (p && tool) nameCache.set(lane.id, out); // only a full read is kept / 완전히 읽힌 것만 보관
+  return out;
+}
+/** Name of a choice lane's option for a node value, in the language shown now. / 선택지 이름 (현재 언어) */
+const choiceName = (studio, lane, v) => {
+  const c = choiceOf(lane, v);
+  const k = lane.choices.indexOf(c);
+  return namesOf(studio, lane).choices?.[k] ?? c.label;
+};
 
 function currentValue(studio, lane) {
   const p = findParam(studio, lane);
-  return p ? Number(p.range.value) : null;
+  if (!p) return null;
+  if (p.mix) { const m = moduleMixOf(studio, lane.mod); return m ? (m[p.mix] ? 1 : 0) : null; }
+  if (p.choices) { const i = chosenIndex(p); return i >= 0 ? i : null; }
+  return Number(p.range.value);
+}
+
+/** Press option `i` of a choice row (the toolbox's own click handler edits the document). / 선택지 누르기 */
+function pressChoice(p, i) {
+  const b = p.buttons[clamp(Math.round(i), 0, p.buttons.length - 1)];
+  if (b && b.getAttribute('aria-pressed') !== 'true') b.click();
 }
 
 // ==========================================================================
@@ -216,6 +319,22 @@ function nudgeSlider(range, value) {
 function probePath(studio, mod, p) {
   const before = JSON.parse(JSON.stringify(docOf(studio, mod)));
   if (!before) return null;
+  if (p.choices) {
+    // press another option, look for the one string that took its value, press the old one again
+    // 다른 선택지를 눌러 그 값이 된 문자열 하나를 찾고 원래 선택지로 되돌림
+    const old = chosenIndex(p);
+    if (old < 0) return null;
+    const other = old === 0 ? 1 : 0;
+    let path = null;
+    withoutHistory(() => {
+      pressChoice(p, other);
+      const diffs = diffLeaves(before, docOf(studio, mod));
+      if (diffs.length === 1 && diffs[0].val === p.choices[other].v) path = diffs[0].path;
+      pressChoice(p, old);
+    });
+    endHistoryGesture();
+    return path;
+  }
   const old = Number(p.range.value);
   const d = p.step > 0 ? p.step : (p.max - p.min) / 100;
   let path = null;
@@ -230,7 +349,34 @@ function probePath(studio, mod, p) {
   return path;
 }
 
+// Glissando's player ends a pass with the last voice that sounds: with S / M lanes a voice silent now may be
+// switched on later, so a pass runs to the end of every voice. / S / M 레인이 있으면 모든 보이스 끝까지 재생
+setPassEndHook(() => {
+  if (!lanesOf('glissando').some((l) => isMixLane(l) && l.on && l.nodes.length)) return 0;
+  return getPlayableTimeline((appState.voices || []).map((v) => ({ ...v, solo: false, muted: false }))).endSec;
+});
+
+let resyncQueued = false;
+/** Glissando's own player schedules its voices at Play: pick an S / M change up from the playhead (once per frame). */
+function queueGlissandoResync() {
+  if (resyncQueued || !glissandoPlaying()) return;
+  resyncQueued = true;
+  queueMicrotask(() => { resyncQueued = false; resyncGlissando(); });
+}
+
 function writeParam(studio, lane, value) {
+  if (isMixLane(lane)) {
+    const on = choiceOf(lane, value)?.v === 'on';
+    const before = moduleMixOf(studio, lane.mod);
+    if (!before) return false;
+    if (before[lane.pid] === on) return true;
+    let ok = false;
+    withoutHistory(() => { ok = setModuleMix(studio, lane.mod, lane.pid, on, { history: false }); });
+    if (ok && studio === 'glissando') queueGlissandoResync();
+    return ok;
+  }
+  const choice = choiceOf(lane, value);
+  if (choice) value = choice.v; // a choice lane writes the option's value / 선택형은 선택지 값을 씀
   if (lane.path) {
     let ok = false;
     withoutHistory(() => {
@@ -251,6 +397,13 @@ function writeParam(studio, lane, value) {
   if (studio === 'glissando' && appState.activeVoiceId !== lane.mod) return false;
   const p = findParam(studio, lane);
   if (!p) return false;
+  if (p.choices) {
+    const i = p.choices.findIndex((c) => c.v === value);
+    if (i < 0) return false;
+    withoutHistory(() => pressChoice(p, i));
+    endHistoryGesture();
+    return true;
+  }
   withoutHistory(() => nudgeSlider(p.range, value));
   return true;
 }
@@ -270,13 +423,16 @@ export function tickAutomation(studio) {
   const now = performance.now();
   // ~3 writes per second: slower than the edit-while-playing debounce (140 ms live transport, 220 ms tempo
   // player), so each step is re-scheduled and heard / 초당 약 3번: 재생 중 편집 대기보다 느려 단계마다 반영
-  if (wasPlaying && now - tickAt < 300) return;
+  // Voice S / M lanes are checked every frame: they only write when they switch, and late is heard.
+  // 보이스 S / M 레인은 매 프레임 확인 (바뀔 때만 씀, 늦으면 들림)
+  const due = !wasPlaying || now - tickAt >= 300;
   wasPlaying = true;
-  tickAt = now;
+  if (due) tickAt = now;
   const sec = Math.max(0, Number(tr.playheadSec) || 0);
   for (const lane of lanesOf(studio)) {
-    if (!lane.on || !lane.nodes.length) continue;
-    const v = snap(valueAt(lane.nodes, sec), lane);
+    if (!lane.on || !lane.nodes.length || isViewLane(lane)) continue; // view rotation is read by the 3-D view itself / 시점 회전은 3D 뷰가 직접 읽음
+    if (!due && !isMixLane(lane)) continue;
+    const v = snap(laneValueAt(lane, sec), lane);
     const last = applied.get(lane.id);
     if (last !== undefined && Math.abs(last - v) < Math.max(1e-9, (lane.max - lane.min) * 1e-4)) continue;
     if (writeParam(studio, lane, v)) applied.set(lane.id, v);
@@ -296,36 +452,43 @@ export function drawLane(g, studio, lane, color, geo) {
   const sel = ui.lane === lane.id;
   const Y = (v) => y0 + h - 4 - ((v - lane.min) / (lane.max - lane.min)) * (h - 8);
   g.save();
-  g.fillStyle = sel ? 'rgba(76, 29, 149, .22)' : 'rgba(15, 23, 42, .85)';
+  g.fillStyle = sel ? 'rgba(76, 29, 149, .22)' : 'rgba(18, 21, 27, .85)';
   g.fillRect(0, y0, x1 + 8, h);
-  g.strokeStyle = sel ? 'rgba(167, 139, 250, .6)' : '#1e293b';
+  g.strokeStyle = sel ? 'rgba(167, 139, 250, .6)' : '#1e232b';
   g.lineWidth = 1;
   g.beginPath(); g.moveTo(0, y0 + 0.5); g.lineTo(x1 + 8, y0 + 0.5); g.stroke();
   // centre guide + labels / 가운데 선 + 라벨
   g.setLineDash([2, 4]);
-  g.strokeStyle = '#334155';
+  g.strokeStyle = '#2f3641';
   g.beginPath(); g.moveTo(x0, Y((lane.min + lane.max) / 2) + 0.5); g.lineTo(x1, Y((lane.min + lane.max) / 2) + 0.5); g.stroke();
   g.setLineDash([]);
   g.font = '9.5px ui-monospace, monospace';
-  g.fillStyle = lane.on ? '#c4b5fd' : '#64748b';
-  const missing = !lane.path && !findParam(studio, lane);
-  g.fillText(`◆ ${lane.toolTitle} › ${lane.label}${lane.on ? '' : ' (off)'}${missing ? ` — ${t('au.missing')}` : ''}`, x0 + 3, y0 + 10);
-  g.fillStyle = '#475569';
-  const fmt = (v) => `${+roundTo(v, 3)}`;
+  g.fillStyle = lane.on ? '#c4b5fd' : '#6b7482';
+  const view = isViewLane(lane);
+  const missing = !view && !lane.path && !findParam(studio, lane);
+  const nm = view ? null : namesOf(studio, lane);
+  g.fillText(`${view ? '⟳' : '◆'} ${view ? t('vr.title') : nm.tool} › ${view ? lane.label : nm.label}${view ? ' (°)' : ''}${lane.on ? '' : ' (off)'}${missing ? ` — ${t('au.missing')}` : ''}`, x0 + 3, y0 + 10);
+  g.fillStyle = '#4a5361';
+  const fmt = (v) => (lane.choices ? choiceName(studio, lane, v) : `${+roundTo(v, 3)}`);
   g.fillText(fmt(lane.max), x1 - g.measureText(fmt(lane.max)).width - 2, y0 + 10);
   g.fillText(fmt(lane.min), x1 - g.measureText(fmt(lane.min)).width - 2, y0 + h - 3);
+  if (lane.choices) {
+    // one faint guide per option / 선택지마다 옅은 안내선
+    g.strokeStyle = '#232933';
+    for (let k = 1; k < lane.choices.length - 1; k++) { g.beginPath(); g.moveTo(x0, Y(k) + 0.5); g.lineTo(x1, Y(k) + 0.5); g.stroke(); }
+  }
   const nodes = lane.nodes;
   g.strokeStyle = color;
   g.lineWidth = sel ? 1.8 : 1.3;
   g.globalAlpha = lane.on ? 1 : 0.45;
   if (!nodes.length) {
-    const cur = currentValue(studio, lane);
+    const cur = view ? 0 : currentValue(studio, lane);
     if (cur != null) {
       g.setLineDash([4, 3]);
       g.beginPath(); g.moveTo(x0, Y(cur)); g.lineTo(x1, Y(cur)); g.stroke();
       g.setLineDash([]);
     }
-    g.fillStyle = '#94a3b8';
+    g.fillStyle = '#939ba8';
     g.fillText(t('au.empty'), (x0 + x1) / 2 - 50, y0 + h / 2 + 3);
     g.restore();
     return;
@@ -333,6 +496,19 @@ export function drawLane(g, studio, lane, color, geo) {
   g.beginPath();
   g.moveTo(x0, Y(nodes[0].v));
   g.lineTo(X(nodes[0].t), Y(nodes[0].v));
+  if (lane.choices) {
+    // steps: each option holds until the next node, its name on the step / 계단: 다음 노드까지 유지, 계단 위에 이름
+    for (let i = 1; i < nodes.length; i++) { g.lineTo(X(nodes[i].t), Y(nodes[i - 1].v)); g.lineTo(X(nodes[i].t), Y(nodes[i].v)); }
+    g.lineTo(x1, Y(nodes[nodes.length - 1].v));
+    g.stroke();
+    g.fillStyle = color;
+    for (let i = 0; i < nodes.length; i++) {
+      const xa = X(nodes[i].t) + 5;
+      const xb = i < nodes.length - 1 ? X(nodes[i + 1].t) - 3 : x1 - 40;
+      const name = choiceName(studio, lane, nodes[i].v);
+      if (xb - xa > g.measureText(name).width) g.fillText(name, xa, Math.max(y0 + 20, Y(nodes[i].v) - 3));
+    }
+  } else {
   for (let i = 0; i < nodes.length - 1; i++) {
     const a = nodes[i];
     const b = nodes[i + 1];
@@ -344,8 +520,9 @@ export function drawLane(g, studio, lane, color, geo) {
   }
   g.lineTo(x1, Y(nodes[nodes.length - 1].v));
   g.stroke();
-  // curve handles ◇ / 곡률 핸들
-  for (let i = 0; i < nodes.length - 1; i++) {
+  }
+  // curve handles ◇ (none on a choice lane) / 곡률 핸들 (선택형 레인은 없음)
+  for (let i = 0; i < (lane.choices ? 0 : nodes.length - 1); i++) {
     const a = nodes[i];
     const b = nodes[i + 1];
     if (Math.abs(b.v - a.v) < 1e-12 || X(b.t) - X(a.t) < 14) continue;
@@ -355,7 +532,7 @@ export function drawLane(g, studio, lane, color, geo) {
     const hx = X((a.t + b.t) / 2);
     const hy = Y(a.v + (b.v - a.v) * handleOf(a.c));
     g.globalAlpha = (curved || on ? 1 : 0.5) * (lane.on ? 1 : 0.45);
-    g.fillStyle = on ? '#fde68a' : '#0f172a';
+    g.fillStyle = on ? '#fde68a' : '#12151b';
     g.strokeStyle = on ? '#f59e0b' : color;
     g.lineWidth = 1.2;
     g.beginPath(); g.moveTo(hx, hy - 4.5); g.lineTo(hx + 4.5, hy); g.lineTo(hx, hy + 4.5); g.lineTo(hx - 4.5, hy); g.closePath();
@@ -366,16 +543,40 @@ export function drawLane(g, studio, lane, color, geo) {
   nodes.forEach((n, i) => {
     const on = sel && ui.node === i;
     g.fillStyle = on ? '#ffffff' : color;
-    g.strokeStyle = on ? '#a78bfa' : '#0f172a';
+    g.strokeStyle = on ? '#a78bfa' : '#12151b';
     g.lineWidth = on ? 2 : 1;
     g.beginPath(); g.arc(X(n.t), Y(n.v), on ? 4.5 : 3.5, 0, Math.PI * 2); g.fill(); g.stroke();
   });
   // value now (while playing) / 재생 중 현재 값
   const tr = appState.transport || {};
   if (tr.playing && Number.isFinite(tr.playheadSec)) {
-    const v = valueAt(nodes, tr.playheadSec);
+    const v = laneValueAt(lane, tr.playheadSec);
     g.fillStyle = '#f43f5e';
     g.beginPath(); g.arc(X(Math.min(geo.T, tr.playheadSec)), Y(v), 2.5, 0, Math.PI * 2); g.fill();
+  } else if (view && Number.isFinite(tr.cueSec) && tr.cueSec <= geo.T) {
+    // stopped: the 3-D view shows the rotation at the cue / 정지 중: 3D 뷰는 큐 위치의 회전을 보여 줌
+    g.fillStyle = '#fbbf24';
+    g.beginPath(); g.arc(X(Math.max(0, tr.cueSec)), Y(valueAt(nodes, Math.max(0, tr.cueSec))), 2.5, 0, Math.PI * 2); g.fill();
+  }
+  if (view && geo.loop > 0) {
+    // repeat mode: only the first period is read — the rest is dimmed, the dot runs inside the period
+    // 반복 모드: 첫 주기만 읽음 — 나머지는 흐리게, 점은 주기 안에서 움직임
+    const xp = X(Math.min(geo.T, geo.loop));
+    g.globalAlpha = 1;
+    g.fillStyle = 'rgba(11, 13, 17, .72)';
+    g.fillRect(xp, y0 + 1, x1 + 8 - xp, h - 1);
+    g.strokeStyle = '#38bdf8';
+    g.setLineDash([3, 3]);
+    g.beginPath(); g.moveTo(xp + 0.5, y0 + 1); g.lineTo(xp + 0.5, y0 + h); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = '#38bdf8';
+    g.fillText(`↻ ${+roundTo(geo.loop, 2)}s`, Math.min(xp + 4, x1 - 44), y0 + h - 4);
+    const now = tr.playing && Number.isFinite(tr.playheadSec) ? tr.playheadSec : tr.cueSec;
+    if (Number.isFinite(now) && now >= geo.loop) {
+      const tw = now % geo.loop;
+      g.fillStyle = '#f43f5e';
+      g.beginPath(); g.arc(X(tw), Y(valueAt(nodes, tw)), 2.5, 0, Math.PI * 2); g.fill();
+    }
   }
   g.restore();
 }
@@ -403,6 +604,7 @@ function hitNode(row, x, y) {
 function hitHandle(row, x, y) {
   const { Y, X } = geoFns(row);
   const ns = row.lane.nodes;
+  if (row.lane.choices) return -1; // steps have no curve / 계단은 곡률 없음
   for (let i = 0; i < ns.length - 1; i++) {
     const a = ns[i];
     const b = ns[i + 1];
@@ -413,11 +615,11 @@ function hitHandle(row, x, y) {
   return -1;
 }
 
-function selectLane(lane, node = -1, seg = -1) {
+export function selectLane(lane, node = -1, seg = -1) {
   ui.lane = lane?.id || null;
   ui.node = node;
   ui.seg = seg;
-  if (lane) ui.tool = lane.tool;
+  if (lane && !isViewLane(lane)) ui.tool = lane.tool;
 }
 
 let click = null; // pending single click on the line (curving waits for a possible double-click) / 대기 중인 단일 클릭
@@ -483,6 +685,7 @@ function onDragMove(ev) {
     }
   }, { history: false, silent: true });
   drag.row = { ...drag.row, lane: laneById(studio, id) || drag.row.lane };
+  if (isViewLane(drag.row.lane)) hooks.renderView?.(); // the 3-D view follows the drag / 3D 뷰가 드래그를 따라감
   renderReadout(studio);
 }
 
@@ -490,7 +693,7 @@ function onDragMove(ev) {
 function curveAt(studio, row, x) {
   const { Tof } = geoFns(row);
   const lane = laneById(studio, row.lane.id);
-  if (!lane) return;
+  if (!lane || lane.choices) return;
   const s = segmentAt(lane.nodes, Tof(x));
   if (s < 0) return;
   selectLane(lane, -1, s);
@@ -574,16 +777,16 @@ function row(label, children) {
 
 /** Pick a parameter: open (or create) its lane under the module. / 파라미터 선택 → 레인 */
 function pickParam(studio, mod, modName, tool, p) {
-  const wide = studio !== 'glissando'; // other studios: toolboxes are studio-wide / 다른 스튜디오: 스튜디오 전체
-  const same = lanesOf(studio).find((l) => l.tool === tool.key && l.pid === p.pid && (wide || l.mod === mod));
+  const wide = studio !== 'glissando' && !tool.mix; // other studios: toolboxes are studio-wide; S / M is per module / 다른 스튜디오: 스튜디오 전체 (S / M은 모듈별)
+  const same = lanesOf(studio).find((l) => l.tool === tool.key && sameParam(l, p) && (wide || l.mod === mod));
   if (same) {
     const from = same.mod;
     editLanes(studio, (lanes) => { const l = lanes.find((q) => q.id === same.id); if (l) { l.mod = mod; l.show = true; } });
     if (from !== mod && hooks.nameOf) hooks.toast(t('au.moved', hooks.nameOf(from) || from));
     selectLane(laneById(studio, same.id));
   } else {
-    const path = probePath(studio, mod, p);
-    const lane = { id: uid('auto'), mod, tool: tool.key, toolTitle: tool.title, pid: p.pid, label: p.label, min: p.min, max: p.max, step: p.step, on: true, show: true, path, nodes: [] };
+    const path = tool.mix ? null : probePath(studio, mod, p);
+    const lane = { id: uid('auto'), mod, tool: tool.key, toolTitle: tool.title, pid: p.pid, label: p.label, min: p.min, max: p.max, step: p.step, choices: p.choices || null, on: true, show: true, path, nodes: [] };
     editLanes(studio, (lanes) => lanes.push(lane));
     selectLane(lane);
   }
@@ -601,14 +804,14 @@ export function renderAutomationUI(studio, mod, modName) {
   btn.textContent = t('au.btn');
   const open = ui.open && can;
   picker.classList.toggle('hidden', !open);
-  if (ui.lane && !laneById(studio, ui.lane)) selectLane(null);
+  if (ui.lane && !laneById(keyOfLane(studio, ui.lane), ui.lane)) selectLane(null);
   if (open) {
-    const tools = appliedTools(studio);
+    const tools = [...(moduleMixSupported(studio) ? [mixTool()] : []), ...appliedTools(studio)];
     if (ui.tool && !tools.some((x) => x.key === ui.tool)) ui.tool = null;
-    if (!ui.tool && tools.length) ui.tool = tools[0].key;
+    if (!ui.tool && tools.length) ui.tool = (tools.find((x) => !x.mix) || tools[0]).key; // a toolbox first, S / M when none / 툴박스 우선
     const lanes = lanesOf(studio).filter((l) => l.mod === mod);
     const tool = tools.find((x) => x.key === ui.tool);
-    const params = tool ? paramsOf(tool.node) : [];
+    const params = tool ? (tool.mix ? mixParams() : paramsOf(tool.node)) : [];
     const sig = [studio, mod, appState.lang, ui.tool, ui.lane, tools.map((x) => `${x.key}:${x.title}`).join(','), params.map((p) => p.pid).join(','), lanes.map((l) => `${l.id}:${l.pid}:${l.on}:${l.show}:${l.nodes.length}`).join(',')].join('§');
     if (els.sig !== sig) {
       els.sig = sig;
@@ -621,16 +824,17 @@ export function renderAutomationUI(studio, mod, modName) {
         return b;
       });
       const paramChips = params.map((p) => {
-        const has = lanes.find((l) => l.tool === ui.tool && l.pid === p.pid);
-        const b = mk('button', has ? CHIP_ON : CHIP_OFF, `${has ? '◆ ' : ''}${p.label}`);
+        const has = lanes.find((l) => l.tool === ui.tool && sameParam(l, p));
+        const b = mk('button', has ? CHIP_ON : CHIP_OFF, `${has ? '◆ ' : ''}${p.choices ? '▤ ' : ''}${p.label}`);
         b.type = 'button';
-        b.title = `${p.min} … ${p.max}${p.step ? ` (step ${p.step})` : ''}`;
+        b.title = p.mix ? t('au.mixTip') : p.choices ? p.choices.map((c) => c.label).join(' · ') : `${p.min} … ${p.max}${p.step ? ` (step ${p.step})` : ''}`;
         b.addEventListener('click', () => pickParam(studio, mod, modName, tool, p));
         return b;
       });
       const laneChips = lanes.map((l) => {
         const box = mk('span', `inline-flex items-center gap-0.5 rounded-md border px-1 ${l.id === ui.lane ? 'border-violet-400/70 bg-violet-600/20' : 'border-slate-700 bg-slate-900'}`);
-        const name = mk('button', 'text-[10.5px] text-slate-200 px-0.5', `${l.toolTitle} › ${l.label}`);
+        const nl = namesOf(studio, l);
+        const name = mk('button', 'text-[10.5px] text-slate-200 px-0.5', `${nl.tool} › ${nl.label}`);
         name.type = 'button';
         name.addEventListener('click', () => { selectLane(l); if (!l.show) editLanes(studio, (ls) => { const q = ls.find((z) => z.id === l.id); if (q) q.show = true; }); hooks.redraw(); });
         const on = mk('button', `text-[10px] px-0.5 ${l.on ? 'text-rose-300' : 'text-slate-500'}`, l.on ? '●' : '○');
@@ -700,9 +904,10 @@ function setNode(studio, laneId, i, patch) {
 /** The selected node (or segment) under the Timeline; follows drags live. / 선택한 노드 표시 */
 export function renderReadout(studio) {
   if (!els) return;
+  studio = keyOfLane(studio, ui.lane);
   const box = els.readout;
   const lane = ui.lane ? laneById(studio, ui.lane) : null;
-  const show = !!lane && ui.open;
+  const show = !!lane && (ui.open || isViewLane(lane));
   box.classList.toggle('hidden', !show);
   if (!show) return;
   const i = ui.node;
@@ -716,6 +921,7 @@ export function renderReadout(studio) {
     for (const inp of box.querySelectorAll('[data-au-coord]')) {
       if (document.activeElement === inp) continue;
       const k = inp.dataset.auCoord;
+      if (inp.tagName === 'SELECT') { if (n) inp.value = String(Math.round(n.v)); continue; }
       const val = k === t('au.time') ? n?.t : k === t('au.value') ? n?.v : lane.nodes[s]?.c;
       if (val !== undefined) inp.value = String(roundTo(val, k === t('au.time') ? 3 : k === t('au.value') ? vDig : 2));
     }
@@ -724,15 +930,25 @@ export function renderReadout(studio) {
     return;
   }
   box.dataset.sig = sig;
-  const parts = [mk('span', 'font-semibold text-violet-200', `◆ ${lane.toolTitle} › ${lane.label}`)];
+  const parts = [mk('span', 'font-semibold text-violet-200', isViewLane(lane) ? `⟳ ${t('vr.title')} › ${lane.label} (°)` : `◆ ${namesOf(studio, lane).tool} › ${namesOf(studio, lane).label}`)];
   if (n) {
     const lbl = mk('span', 'font-mono text-slate-300', t('au.node', i + 1, lane.nodes.length));
     lbl.dataset.auCur = '1';
-    parts.push(lbl,
-      coord(t('au.time'), n.t, 0.01, 3, (v) => setNode(studio, lane.id, i, { t: v })),
-      coord(t('au.value'), n.v, vStep, vDig, (v) => setNode(studio, lane.id, i, { v })));
+    parts.push(lbl, coord(t('au.time'), n.t, 0.01, 3, (v) => setNode(studio, lane.id, i, { t: v })));
+    if (lane.choices) {
+      // a mode node: pick its option by name / 모드 노드: 이름으로 선택지 고르기
+      const sel = mk('select', 'px-1 py-0.5 rounded bg-slate-950 border border-slate-700 text-[11px] text-violet-200');
+      sel.dataset.auCoord = t('au.value');
+      lane.choices.forEach((c, k) => { const o = mk('option', '', namesOf(studio, lane).choices?.[k] ?? c.label); o.value = String(k); sel.append(o); });
+      sel.value = String(Math.round(n.v));
+      sel.addEventListener('keydown', (e) => e.stopPropagation());
+      sel.addEventListener('change', () => setNode(studio, lane.id, i, { v: Number(sel.value) }));
+      const wrap = mk('span', 'inline-flex items-center gap-1');
+      wrap.append(mk('span', 'text-slate-400', t('au.choice')), sel);
+      parts.push(wrap);
+    } else parts.push(coord(t('au.value'), n.v, vStep, vDig, (v) => setNode(studio, lane.id, i, { v })));
   }
-  if (s >= 0) {
+  if (s >= 0 && !lane.choices) {
     parts.push(mk('span', 'font-mono text-slate-500', t('au.seg', s + 1)),
       coord(t('au.curve'), lane.nodes[s].c, 0.25, 2, (v) => setNode(studio, lane.id, s, { c: v })));
   }

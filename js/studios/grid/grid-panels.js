@@ -1,9 +1,9 @@
 /**
  * Flexatone — studios/grid/grid-panels.js
- * Grid Studio UI tier: the workspace DOM — status strip, the two windows (Editor + Result) with their
+ * Grid Studio UI tier: the workspace DOM — status strip, the windows (Editor + Result + Flat) with their
  * resize lock, and the racks (space brush, space stack, source & sound, timbre, studio tremolo).
  * Mounted by ui/studio-host.js when the Grid tab is active (registered in ui/workspaces.js).
- * 그리드 스튜디오 작업 공간 DOM (상태 스트립, Editor + Result 두 윈도우와 리사이즈 락, 랙).
+ * 그리드 스튜디오 작업 공간 DOM (상태 스트립, Editor + Result + Flat 윈도우와 리사이즈 락, 랙).
  *
  * Shared modules: ui/warp-stack-ui.js (the same stack editor the Draw Studio uses for object
  * effects), ui/studio-controls.js, ui/timbre-editor.js, ui/view-nav.js, ui/studio-tremolo.js,
@@ -16,17 +16,18 @@ import { t, getLang } from '../../core/i18n.js';
 import { appState, endHistoryGesture } from '../../core/state.js';
 import { StudioRegistry } from '../registry.js';
 import { el, num, setToggle } from '../../ui/panels.js';
-import { createStudioControls, STUDIO_BTN as BTN } from '../../ui/studio-controls.js';
+import { createStudioControls, STUDIO_BTN as BTN, lvl } from '../../ui/studio-controls.js';
 import { createLocateButtons } from '../../ui/locate-tool.js';
 import { createStudioTremoloRack } from '../../ui/studio-tremolo.js';
+import { createLegatoRack } from '../../ui/legato-rack.js'; // Legato Join toolbox (① Generate) / 레가토 연결 툴박스
 import { createZoomBar, zoomViewPitch, zoomViewTime } from '../../ui/view-nav.js';
 import { createTimbreEditor } from '../../ui/timbre-editor.js';
 import { HELP_DB } from '../../ui/option-inspector.js';
-import { createSendButton, createReceiveUnavailable } from '../../ui/trajectory-ui.js';
+import { createTrajectoryImportButton, openSendWindow } from '../../ui/trajectory-ui.js';
 import { createWarpStackRack } from '../../ui/warp-stack-ui.js';
 import { LIQUIFY_TOOLS, BRUSH_AXES, PULL_MODES, REGION_FAR } from '../../modules/space-warp.js';
-import { GRID_PRESET_IDS, GRID_OWN, GRID_TOOLS, GRID_SEL_KINDS, GRID_CELL, getGridBakeCount } from './grid-engine.js';
-import { normalizeDual, resizePane, toggleDualLock, setDualLayout, dualSizes, effectiveLayout, serializeDual, parseDual, DUAL_DEFAULT, DUAL_GAP } from './grid-layout.js';
+import { GRID_PRESET_IDS, GRID_OWN, GRID_TOOLS, GRID_SEL_KINDS, GRID_CELL, GRID_AFFECT, getGridBakeCount, gridDomain } from './grid-engine.js';
+import { normalizeDual, resizePane, toggleDualLock, setDualLayout, setFlatPane, dualSizes, effectiveLayout, serializeDual, parseDual, DUAL_DEFAULT, DUAL_GAP } from './grid-layout.js';
 import { GRID_ID, getGridParams, editGrid, applyGridPreset, getGridBake, getGridLines, gridSourceStudios, fitGridToLines, gridBakeRuns, restoreGridSpace } from '../grid-studio.js';
 import { GRID_HELP } from './grid-i18n.js';
 import { createGridCanvases, GRID_VIEW_LIMITS } from './grid-canvases.js';
@@ -49,7 +50,7 @@ const DUAL_KEY = 'flexatone.grid.dual.v1';
 if (typeof document !== 'undefined' && !document.getElementById('fx-grid-style')) {
   const st = document.createElement('style');
   st.id = 'fx-grid-style';
-  st.textContent = '.fx-grid-host{height:var(--gh,280px) !important;position:relative;min-width:0}.fx-grid-host>canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;border-radius:.5rem;background:#020617}.fx-grid-handle{height:7px;cursor:ns-resize;border-radius:4px;background:rgba(51,65,85,.6)}.fx-grid-handle:hover{background:rgba(56,189,248,.6)}';
+  st.textContent = '.fx-grid-host{height:var(--gh,280px) !important;position:relative;min-width:0}.fx-grid-host>canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;border-radius:.5rem;background:#0b0d11}.fx-grid-handle{height:7px;cursor:ns-resize;border-radius:4px;background:rgba(47,54,65,.6)}.fx-grid-handle:hover{background:rgba(56,189,248,.6)}';
   document.head.append(st);
 }
 
@@ -100,8 +101,7 @@ export function mountGridWorkspace(root, hooks) {
       el('div', { class: 'flex flex-wrap items-center justify-between gap-2' }, [
         el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [el('h2', { class: `${H3} text-sky-300 mr-1`, text: t('grid.title') }), bake, runs, dom]),
         el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
-          createReceiveUnavailable('grid.trajNa'), // the Source menu reads every line of a studio instead / 대신 소스 메뉴가 스튜디오의 모든 선을 읽음
-          createSendButton('grid'),
+          createTrajectoryImportButton('grid'), // Receive + Send: the same send window as the other studios / 다른 스튜디오와 같은 보내기 창
           el('label', { class: 'flex items-center gap-1 text-[11px] text-slate-300', dataset: { help: 'grid.preset' } }, [t('grid.preset'), preset]),
           el('label', { class: 'flex items-center gap-1 text-[11px] text-slate-300', dataset: { help: 'grid.seed' } }, [t('grid.seed'), seed]),
           el('button', { class: BTN, text: `🎲 ${t('grid.reseed')}`, dataset: { help: 'grid.seed' }, on: { click: () => { const s = Math.floor(Math.random() * 999999) + 1; editGrid((d) => { d.seed = s; }); commit(); hooks.showToast(t('grid.reseeded', s)); } } }),
@@ -128,6 +128,9 @@ export function mountGridWorkspace(root, hooks) {
     dualEls.lockBar.style.flexDirection = sz.layout === 'side' ? 'column' : 'row';
     dualEls.hostE.style.setProperty('--gh', `${sz.editor.h}px`);
     dualEls.hostR.style.setProperty('--gh', `${sz.result.h}px`);
+    dualEls.hostF.style.setProperty('--gh', `${dual.hF}px`);
+    dualEls.paneF.style.display = dual.flat ? '' : 'none';
+    setToggle(dualEls.flatBtn, dual.flat);
     dualEls.lockBtn.textContent = dual.lock ? '🔒' : '🔓';
     dualEls.lockBtn.title = t(dual.lock ? 'grid.lock.on' : 'grid.lock.off');
     dualEls.lockBtn.className = `${ICON_BTN} ${dual.lock ? '' : '!bg-amber-600/40 !border-amber-400 !text-amber-100'}`;
@@ -144,13 +147,15 @@ export function mountGridWorkspace(root, hooks) {
     const result = el('canvas', { dataset: { help: 'grid.win.result' } });
     const hostE = el('div', { class: 'fx-grid-host' }, [editor]);
     const hostR = el('div', { class: 'fx-grid-host' }, [result]);
+    const flat = el('canvas', { dataset: { help: 'grid.win.flat' } });
+    const hostF = el('div', { class: 'fx-grid-host' }, [flat]);
     const handle = (pane) => {
       const h = el('div', { class: 'fx-grid-handle', title: t('grid.resizeHandle'), dataset: { help: 'grid.lock' } });
       h.addEventListener('pointerdown', (e) => {
         if (e.button !== 0) return;
         e.preventDefault();
         const y0 = e.clientY;
-        const h0 = pane === 'editor' ? dual.hE : dual.hR;
+        const h0 = pane === 'editor' ? dual.hE : pane === 'flat' ? dual.hF : dual.hR;
         try { h.setPointerCapture(e.pointerId); } catch { /* not capturable */ }
         const move = (ev) => setDual(resizePane(dual, pane, h0 + (ev.clientY - y0)));
         const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); h.removeEventListener('pointercancel', up); };
@@ -165,14 +170,17 @@ export function mountGridWorkspace(root, hooks) {
     // DOM 순서는 Result 먼저 (공용 스크린샷이 Result를 저장), 화면은 Editor 먼저
     const paneR = el('div', { class: 'flex flex-col gap-1 min-w-0 flex-1', style: 'order:3' }, [hostR, handle('result')]);
     const paneE = el('div', { class: 'flex flex-col gap-1 min-w-0 flex-1', style: 'order:1' }, [hostE, handle('editor')]);
+    // Flat: the Result converted back to the flat grid, after the Result / Flat: Result를 다시 평면 격자로 (Result 다음)
+    const paneF = el('div', { class: 'flex flex-col gap-1 min-w-0 flex-1', style: 'order:4' }, [hostF, handle('flat')]);
     const lockBtn = el('button', { class: ICON_BTN, dataset: { help: 'grid.lock' }, on: { click: () => setDual(toggleDualLock(dual)) } });
     const lockNote = el('span', { class: 'text-[10.5px] text-amber-300', dataset: { help: 'grid.lock' } });
     const lockBar = el('div', { class: 'flex items-center justify-center gap-2 shrink-0', style: 'order:2' }, [lockBtn, lockNote]);
-    const host = el('div', { class: 'flex min-w-0 flex-1', style: `gap:${DUAL_GAP}px` }, [paneR, lockBar, paneE]);
+    const host = el('div', { class: 'flex min-w-0 flex-1', style: `gap:${DUAL_GAP}px` }, [paneR, lockBar, paneE, paneF]);
+    const flatBtn = el('button', { class: `fx-toggle ${BTN}`, text: `▦ ${t('grid.flatBtn')}`, dataset: { help: 'grid.win.flat' }, on: { click: () => setDual(setFlatPane(dual, !dual.flat)) } });
     const layoutBtn = el('button', { class: `fx-toggle ${BTN}`, dataset: { help: 'grid.layout' }, title: '\\', on: { click: () => setDual(setDualLayout(dual, dual.layout === 'side' ? 'stack' : 'side')) } });
-    const seen = { editor: hostE.style.height, result: hostR.style.height };
+    const seen = { editor: hostE.style.height, result: hostR.style.height, flat: hostF.style.height };
     const mo = new MutationObserver(() => {
-      for (const [pane, node] of [['editor', hostE], ['result', hostR]]) {
+      for (const [pane, node] of [['editor', hostE], ['result', hostR], ['flat', hostF]]) {
         const v = node.style.height;
         if (v === seen[pane]) continue;
         seen[pane] = v;
@@ -182,17 +190,19 @@ export function mountGridWorkspace(root, hooks) {
     });
     mo.observe(hostE, { attributes: true, attributeFilter: ['style'] });
     mo.observe(hostR, { attributes: true, attributeFilter: ['style'] });
+    mo.observe(hostF, { attributes: true, attributeFilter: ['style'] });
     let lastW = 0;
     const ro = globalThis.ResizeObserver ? new ResizeObserver(() => { const w = host.clientWidth; if (Math.abs(w - lastW) > 1) { lastW = w; applyDual(); } }) : null;
     ro?.observe(host);
-    dualEls = { host, hostE, hostR, lockBtn, lockNote, lockBar, layoutBtn, mo, ro };
+    dualEls = { host, hostE, hostR, hostF, paneF, flatBtn, lockBtn, lockNote, lockBar, layoutBtn, mo, ro };
 
-    const shot = select('grid.shot', ['result', 'editor', 'both'].map((k) => [k, t(`grid.shot.${k}`)]), () => P().tool.shot, (k) => setTool((tl) => { tl.shot = k; }));
+    const shot = select('grid.shot', ['result', 'editor', 'flat', 'both', 'all'].map((k) => [k, t(`grid.shot.${k}`)]), () => P().tool.shot, (k) => setTool((tl) => { tl.shot = k; }));
     const toolbar = el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
       layoutBtn,
+      flatBtn,
       toggle('grid.showGrid', 'grid.showGrid', () => P().view.showGrid, () => setView((vw) => { vw.showGrid = !vw.showGrid; })),
-      toggle('grid.showGhost', 'grid.showGhost', () => P().view.showGhost, () => setView((vw) => { vw.showGhost = !vw.showGhost; })),
-      toggle('grid.showStrokes', 'grid.showStrokes', () => P().view.showStrokes, () => setView((vw) => { vw.showStrokes = !vw.showStrokes; })),
+      lvl(2, toggle('grid.showGhost', 'grid.showGhost', () => P().view.showGhost, () => setView((vw) => { vw.showGhost = !vw.showGhost; }))),
+      lvl(2, toggle('grid.showStrokes', 'grid.showStrokes', () => P().view.showStrokes, () => setView((vw) => { vw.showStrokes = !vw.showStrokes; }))),
       ...createLocateButtons({ unavailable: 'grid.locateNa' }), // the lines belong to the source studio / 선은 소스 스튜디오의 것
       createZoomBar({ onPitch: (f) => setView((vw) => zoomViewPitch(vw, f, null, GRID_VIEW_LIMITS)), onTime: (f) => setView((vw) => zoomViewTime(vw, f, null, GRID_VIEW_LIMITS)), onBoth: (f) => setView((vw) => { zoomViewTime(vw, f, null, GRID_VIEW_LIMITS); zoomViewPitch(vw, f, null, GRID_VIEW_LIMITS); }), onFit: () => fitGrid() }),
       el('label', { class: 'flex items-center gap-1 text-[11px] text-slate-300', dataset: { help: 'grid.shot' } }, [shot, el('button', { class: BTN, text: `📷 ${t('grid.shotBtn')}`, dataset: { help: 'grid.shot' }, on: { click: () => canvases?.screenshot(P().tool.shot) } })]),
@@ -202,7 +212,7 @@ export function mountGridWorkspace(root, hooks) {
       el('span', {}, ['t ', hud.time]), el('span', {}, ['♪ ', hud.note]), el('span', {}, [hud.hz]),
       el('span', { class: 'ml-auto text-[11px] text-slate-500', text: t('grid.canvasHint') }),
     ]);
-    canvases = createGridCanvases({ editor, result, hud }, { requestRender: hooks.requestRender, showToast: hooks.showToast });
+    canvases = createGridCanvases({ editor, result, flat, hud, flatOn: () => dual.flat }, { requestRender: hooks.requestRender, showToast: hooks.showToast });
     return el('section', { class: SECTION, dataset: { rack: 'grid-window' } }, [toolbar, toolRow, hudRow, host]);
   }
 
@@ -252,7 +262,10 @@ export function mountGridWorkspace(root, hooks) {
       if (document.activeElement !== feather) feather.value = String(p.tool.feather);
       restore.textContent = t(p.tool.sel ? 'grid.restore.sel' : 'grid.restore.all');
     });
+    // what the space bends: voices only / grid only (doc.affect) / 휘는 대상
+    const affect = segment(GRID_AFFECT.map((k) => [k, t(`grid.affect.${k}`), 'grid.affect']), () => P().affect, (v) => editGrid((d) => { d.affect = v; }));
     return el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
+      el('span', { class: 'flex items-center gap-1 text-[11px] text-slate-300', dataset: { help: 'grid.affect' } }, [t('grid.affect'), affect]),
       tools, info, deselect,
       el('label', { class: 'flex items-center gap-1 text-[11px] text-slate-300', dataset: { help: 'grid.pull' } }, [t('grid.feather'), feather, el('span', { class: 'text-slate-500', text: t('grid.unit.cells') })]),
       el('span', { class: 'flex items-center gap-1 text-[11px] text-slate-300', dataset: { help: 'grid.pull' } }, [t('grid.pullMode'), pullMode]),
@@ -281,17 +294,17 @@ export function mountGridWorkspace(root, hooks) {
         el('summary', { class: 'cursor-pointer select-none text-[11px] font-semibold text-violet-200', text: `⚙ ${t('grid.brushDetail')}` }),
         el('div', { class: 'flex flex-col gap-1.5 pt-1.5' }, [
           el('div', { class: 'grid grid-cols-2 gap-x-3 gap-y-1' }, [
-            slider('grid.brushHardness', 'grid.brushDetail', () => num(P().tool.hardness), (val) => setTool((q) => { q.hardness = val; }), { min: 0, max: 0.95, step: 0.01, compact: true, accent: 'accent-violet', def: 0 }),
-            slider('grid.brushAspect', 'grid.brushDetail', () => num(P().tool.aspect), (val) => setTool((q) => { q.aspect = val; }), { min: 0.1, max: 10, step: 0.05, compact: true, accent: 'accent-violet', def: 1 }),
-            slider('grid.brushAngle', 'grid.brushDetail', () => num(P().tool.angle), (val) => setTool((q) => { q.angle = val; }), { min: -90, max: 90, step: 1, unit: '°', compact: true, accent: 'accent-violet', def: 0 }),
-            slider('grid.brushSmooth', 'grid.brushDetail', () => num(P().tool.smooth), (val) => setTool((q) => { q.smooth = val; }), { min: 0, max: 0.95, step: 0.01, compact: true, accent: 'accent-violet', def: 0 }),
+            slider('grid.brushHardness', 'grid.brushDetail', () => num(P().tool.hardness), (val) => setTool((q) => { q.hardness = val; }), { level: 3, min: 0, max: 0.95, step: 0.01, compact: true, accent: 'accent-violet', def: 0 }),
+            slider('grid.brushAspect', 'grid.brushDetail', () => num(P().tool.aspect), (val) => setTool((q) => { q.aspect = val; }), { level: 3, min: 0.1, max: 10, step: 0.05, compact: true, accent: 'accent-violet', def: 1 }),
+            slider('grid.brushAngle', 'grid.brushDetail', () => num(P().tool.angle), (val) => setTool((q) => { q.angle = val; }), { level: 3, min: -90, max: 90, step: 1, unit: '°', compact: true, accent: 'accent-violet', def: 0 }),
+            slider('grid.brushSmooth', 'grid.brushDetail', () => num(P().tool.smooth), (val) => setTool((q) => { q.smooth = val; }), { level: 3, min: 0, max: 0.95, step: 0.01, compact: true, accent: 'accent-violet', def: 0 }),
           ]),
           el('div', { class: 'flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300', dataset: { help: 'grid.brushDetail' } }, [
             t('grid.brushAxis'),
             segment(BRUSH_AXES.map((k) => [k, t(`grid.brushAxis.${k}`), 'grid.brushDetail']), () => P().tool.axis, (v) => setTool((q) => { q.axis = v; }), 'violet'),
           ]),
           el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
-            toggle('grid.brushClip', 'grid.brushDetail', () => P().tool.clip, () => setTool((q) => { q.clip = !q.clip; })),
+            lvl(3, toggle('grid.brushClip', 'grid.brushDetail', () => P().tool.clip, () => setTool((q) => { q.clip = !q.clip; }))),
             el('button', { class: BTN, text: `↺ ${t('grid.brushReset')}`, dataset: { help: 'grid.brushDetail' }, on: { click: () => setTool((q) => { Object.assign(q, { liq: 'push', size: 10, strength: 0.6, hardness: 0, aspect: 1, angle: 0, axis: 'both', smooth: 0, clip: true }); }) } }),
           ]),
         ]),
@@ -309,6 +322,8 @@ export function mountGridWorkspace(root, hooks) {
       titleKey: 'grid.spaceTitle', hintKey: 'grid.spaceHint', rackId: 'grid-space', help: 'grid.space', color: 'text-amber-300',
       get: () => P().space,
       edit: (fn, opts = {}) => editGrid((d) => { fn(d.space); d.preset = ''; }, { coalesceKey: opts.coalesceKey || null }),
+      // amount envelopes run over the grid's time range / 적용량 엔벨로프 = 격자의 시간 범위
+      span: () => { const dm = gridDomain(P(), getGridLines(P())); return [dm.t0, dm.t1]; },
       toast: hooks.showToast,
     });
     syncers.push(r.sync);
@@ -330,7 +345,14 @@ export function mountGridWorkspace(root, hooks) {
   }
 
   function buildSourceRack() {
-    const src = select('grid.source', gridSourceStudios().map((id) => [id, studioName(id)]), () => P().source.studio, (id) => { editGrid((d) => { d.source.studio = id; Object.assign(d.view, fitGridToLines(d)); }); });
+    // The lines come in through Sends, like in every other receiving studio (studios/trajectory-link.js). A document
+    // from before 0.75.0 keeps the studio it named until a send replaces it. / 선은 다른 받는 스튜디오처럼 보내기로 들어옴
+    const from = el('span', { class: 'text-[11px] font-semibold text-slate-200' });
+    syncers.push(() => { const p = P(); from.textContent = `${studioName(p.source.studio)}${Array.isArray(p.source.lines) ? ` · ${p.source.lines.length}` : ''}`; });
+    const recv = el('button', { class: BTN, text: `⤵ ${t('traj.import')}`, dataset: { help: 'grid.source' }, on: { click: () => openSendWindow({ to: 'grid' }) } });
+    const own = el('button', { class: BTN, text: t('grid.source.own'), title: t('grid.source.ownTip'), dataset: { help: 'grid.source' }, on: { click: () => { editGrid((d) => { d.source = { studio: GRID_OWN, lines: null }; Object.assign(d.view, fitGridToLines(d)); }); commit(); } } });
+    syncers.push(() => { own.classList.toggle('hidden', P().source.studio === GRID_OWN); });
+    const src = el('span', { class: 'inline-flex flex-wrap items-center gap-1.5 justify-end' }, [from, recv, own]);
     const note = el('span', { class: 'text-[11px] text-slate-400' });
     syncers.push(() => { const p = P(); const n = getGridLines(p).length; note.textContent = n ? t('grid.sourceNote', n, studioName(p.source.studio)) : t('grid.sourceEmpty', studioName(p.source.studio)); note.className = `text-[11px] ${n ? 'text-slate-400' : 'text-amber-300'}`; });
     const length = el('input', { type: 'number', min: 1, max: 600, step: 0.5, class: 'w-full px-1 py-0.5 rounded bg-slate-950 border border-slate-700 text-right font-mono text-[11px] text-sky-200' });
@@ -344,7 +366,7 @@ export function mountGridWorkspace(root, hooks) {
       note,
       el('h3', { class: `${H3} text-slate-300 pt-1`, text: t('grid.rangeTitle'), dataset: { help: 'grid.range' } }),
       el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [
-        toggle('grid.rangeAuto', 'grid.range', () => P().range.auto, () => { editGrid((d) => { if (d.range.auto) { const b = getGridBake(P()).dom; Object.assign(d.range, { pLo: b.m0, pHi: b.m1, length: b.t1 }); } d.range.auto = !d.range.auto; }); commit(); }),
+        lvl(2, toggle('grid.rangeAuto', 'grid.range', () => P().range.auto, () => { editGrid((d) => { if (d.range.auto) { const b = getGridBake(P()).dom; Object.assign(d.range, { pLo: b.m0, pHi: b.m1, length: b.t1 }); } d.range.auto = !d.range.auto; }); commit(); })),
       ]),
       el('div', { class: 'grid grid-cols-3 gap-2' }, [stacked('grid.pLo', noteInput('pLo', 0, 120), 'grid.range'), stacked('grid.pHi', noteInput('pHi', 6, 132), 'grid.range'), stacked('grid.length', length, 'grid.range')]),
       el('h3', { class: `${H3} text-slate-300 pt-1`, text: t('grid.soundTitle'), dataset: { help: 'grid.sound' } }),
@@ -414,7 +436,7 @@ export function mountGridWorkspace(root, hooks) {
       buildStrip(),
       el('div', { class: 'grid grid-cols-1 lg:grid-cols-12 gap-3' }, [
         el('div', { class: 'lg:col-span-7 flex flex-col gap-3 min-w-0' }, [buildWindows()]),
-        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildBrushRack(), buildSpaceRack(), buildSourceRack(), buildTimbreRack(), buildTremoloRack()]),
+        el('div', { class: 'lg:col-span-5 flex flex-col gap-3 min-w-0' }, [buildBrushRack(), buildSpaceRack(), buildSourceRack(), buildTimbreRack(), buildTremoloRack(), ((r) => { syncers.push(r.sync); return r.root; })(createLegatoRack({ get: getGridParams, edit: editGrid, studio: 'grid' }))]),
       ]),
     );
     applyDual();

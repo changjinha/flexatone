@@ -17,7 +17,7 @@
 import { clamp, roundTo, findSplineSegmentIndex, splitSplineSegmentPreservingShape, elevateSplineSegmentHandles, removeSplinePoint, evalPiecewiseBezierPoints, getSegmentControlArrays, solveSegmentParamS } from '../../core/math-utils.js';
 import { midiToFreq, midiToNoteName } from '../../core/units.js';
 import { t, getLang, I18N } from '../../core/i18n.js';
-import { REGION_OWN_KEYS, timeRateOf, evenOffsets, regionAudible, regionOffsets, regionVoicePositions } from './risset-core.js';
+import { REGION_OWN_KEYS, RISSET_DURATION, timeRateOf, evenOffsets, regionAudible, regionOffsets, regionVoicePositions, followOf, followPhase, FOLLOW_AFTER } from './risset-core.js';
 import { createVoiceModRack } from '../../ui/voice-mod-rack.js';
 import { voiceGainControl } from '../../ui/voice-gain.js';
 import { voiceModSampler, normalizeVoiceMod } from '../../core/voice-mod.js';
@@ -29,17 +29,37 @@ import { el, setToggle } from '../../ui/panels.js';
 import { createTremoloHost } from '../../ui/tremolo-panel.js';
 import { normalizeTremolo } from '../../core/tremolo-config.js';
 import { RISSET_ID, getRissetParams, editRisset as editRissetDoc } from '../risset-studio.js';
+import { getFocusedInstance, setInstance } from '../../core/manager-state.js';
+import { createCurveSlot } from '../../ui/curve-slot.js';
 import { MAX_VOICES, MIN_VOICES, SHAPE_KINDS, SHAPE_ENGINES, voiceColor, computeVoicePhase, envOf, voiceAmplitude, phaseToMidi, shapedTime, regionPhiFn, relOffsets, BASE_MIDI_RANGE, SPAN_RANGE } from './risset-core.js';
-import { DYN_ORDERS, isDynamicsOn, dynHistoryAt, kineticEnergy } from './dynamics.js';
+import { DYN_ORDERS, isDynamicsOn, dynHistoryAt, kineticEnergy, V_LIMIT, A_LIMIT } from './dynamics.js';
 import { COLOR_TARGETS, COLOR_ACTUATORS, COLOR_HISTORY } from './color-analysis.js';
 import { isClassicField, MAX_REGIONS, REGION_COLORS, createDefaultRegion, screenToSpace, spaceToScreen, edgeFade, regionCenter, formatAngle, regionFit, regionY } from './space-regions.js';
 import { GRID_MODES, GRID_PRESETS, RATIO_PRESETS, parseRatioSeq, formatCents, formatClean, absPitchName, offsetsToIntervalText, offsetsToPitchText, parseIntervalSeq, parsePitchSeq, parsePitchToken, normalizePatternText, presetPatch, OFFSET_MIN, OFFSET_MAX } from './harmony-grid.js';
 import { LOCAL_MODES, FADE_DISTS, MIN_M0 } from './local-particles.js';
 import { ENV_SHAPES, EQ_PRESETS, MAX_EQ_NODES, createBellNode, evalGlobalEnvelope, eqChainResponseDb, EQ_LIMITS } from './peq-envelope.js';
 import { AUTOMATABLE_PARAMS, getAutomatableSpec, createLane, createFlatLane, evalLane, loopPosition, nearestAnchor } from './loop-automation.js';
-import { getRissetRuntime, startRissetLoop, stopRissetLoop, setPhaseScrubbing, resetRissetPhase, exportRissetWav, rissetEngineKind, restartRissetAudio, rissetSyncR } from './risset-audio.js';
+import { rissetPlayLength, getRissetRuntime, startRissetLoop, stopRissetLoop, setPhaseScrubbing, resetRissetPhase, exportRissetWav, rissetEngineKind, restartRissetAudio, rissetSyncR } from './risset-audio.js';
 import { sizeCanvas2d } from '../../ui/canvas-size.js';
+import { createTrajectoryImportButton } from '../../ui/trajectory-ui.js';
 import { setSliderDefault, probeStudioDefault } from '../../ui/slider-reset.js';
+import { monitorBg, monitorPlot } from '../../ui/monitor-bg.js';
+import { gridOn } from '../../ui/monitor-grid.js';
+import { registerVideoStates } from '../../ui/studio-video.js';
+import { renderRissetVideoSound, beginRissetVideo, seekRissetVideo, endRissetVideo, rissetTimeScale } from './risset-audio.js';
+
+// Video export (ui/studio-video.js): the field is endless, so the video's sound is its own render (the WAV export
+// length, or the fixed length), and every frame steps the field on the sound's clock — not the wall clock.
+// 동영상 내보내기: 끝없는 음장 — 소리는 자체 렌더(WAV 길이 또는 고정 길이), 프레임마다 소리의 시계로 진행 (벽시계 아님)
+registerVideoStates('risset', () => [], {
+  noCue: true,
+  soundSec: () => rissetPlayLength(), // the studio's playing time / 재생 시간
+  sound: ({ seconds }) => renderRissetVideoSound(seconds),
+  soundKey: () => ({ ts: rissetTimeScale(), v: 2 }), // tempo of the own transport; v2 = reproducible start / 템포; v2 = 재현 가능한 시작
+  prepare: async ({ duration }) => beginRissetVideo(duration),
+  seek: (T) => seekRissetVideo(T),
+  release: () => endRissetVideo(),
+});
 
 const num = (x, d = 0) => (Number.isFinite(Number(x)) ? Number(x) : d);
 const BTN = 'px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200 transition';
@@ -80,6 +100,16 @@ const VMOD_TEXT = {
   },
 };
 Object.assign(VMOD_TEXT.en, {
+  'risset.follow': 'Received line',
+  'risset.follow.none': 'No line yet — Receive one from another studio.',
+  'risset.followMode.off': 'Off',
+  'risset.followMode.position': 'Place on the circle',
+  'risset.followMode.center': 'Bell centre',
+  'risset.followAfter': 'After the line',
+  'risset.followAfter.hold': 'Hold',
+  'risset.followAfter.loop': 'Repeat',
+  'risset.follow.info': (len, start) => `${len} s, from ${start} s`,
+  'risset.follow.rateIdle': 'The line leads — the Glissando rate is not used.',
   'risset.regionScope': 'Region scope',
   'risset.scopeRegion': (m) => `Toolboxes edit ${m}`,
   'risset.scopeAll': 'Edit all regions',
@@ -119,6 +149,16 @@ Object.assign(VMOD_TEXT.en, {
   'risset.ownKey.shapeKind': 'shape', 'risset.ownKey.shapePeriodSec': 'shape period', 'risset.ownKey.shapeAmount': 'shape amount', 'risset.ownKey.shapePower': 'shape power',
 });
 Object.assign(VMOD_TEXT.ko, {
+  'risset.follow': '받은 선',
+  'risset.follow.none': '아직 선이 없습니다 — 다른 스튜디오에서 받기로 가져오세요.',
+  'risset.followMode.off': '끔',
+  'risset.followMode.position': '원 위의 위치',
+  'risset.followMode.center': '종 중심',
+  'risset.followAfter': '선이 끝난 뒤',
+  'risset.followAfter.hold': '유지',
+  'risset.followAfter.loop': '반복',
+  'risset.follow.info': (len, start) => `${len}초, ${start}초부터`,
+  'risset.follow.rateIdle': '선이 이끄는 중 — 글리산도 속도는 쓰이지 않습니다.',
   'risset.regionScope': '영역 범위',
   'risset.scopeRegion': (m) => `툴박스 → ${m} 편집`,
   'risset.scopeAll': '모든 영역 편집',
@@ -161,6 +201,7 @@ Object.assign(I18N.en, VMOD_TEXT.en);
 Object.assign(I18N.ko, VMOD_TEXT.ko);
 const vh = (en, ko) => ({ en: { title: en[0], summary: en[1], detail: en[2] || '', formula: en[3] || '' }, ko: { title: ko[0], summary: ko[1], detail: ko[2] || '', formula: en[3] || '' } });
 Object.assign(VMOD_HELP_DB, {
+  'risset.follow': vh(['Received line', 'A line received from another studio (Receive, at the top) and what it moves here. Place on the circle: the line\'s pitch is where voice 1 sits, the other voices keep their distances — the field rises, falls and stops with the line. Bell centre: the rotation stays as set; only the centre of the bell window (which register sounds) follows the line.', 'The Glissando rate is never changed by a line; in "Place on the circle" it is simply not used while the line leads. The line runs on the field\'s clock (Time speed applies; Reset phase starts it again). Before its start the first pitch holds; after its end the last pitch holds, or the line repeats. Regions with their own speed do not follow. Off keeps the line but ignores it.', 'φ(τ) = (m(τ) − base) / span · centre c(τ) = (m(τ) − base) / span'], ['받은 선', '다른 스튜디오에서 받은 선(위쪽 받기)과 그 선이 여기서 움직이는 것. 원 위의 위치: 선의 음높이가 곧 보이스 1의 자리이고 나머지 보이스는 간격을 유지 — 음장이 선을 따라 오르고 내리고 멈춥니다. 종 중심: 회전은 설정대로 두고 종 모양 창의 중심(어느 음역이 들리는지)만 선을 따릅니다.', '선은 글리산도 속도 값을 바꾸지 않습니다. "원 위의 위치"에서는 선이 이끄는 동안 그 값이 쓰이지 않을 뿐입니다. 선은 음장 시계로 흐릅니다(시간 흐름 속도 적용, 위상 초기화로 처음부터). 시작 전에는 첫 음높이, 끝난 뒤에는 마지막 음높이를 유지하거나 반복합니다. 자체 속도를 가진 영역은 따르지 않습니다. 끔은 선을 보관한 채 무시합니다.']),
   'risset.vmod': vh(['Voice tremolo · vibrato', 'Amplitude (tremolo) and pitch (vibrato) modulation applied to every voice separately, inside the voice bank — each voice with its own rate, depth and phase.', 'Unlike the output tremolo below (one LFO on the whole sound), this one is per voice, so the field shimmers instead of pulsing as a block. Heard live (AudioWorklet engine) and in WAV export.'], ['보이스 트레몰로 · 비브라토', '보이스마다 따로 거는 진폭(트레몰로)·음고(비브라토) 변조. 보이스 뱅크 안에서 보이스별 속도·깊이·위상으로 적용됩니다.', '아래 출력 트레몰로(전체에 LFO 하나)와 달리 보이스별이라, 덩어리로 맥동하지 않고 반짝이듯 흔들립니다. 실시간(AudioWorklet 엔진)과 WAV 내보내기에 적용.']),
   'risset.vmod.tremRate': vh(['Tremolo rate (Hz)', 'Base speed of the per-voice tremolo. Each voice plays it ×2^(Randomize·u) and ×2^(Band follow·(2b−1)).', 'u = the voice\'s own random number (−1…1), b = its place in the frequency band (0 = bottom, 1 = top).', 'rateᵢ = rate · 2^(spread·u) · 2^(track·(2b−1))'], ['트레몰로 속도 (Hz)', '보이스별 트레몰로의 기본 속도. 각 보이스는 ×2^(랜덤화·u), ×2^(대역 추종·(2b−1))로 연주합니다.', 'u = 보이스 고유 난수(−1…1), b = 주파수 대역 안의 위치(0 = 아래, 1 = 위).']),
   'risset.vmod.tremDepth': vh(['Tremolo depth', 'How far the level dips: gain moves between 1 − depth and 1 (never boosts, cannot clip).', 'Randomize lowers the depth of some voices by up to 50 %.', 'g = 1 − depthᵢ·(½ − ½·cos 2π(φ + phaseᵢ))'], ['트레몰로 깊이', '레벨이 내려가는 정도: 이득이 1 − 깊이 ~ 1 사이를 오갑니다(증폭 없음, 클리핑 없음).', '랜덤화는 일부 보이스의 깊이를 최대 50 %까지 줄입니다.']),
@@ -181,6 +222,12 @@ Object.assign(VMOD_HELP_DB, {
 });
 
 /** Mount the Risset workspace. / 리세 작업 공간 마운트 */
+/** View level of the Risset sliders by label key (shell: Basic / Extended / All); not listed = Basic. / 리세 슬라이더의 표시 단계 */
+const RISSET_LEVELS = Object.freeze({
+  'risset.envSkew': 2, 'risset.envGamma': 2, 'risset.localRate': 2, 'risset.localThreshold': 2, 'risset.fadeMean': 2, 'risset.timeRate': 2, 'risset.waveMorph': 2, 'risset.waveDuty': 2, 'risset.spectralTilt': 2, 'risset.bandMin': 2, 'risset.bandMax': 2, 'risset.flutterDb': 2,
+  'risset.buoyancy': 3, 'risset.colorKi': 3, 'risset.colorKp': 3, 'risset.colorSetHz': 3, 'risset.colorSetR': 3, 'risset.fadeCurve': 3, 'risset.fadeDev': 3, 'risset.massM0': 3, 'risset.oscSync': 3, 'risset.regionEdge': 3, 'risset.regionGain': 3, 'risset.regionHi': 3, 'risset.regionLo': 3, 'risset.rotAngle': 3, 'risset.rotCenter': 3, 'risset.rotSpin': 3, 'risset.rotSwing': 3, 'risset.rotSwingSec': 3, 'risset.rotTimeScale': 3, 'risset.shapeAmount': 3, 'risset.shapePeriod': 3, 'risset.shapePower': 3,
+});
+
 export function mountRissetWorkspace(root, hooks) {
   let syncers = [];
   let frameSyncers = [];
@@ -251,15 +298,17 @@ export function mountRissetWorkspace(root, hooks) {
       if (document.activeElement !== range) range.value = String(v);
       if (document.activeElement !== number) number.value = String(roundTo(v, 4));
     });
-    return el('div', { class: 'flex flex-col gap-0.5', dataset: { help } }, [
+    return el('div', { class: 'flex flex-col gap-0.5', dataset: RISSET_LEVELS[labelKey] ? { help, lvl: String(RISSET_LEVELS[labelKey]) } : { help } }, [
       el('div', { class: 'flex items-center justify-between gap-2' }, [el('span', { class: 'text-[11px] text-slate-300 truncate', text: `${t(labelKey)}${unit ? ` (${unit})` : ''}` }), number]),
       range,
     ]);
   }
-  function seg(values, labelPrefix, get, onPick, color = 'sky', help) {
-    return el('div', { class: 'flex flex-wrap gap-0.5 rounded-lg bg-slate-950 border border-slate-800 p-0.5', dataset: help ? { help } : undefined }, values.map((v) => {
-      const b = el('button', { class: 'px-2 py-0.5 rounded text-[11px]', text: t(`${labelPrefix}.${v}`), on: { click: () => { onPick(v); commit(); } } });
-      syncers.push(() => { const on = get() === v; b.className = `px-2 py-0.5 rounded text-[11px] transition ${on ? `bg-${color}-600 text-white font-semibold` : 'text-slate-400 hover:text-white'}`; });
+  /** Option buttons. auLabel: the row becomes a choice parameter of the Timeline automation (ui/automation.js). */
+  function seg(values, labelPrefix, get, onPick, color = 'sky', help, auLabel = null) {
+    const ds = { ...(help ? { help } : {}), ...(auLabel ? { auChoice: auLabel } : {}) };
+    return el('div', { class: 'flex flex-wrap gap-0.5 rounded-lg bg-slate-950 border border-slate-800 p-0.5', dataset: Object.keys(ds).length ? ds : undefined }, values.map((v) => {
+      const b = el('button', { class: 'px-2 py-0.5 rounded text-[11px]', text: t(`${labelPrefix}.${v}`), dataset: auLabel ? { auValue: v } : undefined, on: { click: () => { onPick(v); commit(); } } });
+      syncers.push(() => { const on = get() === v; b.setAttribute('aria-pressed', on ? 'true' : 'false'); b.className = `px-2 py-0.5 rounded text-[11px] transition ${on ? `bg-${color}-600 text-white font-semibold` : 'text-slate-400 hover:text-white'}`; });
       return b;
     }));
   }
@@ -309,6 +358,7 @@ export function mountRissetWorkspace(root, hooks) {
               tag,
             ]);
           })(),
+          createTrajectoryImportButton(RISSET_ID), // a received line leads the place on the circle or the bell centre / 받은 선
           freeze,
           el('button', { class: BTN, text: `⟲ ${t('risset.resetPhase')}`, dataset: { help: 'risset.resetPhase' }, on: { click: () => resetRissetPhase() } }),
           el('label', { class: 'flex items-center gap-1 text-[11px] text-slate-400', dataset: { help: 'risset.bake' } }, [t('risset.bakeSec'), (() => {
@@ -319,10 +369,19 @@ export function mountRissetWorkspace(root, hooks) {
           })()]),
           el('button', { class: 'px-2.5 py-1 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-[11px] font-semibold', text: `⇪ ${t('field.bakeGliss')}`, dataset: { help: 'risset.bake' }, on: { click: () => bake('replace') } }),
           el('button', { class: BTN, text: t('field.bakeAppend'), dataset: { help: 'risset.bake' }, on: { click: () => bake('append') } }),
-          el('label', { class: 'flex items-center gap-1 text-[11px] text-slate-400', dataset: { help: 'risset.exportSec' } }, [t('risset.exportSec'), (() => {
-            const i = el('input', { type: 'number', min: 1, max: 180, step: 1, class: 'w-14 px-1 py-0.5 rounded bg-slate-950 border border-slate-700 text-right font-mono text-[11px]' });
-            i.addEventListener('change', () => { editRisset((d) => { d.exportSec = clamp(num(i.value, 15), 1, 180); }); commit(); });
-            syncers.push(() => { if (document.activeElement !== i) i.value = String(P().exportSec); });
+          // the whole playing time (studio-wide, also while a region is selected) / 전체 재생 시간 (스튜디오 전체)
+          el('label', { class: 'flex items-center gap-1 text-[11px] text-amber-200', dataset: { help: 'risset.durationSec' } }, [`⏱ ${t('risset.durationSec')}`, (() => {
+            const i = el('input', { type: 'number', min: RISSET_DURATION.min, max: RISSET_DURATION.max, step: 0.5, class: 'w-16 px-1 py-0.5 rounded bg-slate-950 border border-amber-500/40 text-right font-mono text-[11px]' });
+            i.addEventListener('keydown', (e) => e.stopPropagation());
+            i.addEventListener('change', () => {
+              const v = clamp(num(i.value, RISSET_DURATION.def), RISSET_DURATION.min, RISSET_DURATION.max);
+              editRissetDoc((d) => { d.durationSec = v; });
+              // the studio's Manager clip has the same length (the Timeline reads it) / 스튜디오의 Manager 클립도 같은 길이
+              const inst = getFocusedInstance(RISSET_ID);
+              if (inst) setInstance(inst.id, { length: v });
+              commit();
+            });
+            syncers.push(() => { if (document.activeElement !== i) i.value = String(+rissetPlayLength().toFixed(2)); });
             return i;
           })()]),
         ]),
@@ -530,7 +589,7 @@ export function mountRissetWorkspace(root, hooks) {
     const plotH = Math.max(20, h - pad.top - pad.bottom);
     const pToY = (p) => pad.top + (1 - p) * plotH;
     const env = envOf(params, rt.eff);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     ctx.save();
     ctx.beginPath();
@@ -544,11 +603,11 @@ export function mountRissetWorkspace(root, hooks) {
       for (let m = Math.floor(minMidi); m <= Math.ceil(maxMidi); m++) {
         const py = pToY((m - minMidi) / Math.max(1, maxMidi - minMidi));
         const pc = ((m % 12) + 12) % 12;
-        if (noteH >= 2.5) {
-          ctx.fillStyle = BLACK.has(pc) ? 'rgba(15, 23, 42, 0.85)' : 'rgba(30, 41, 59, 0.25)';
+        if (noteH >= 2.5 && gridOn(ctx, 'keys')) { // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
+          ctx.fillStyle = BLACK.has(pc) ? 'rgba(18, 21, 27, 0.85)' : 'rgba(30, 35, 43, 0.25)';
           ctx.fillRect(pad.left, py - noteH * 0.5, plotW, noteH);
         }
-        if (pc === 0) {
+        if (pc === 0 && gridOn(ctx, 'octave')) {
           ctx.strokeStyle = 'rgba(56, 189, 248, 0.30)';
           ctx.beginPath();
           ctx.moveTo(pad.left, py);
@@ -557,8 +616,8 @@ export function mountRissetWorkspace(root, hooks) {
         }
       }
     } else {
-      for (let k = 0; k <= 8; k++) {
-        ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
+      for (let k = 0; k <= 8 && gridOn(ctx, 'value'); k++) {
+        ctx.strokeStyle = 'rgba(47, 54, 65, 0.35)';
         ctx.beginPath();
         ctx.moveTo(pad.left, pToY(k / 8));
         ctx.lineTo(pad.left + plotW, pToY(k / 8));
@@ -578,7 +637,7 @@ export function mountRissetWorkspace(root, hooks) {
     // at least ±5 px at full depth (a few cents would otherwise be under a pixel).
     // 보이스 트레몰로 → 점 밝기, 비브라토 → 점 위치 (최대 깊이를 최소 ±5px로 확대 표시).
     const vms = voiceModSampler(params.voiceMod);
-    const vmT = performance.now() / 1000;
+    const vmT = Number.isFinite(rt.videoSec) ? rt.videoSec : performance.now() / 1000; // video render: its clock / 동영상 렌더: 그 시계
     const vmCents = vms ? normalizeVoiceMod(params.voiceMod).vib : null;
     const vmPx = vmCents && vmCents.on ? ((vmCents.cents / 100) / Math.max(1, params.spanSemitones)) * plotH : 0;
     const vmGain = vmPx > 0 && vmPx < 5 ? 5 / vmPx : 1;
@@ -604,7 +663,13 @@ export function mountRissetWorkspace(root, hooks) {
     // Trails follow the shaped trajectory y(τ) = v·F(τ) around the current shape clock.
     // 궤적 선은 현재 셰이프 시계 주변의 y(τ) = v·F(τ)를 따름.
     const F0 = shapedTime(params, rt.shapeTimeSec, rt.eff);
-    const phiAt = (dtSec) => rt.masterPhase + v * (shapedTime(params, rt.shapeTimeSec + dtSec, rt.eff) - F0);
+    // a received line that leads: the trails are the line itself around the field clock / 받은 선이 이끌면 궤적 = 선 자체
+    const fol = followOf(params);
+    const led = fol && fol.mode === 'position';
+    const phiNow = led ? followPhase(params, fol, rt.autoTimeSec) : 0;
+    const phiAt = led
+      ? (dtSec) => rt.masterPhase + followPhase(params, fol, Math.max(0, rt.autoTimeSec + dtSec * timeRateOf(params))) - phiNow
+      : (dtSec) => rt.masterPhase + v * (shapedTime(params, rt.shapeTimeSec + dtSec, rt.eff) - F0);
     const phiCache = new Float64Array(steps + 1);
     const dynOn = isDynamicsOn(params.dyn) && rt.dyn.N === params.voiceCount;
     for (let k = 0; k <= steps; k++) phiCache[k] = phiAt(-histSec + (k / steps) * winSec);
@@ -645,7 +710,7 @@ export function mountRissetWorkspace(root, hooks) {
   }
 
   function drawMainAxes(ctx, params, env, { pad, plotW, plotH, pToY, minMidi, maxMidi }) {
-    ctx.strokeStyle = '#1e293b';
+    ctx.strokeStyle = '#1e232b';
     ctx.lineWidth = 1;
     ctx.strokeRect(pad.left, pad.top, plotW, plotH);
     ctx.font = `9.5px ${MONO}`;
@@ -658,7 +723,7 @@ export function mountRissetWorkspace(root, hooks) {
     }
     const envX = pad.left + plotW + 6;
     const envW = pad.right - 12;
-    ctx.fillStyle = '#0f172a';
+    ctx.fillStyle = monitorPlot();
     ctx.fillRect(envX, pad.top, envW, plotH);
     ctx.strokeStyle = '#10b981';
     ctx.lineWidth = 1.5;
@@ -803,7 +868,7 @@ export function mountRissetWorkspace(root, hooks) {
     ctx.clearRect(0, 0, w, w);
     const cx = w / 2;
     const r = w * 0.37;
-    ctx.strokeStyle = '#334155';
+    ctx.strokeStyle = '#2f3641';
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.arc(cx, cx, r, 0, Math.PI * 2);
@@ -863,7 +928,7 @@ export function mountRissetWorkspace(root, hooks) {
     return el('section', { class: SECTION, dataset: { help: 'risset.dynamics' } }, [
       el('div', { class: 'flex flex-wrap items-center justify-between gap-2' }, [
         el('h3', { class: 'text-xs font-bold uppercase tracking-wider text-rose-300', text: t('risset.dynTitle') }),
-        seg(DYN_ORDERS, 'risset.dynOrder', () => D().order, (v) => editRisset((d) => { d.dyn.order = v; }), 'rose', 'risset.dynamics'),
+        seg(DYN_ORDERS, 'risset.dynOrder', () => D().order, (v) => editRisset((d) => { d.dyn.order = v; }), 'rose', 'risset.dynamics', t('risset.dynModeLabel')),
       ]),
       el('p', { class: 'text-[10px] text-slate-500', text: t('risset.dynDesc') }),
       el('div', { class: 'flex items-center justify-between gap-2' }, [readout, resetBtn]),
@@ -873,7 +938,7 @@ export function mountRissetWorkspace(root, hooks) {
         sl('repulsion', 0, 5, 0.01),
         el('div', { class: 'flex flex-col gap-0.5' }, [
           sl('viscosity', 0, 20, 0.01),
-          seg(['laminar', 'turbulent'], 'risset.dynVisc', () => D().viscMode, (v) => editRisset((d) => { d.dyn.viscMode = v; }), 'rose', 'risset.dynamics'),
+          seg(['laminar', 'turbulent'], 'risset.dynVisc', () => D().viscMode, (v) => editRisset((d) => { d.dyn.viscMode = v; }), 'rose', 'risset.dynamics', t('risset.dynViscLabel')),
         ]),
         sl('view', 0.005, 0.5, 0.005),
         sl('align', 0, 10, 0.01),
@@ -884,6 +949,8 @@ export function mountRissetWorkspace(root, hooks) {
         sl('dragUp', 0, 20, 0.01),
         sl('dragDown', 0, 20, 0.01),
         sl('delaySec', 0.01, 4, 0.01, 's'),
+        sl('vMax', V_LIMIT.min, V_LIMIT.max, 0.005, 'cyc/s'),
+        sl('aMax', A_LIMIT.min, A_LIMIT.max, 0.05, 'cyc/s²'),
       ]),
       el('p', { class: 'text-[10px] text-slate-500', text: t('risset.dynHint') }),
     ]);
@@ -924,7 +991,7 @@ export function mountRissetWorkspace(root, hooks) {
           const on = q.activeRegion === i;
           b.style.borderColor = REGION_COLORS[i % REGION_COLORS.length];
           b.style.background = on ? REGION_COLORS[i % REGION_COLORS.length] : 'transparent';
-          b.style.color = on ? '#020617' : REGION_COLORS[i % REGION_COLORS.length];
+          b.style.color = on ? '#0b0d11' : REGION_COLORS[i % REGION_COLORS.length];
           b.style.opacity = rg?.enabled ? '1' : '0.45';
         });
         return b; // S / M live in the multi-region grapher / S·M은 다중 영역 그래퍼에
@@ -1099,7 +1166,7 @@ export function mountRissetWorkspace(root, hooks) {
   function renderColor(rt) {
     if (!cv.color) return;
     const { ctx, w, h } = sizeCanvas2d(cv.color, 40, 40);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     const hist = rt.color.hist;
     const n = hist.count;
@@ -1142,7 +1209,7 @@ export function mountRissetWorkspace(root, hooks) {
       ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.strokeStyle = '#1e293b';
+    ctx.strokeStyle = '#1e232b';
     ctx.strokeRect(pad.left, pad.top, plotW, plotH);
   }
 
@@ -1283,6 +1350,28 @@ export function mountRissetWorkspace(root, hooks) {
       // 시간 흐름 속도 — 영역 선택 중이면 그 영역의 시계
       slider('risset.timeRate', 'risset.timeRate', () => P().timeRate ?? 1, (v, ck) => editRisset((d) => { d.timeRate = roundTo(v, 3); }, { coalesceKey: ck }), { min: 0, max: 4, step: 0.01, unit: '×' }),
       presetBtns([['×0', 0], ['×0.25', 0.25], ['×0.5', 0.5], ['×1', 1], ['×2', 2], ['×4', 4]].map(([l, v]) => [l, () => editRisset((d) => { d.timeRate = v; }), 'risset.timeRate'])),
+      (() => {
+        // Received line: what it moves (off / place on the circle / bell centre) and what happens after it
+        // 받은 선: 무엇을 움직일지, 끝난 뒤 어떻게 할지
+        const F = () => getRissetParams().follow; // the line belongs to the whole field, not to a region / 선은 음장 전체의 것
+        const has = () => F().pts.length >= 2;
+        const info = el('span', { class: 'text-[11px] text-slate-400' });
+        const mode = seg(['off', 'position', 'center'], 'risset.followMode', () => (F().on ? F().mode : 'off'), (v) => editRissetDoc((d) => { if (v === 'off') d.follow.on = false; else { d.follow.on = true; d.follow.mode = v; } }), 'sky', 'risset.follow');
+        const after = el('div', { class: 'flex items-center gap-1.5' }, [el('span', { class: 'text-[11px] text-slate-400', text: t('risset.followAfter') }), seg(FOLLOW_AFTER, 'risset.followAfter', () => F().after, (v) => editRissetDoc((d) => { d.follow.after = v; }), 'sky', 'risset.follow')]);
+        const idle = el('span', { class: 'text-[11px] text-amber-300', text: t('risset.follow.rateIdle') });
+        const body = el('div', { class: 'flex flex-col gap-1' }, [mode, after, idle]);
+        syncers.push(() => {
+          const f = F();
+          info.textContent = has() ? t('risset.follow.info', roundTo(f.len, 2), roundTo(f.start, 2)) : t('risset.follow.none');
+          body.classList.toggle('hidden', !has());
+          after.classList.toggle('hidden', !f.on);
+          idle.classList.toggle('hidden', !(f.on && f.mode === 'position'));
+        });
+        return el('div', { class: 'flex flex-col gap-1 rounded-lg border border-slate-800 p-1.5', dataset: { help: 'risset.follow' } }, [
+          el('div', { class: 'flex items-center justify-between gap-2' }, [el('span', { class: 'text-[11px] text-slate-300', text: t('risset.follow') }), info]),
+          body,
+        ]);
+      })(),
       slider('risset.voices', 'risset.voices', () => P().voiceCount, (v, ck) => editRisset((d) => { d.voiceCount = Math.round(v); }, { coalesceKey: ck }), { min: MIN_VOICES, max: MAX_VOICES, step: 1 }),
       presetBtns([8, 12, 16, 24, 36, 48, 60].map((n) => [String(n), () => editRisset((d) => { d.voiceCount = n; }), 'risset.voices'])),
       rangeBlock([
@@ -1316,11 +1405,12 @@ export function mountRissetWorkspace(root, hooks) {
         slider('risset.shapePeriod', 'risset.shape', () => P().shapePeriodSec, (v, ck) => editRisset((d) => { d.shapePeriodSec = v; }, { coalesceKey: ck }), { min: 0.25, max: 32, step: 0.25, unit: 's' }),
         p.shapeKind === 'sine' && slider('risset.shapeAmount', 'risset.shape', () => P().shapeAmount, (v, ck) => editRisset((d) => { d.shapeAmount = v; }, { coalesceKey: ck }), { min: 0, max: 1, step: 0.01, autoKey: 'shapeAmount' }),
         p.shapeKind === 'polynomial' && slider('risset.shapePower', 'risset.shape', () => P().shapePower, (v, ck) => editRisset((d) => { d.shapePower = v; }, { coalesceKey: ck }), { min: 0.25, max: 6, step: 0.05 }),
-        p.shapeKind === 'engine' && el('label', { class: 'flex items-center justify-between gap-2 text-[11px] text-slate-300' }, [t('risset.shapeEngine'), (() => {
-          const s = el('select', { class: 'bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-[11px]', on: { change: (e) => { editRisset((d) => { d.shapeEngine.engine = e.target.value; }); commit(); } } }, SHAPE_ENGINES.map((id) => el('option', { value: id, text: getEngineLabel(id) })));
-          syncers.push(() => { if (document.activeElement !== s) s.value = P().shapeEngine.engine; });
-          return s;
-        })()]),
+        // function list, parameters, line picker and operators: the shared curve slot / 공용 곡선 슬롯
+        p.shapeKind === 'engine' && createCurveSlot({
+          slot: 'risset.shape', key: 'risset:shape', help: 'risset.shape', commit, push: (fn) => syncers.push(fn),
+          get: () => P().shapeEngine || null,
+          edit: (fn, ck) => editRisset((d) => { fn(d.shapeEngine); }, { coalesceKey: ck }),
+        }),
         el('p', { class: 'text-[10px] text-slate-500', text: t('risset.shapeHint') }),
       ].filter(Boolean)),
     ]);
@@ -1477,7 +1567,7 @@ export function mountRissetWorkspace(root, hooks) {
     const pad = { left: 42, right: 12, top: 14, bottom: 20 };
     const plotW = Math.max(20, w - pad.left - pad.right);
     const plotH = Math.max(20, h - pad.top - pad.bottom);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     const maxSt = Math.max(24, params.spanSemitones);
     ctx.font = `9.5px ${MONO}`;
@@ -1485,12 +1575,12 @@ export function mountRissetWorkspace(root, hooks) {
     ctx.textBaseline = 'middle';
     for (let st = 0; st <= maxSt; st += 12) {
       const py = pad.top + (1 - st / maxSt) * plotH;
-      ctx.strokeStyle = st % 24 === 0 ? 'rgba(71, 85, 105, 0.55)' : 'rgba(51, 65, 85, 0.30)';
+      ctx.strokeStyle = st % 24 === 0 ? 'rgba(71, 85, 105, 0.55)' : 'rgba(47, 54, 65, 0.30)';
       ctx.beginPath();
       ctx.moveTo(pad.left, py);
       ctx.lineTo(pad.left + plotW, py);
       ctx.stroke();
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = '#939ba8';
       ctx.fillText(`${st}st`, pad.left - 5, py);
     }
     const N = params.voiceCount;
@@ -1507,16 +1597,16 @@ export function mountRissetWorkspace(root, hooks) {
       ctx.globalAlpha = 0.7;
       ctx.fillRect(bx, by, bw, Math.max(2, bh));
       ctx.globalAlpha = 1;
-      ctx.fillStyle = '#f8fafc';
+      ctx.fillStyle = '#f5f6f8';
       ctx.fillRect(bx, by - 1.5, bw, 2.5);
       if (i % labelStep === 0 || i === N - 1) {
-        ctx.fillStyle = '#94a3b8';
+        ctx.fillStyle = '#939ba8';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.fillText(String(i + 1), bx + bw / 2, pad.top + plotH + 4);
       }
     }
-    ctx.strokeStyle = '#1e293b';
+    ctx.strokeStyle = '#1e232b';
     ctx.strokeRect(pad.left, pad.top, plotW, plotH);
   }
 
@@ -1608,10 +1698,10 @@ export function mountRissetWorkspace(root, hooks) {
     if (!cv.eq) return;
     const params = P();
     const { ctx, w, h } = sizeCanvas2d(cv.eq, 40, 40);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     const midY = h / 2;
-    ctx.strokeStyle = '#334155';
+    ctx.strokeStyle = '#2f3641';
     ctx.beginPath();
     ctx.moveTo(0, midY);
     ctx.lineTo(w, midY);
@@ -1642,7 +1732,7 @@ export function mountRissetWorkspace(root, hooks) {
     }
     ctx.stroke();
     ctx.font = `9px ${MONO}`;
-    ctx.fillStyle = '#64748b';
+    ctx.fillStyle = '#6b7482';
     ctx.textBaseline = 'bottom';
     for (const hz of [100, 1000, 10000]) {
       const x = (Math.log10(hz / 20) / 3) * w;
@@ -1792,18 +1882,18 @@ export function mountRissetWorkspace(root, hooks) {
     const pad = { left: 36, right: 12, top: 10, bottom: 18 };
     const plotW = Math.max(20, w - pad.left - pad.right);
     const plotH = Math.max(20, h - pad.top - pad.bottom);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     for (const lvl of [0, 0.5, 1]) {
       const py = pad.top + (1 - lvl) * plotH;
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
+      ctx.strokeStyle = 'rgba(47, 54, 65, 0.45)';
       ctx.beginPath();
       ctx.moveTo(pad.left, py);
       ctx.lineTo(pad.left + plotW, py);
       ctx.stroke();
     }
     const lane = params.autoLanes[params.activeAutoKey] || createFlatLane(false);
-    ctx.strokeStyle = lane.enabled ? '#e879f9' : '#64748b';
+    ctx.strokeStyle = lane.enabled ? '#e879f9' : '#6b7482';
     ctx.lineWidth = 2.2;
     ctx.beginPath();
     for (let i = 0; i <= 200; i++) {
@@ -1825,7 +1915,7 @@ export function mountRissetWorkspace(root, hooks) {
         ctx.fillStyle = 'rgba(232,121,249,0.6)';
         ctx.fillRect(hx - 2.5, hy - 2.5, 5, 5);
       }
-      ctx.fillStyle = '#f8fafc';
+      ctx.fillStyle = '#f5f6f8';
       ctx.beginPath();
       ctx.arc(px, py, 3.4, 0, Math.PI * 2);
       ctx.fill();
@@ -1838,14 +1928,14 @@ export function mountRissetWorkspace(root, hooks) {
     ctx.moveTo(phX, pad.top);
     ctx.lineTo(phX, pad.top + plotH);
     ctx.stroke();
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#939ba8';
     ctx.font = `9.5px ${MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.fillText('0.0s', pad.left, pad.top + plotH + 3);
     ctx.textAlign = 'right';
     ctx.fillText(`Loop ${loopSec.toFixed(1)}s`, pad.left + plotW, pad.top + plotH + 3);
-    ctx.strokeStyle = '#1e293b';
+    ctx.strokeStyle = '#1e232b';
     ctx.strokeRect(pad.left, pad.top, plotW, plotH);
   }
 
@@ -1888,7 +1978,7 @@ export function mountRissetWorkspace(root, hooks) {
       });
       const row = el('div', { class: 'flex items-center gap-1.5 rounded-lg px-1.5 py-1 border cursor-pointer', dataset: { help: 'risset.regionGrapher' }, on: { click: () => { if (!scopeOn) { scopeOn = true; key = ''; } editRissetDoc((d) => { d.activeRegion = i; }, { history: false }); } } }, [
         on,
-        el('span', { class: 'px-1.5 rounded font-mono text-[11px] font-bold', style: `background:${color};color:#020617`, text: `M${i + 1}` }),
+        el('span', { class: 'px-1.5 rounded font-mono text-[11px] font-bold', style: `background:${color};color:#0b0d11`, text: `M${i + 1}` }),
         info,
         voiceGainControl({ get: () => G()?.gain ?? 1, set: (val, ck) => editRissetDoc((d) => { const rg = d.regions[i]; if (rg) rg.gain = val; }, { coalesceKey: `${ck}:${rg0.id}` }), commit, push: (fn) => syncers.push(fn), def: 1, max: 2 }),
         sm('solo', 'S', 'bg-amber-500 text-slate-950 border-amber-400', 'risset.regionSolo'),
@@ -1938,7 +2028,7 @@ export function mountRissetWorkspace(root, hooks) {
     const p = P();
     const i = p.activeRegion;
     const color = REGION_COLORS[i % REGION_COLORS.length];
-    return el('div', { class: 'rounded-xl border px-3 py-2 text-[11px] flex flex-wrap items-center gap-2', style: `border-color:${color};background:rgba(2,6,23,.9)`, dataset: { help: 'risset.regionScope' } }, [
+    return el('div', { class: 'rounded-xl border px-3 py-2 text-[11px] flex flex-wrap items-center gap-2', style: `border-color:${color};background:rgba(11,13,17,.9)`, dataset: { help: 'risset.regionScope' } }, [
       el('span', { class: 'font-mono font-bold', style: `color:${color}`, text: `M${i + 1}` }),
       el('span', { class: 'text-slate-200', text: t('risset.scopeBanner') }),
       el('span', { class: 'text-slate-500', text: t('risset.scopeShared') }),

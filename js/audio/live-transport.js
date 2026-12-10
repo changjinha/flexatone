@@ -12,6 +12,7 @@
 
 import { appState, setTransport, subscribe } from '../core/state.js';
 import { ensureAudioCtx, getAudioCtx, TRANSPORT_FADE_SEC } from './audio-engine.js';
+import { onFlowSourceChange } from '../core/signal-flow.js';
 
 /** A cue this close to the end starts from 0 instead. / 끝에 이만큼 가까운 큐는 0부터 재생 */
 const END_GUARD_SEC = 0.02;
@@ -224,6 +225,13 @@ export function createLiveTransport(spec) {
         else live.editKey = key;
       }, editDebounceMs);
     }, { scopes: ['studio'] });
+    // a Signal flow edit can change the pitch order (core/signal-flow.js): re-schedule from the playhead
+    // 시그널 플로우 편집은 음고 순서를 바꿀 수 있음: 플레이헤드에서 재스케줄
+    onFlowSourceChange(() => {
+      if (!live || spec.endSec() === null) return;
+      const sec = playheadSec();
+      if (sec < spec.plan(getAudioCtx()).endSec - 0.05) startPass(sec);
+    });
   }
 
   return { isPlaying, pass, playheadSec, start, stop, pauseAtPlayhead, togglePause, togglePlay, restart };

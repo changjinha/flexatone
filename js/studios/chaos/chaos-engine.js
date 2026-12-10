@@ -19,6 +19,9 @@
  */
 
 import { clamp, createSeededRandom, smoothstep } from '../../core/math-utils.js';
+import { widenDef, isWide } from '../../core/wide-range.js'; // ×15 range of a parameter / 파라미터의 ×15 범위
+import { compileLane } from '../space/space-lanes.js'; // pure lane maths (curve → value), shared with the Space lanes / 레인 계산 (순수)
+import { snapEdo, sanitizeEdo } from '../../modules/pitch-grid.js'; // N-TET (1–72 steps per octave) / N평균율
 
 export const MAX_CHAOS_VOICES = 16;
 /** Song-time samples per second of the baked curves. / 곡 시간 초당 베이킹 샘플 수 */
@@ -35,7 +38,7 @@ const LYAP_D0 = 1e-8;
 const LRU_SIZE = 6;
 
 export const PITCH_CURVES = Object.freeze(['linear', 'expo', 'log', 'smooth']);
-export const QUANTIZE_MODES = Object.freeze(['off', '12tet', 'scale']);
+export const QUANTIZE_MODES = Object.freeze(['off', '12tet', 'edo', 'scale']); // edo = N-TET, `edo` steps per octave / N평균율
 export const SCALES = Object.freeze({
   major: [0, 2, 4, 5, 7, 9, 11],
   minor: [0, 2, 3, 5, 7, 8, 10],
@@ -59,37 +62,230 @@ export const AXIS_IDS = Object.freeze(['axA', 'axB', 'axC']);
 export const AXIS_TARGETS = Object.freeze(['none', 'pitch', 'gain', 'bright']);
 export const AXIS_LEN_RANGE = Object.freeze([0.1, 4]);
 export const AXIS_CENTER_RANGE = 3;
+// Direction is stored as a free vector u (each component −1…1); the axis uses u / |u|.
+// 방향은 자유 벡터 u(성분 −1…1)로 저장하고, 축은 u / |u| (단위벡터)를 씀.
 const AXIS_DEFAULTS = Object.freeze([
-  Object.freeze({ target: 'none', az: 0, el: 0, len: 1, c: [0, 0, 0] }),
-  Object.freeze({ target: 'none', az: 90, el: 0, len: 1, c: [0, 0, 0] }),
-  Object.freeze({ target: 'none', az: 0, el: 90, len: 1, c: [0, 0, 0] }),
+  Object.freeze({ target: 'none', u: [1, 0, 0], len: 1, c: [0, 0, 0] }),
+  Object.freeze({ target: 'none', u: [0, 1, 0], len: 1, c: [0, 0, 0] }),
+  Object.freeze({ target: 'none', u: [0, 0, 1], len: 1, c: [0, 0, 0] }),
 ]);
 
 export function defaultChaosAxes() {
-  return AXIS_DEFAULTS.map((a) => ({ ...a, c: [...a.c] }));
+  return AXIS_DEFAULTS.map((a) => ({ ...a, more: [], u: [...a.u], c: [...a.c] }));
 }
 
-/** Clamped axes (always 3). / 정리된 축 3개 */
+/** Unit vector from azimuth / elevation (degrees). / 방위각·고도각 → 단위벡터 */
+export function dirFromAngles(azDeg, elDeg) {
+  const az = (azDeg * Math.PI) / 180;
+  const el = (elDeg * Math.PI) / 180;
+  return [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+}
+
+/** Azimuth / elevation (degrees) of an axis direction. / 축 방향의 방위각·고도각 */
+export function axisAngles(a) {
+  const d = axisDirection(a);
+  const h = Math.hypot(d[0], d[1]);
+  return {
+    az: h > 1e-6 ? (Math.atan2(d[1], d[0]) * 180) / Math.PI : 0,
+    el: (Math.atan2(d[2], h) * 180) / Math.PI,
+  };
+}
+
+/** Clamped axes (always 3). Legacy az/el docs migrate to u. / 정리된 축 3개 (옛 az/el → u) */
 export function resolveAxes(doc) {
   const raw = Array.isArray(doc?.axes) ? doc.axes : [];
   return AXIS_DEFAULTS.map((d, i) => {
     const a = raw[i] || {};
     const c = Array.isArray(a.c) ? a.c : d.c;
+    let u = Array.isArray(a.u) ? [0, 1, 2].map((k) => clamp(num(a.u[k], 0), -1, 1)) : null;
+    if (!u && (a.az !== undefined || a.el !== undefined)) u = dirFromAngles(clamp(num(a.az, 0), -180, 180), clamp(num(a.el, 0), -90, 90)).map((q) => Math.round(q * 1e4) / 1e4);
+    if (!u || Math.hypot(u[0], u[1], u[2]) < 1e-6) u = [...d.u];
+    // more = further channels the same axis drives (one axis → several variables); a channel sits on one axis only
+    // more = 같은 축이 함께 움직이는 다른 채널 (축 하나 → 변수 여러 개). 채널은 한 축에만
+    let target = AXIS_TARGETS.includes(a.target) ? a.target : 'none';
+    const more = [];
+    for (const v of Array.isArray(a.more) ? a.more : []) if (AXIS_TARGETS.includes(v) && v !== 'none' && v !== target && !more.includes(v)) more.push(v);
+    if (target === 'none' && more.length) target = more.shift();
     return {
-      target: AXIS_TARGETS.includes(a.target) ? a.target : 'none',
-      az: clamp(num(a.az, d.az), -180, 180),
-      el: clamp(num(a.el, d.el), -90, 90),
+      target,
+      more,
+      u,
       len: clamp(num(a.len, d.len), AXIS_LEN_RANGE[0], AXIS_LEN_RANGE[1]),
       c: [0, 1, 2].map((k) => clamp(num(c[k], 0), -AXIS_CENTER_RANGE, AXIS_CENTER_RANGE)),
     };
   });
 }
 
-/** Unit direction of an axis in normalised x/y/z. / 축의 단위 방향 */
+/**
+ * Put channel `ch` on axis `i` (doc edit, in place): it leaves every other axis and slot first. slot = 'main' makes it
+ * the axis' main target in place of the old one, 'add' appends it, 'none' only removes it.
+ * 채널 `ch`를 축 `i`에 배정 (문서 직접 수정): 먼저 다른 축·칸에서 빠짐. 'main' = 주 대상 교체, 'add' = 추가, 'none' = 빼기만
+ */
+export function assignAxisChannel(axes, i, ch, slot = 'add') {
+  if (!AXIS_TARGETS.includes(ch) || ch === 'none') return;
+  axes.forEach((a) => {
+    a.more = (Array.isArray(a.more) ? a.more : []).filter((v) => v !== ch);
+    if (a.target === ch) { a.target = a.more.shift() || 'none'; }
+  });
+  const a = axes[i];
+  if (!a || slot === 'none') return;
+  if (a.target === 'none') a.target = ch;
+  else if (slot === 'main') a.target = ch;
+  else a.more = [...a.more, ch];
+}
+
+/** Every channel an axis drives: its main target first, then the added ones. / 축이 움직이는 모든 채널 */
+export function axisTargets(a) {
+  if (!a || !a.target || a.target === 'none') return [];
+  return [a.target, ...(Array.isArray(a.more) ? a.more.filter((v) => v !== 'none' && v !== a.target) : [])];
+}
+
+/** Unit direction of an axis in normalised x/y/z (u / |u|; legacy az/el accepted). / 축의 단위 방향 */
 export function axisDirection(a) {
-  const az = (a.az * Math.PI) / 180;
-  const el = (a.el * Math.PI) / 180;
-  return [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+  const u = Array.isArray(a?.u) ? a.u : dirFromAngles(num(a?.az, 0), num(a?.el, 0));
+  const n = Math.hypot(u[0], u[1], u[2]);
+  return n > 1e-9 ? [u[0] / n, u[1] / n, u[2] / n] : [1, 0, 0];
+}
+
+// All axes as one object: turn the three axes together about world x / y / z, or stretch them along
+// world x / y / z (longer = weaker). The readout of the six sliders lives in doc.axesGroup.
+// 세 축을 하나의 물체로: 월드 x / y / z 둘레로 함께 회전, 월드 x / y / z 방향으로 늘이기 (길수록 약함).
+export const AXES_GROUP_ROT = 180;
+export const AXES_GROUP_LEN = Object.freeze([0.25, 4]);
+
+export function defaultAxesGroup() {
+  return { rot: [0, 0, 0], len: [1, 1, 1] };
+}
+
+/** Clamped group readout. / 정리된 전체 축 값 */
+export function resolveAxesGroup(doc) {
+  const g = doc?.axesGroup || {};
+  return {
+    rot: [0, 1, 2].map((k) => clamp(num(g.rot?.[k], 0), -AXES_GROUP_ROT, AXES_GROUP_ROT)),
+    len: [0, 1, 2].map((k) => clamp(num(g.len?.[k], 1), AXES_GROUP_LEN[0], AXES_GROUP_LEN[1])),
+  };
+}
+
+/**
+ * The three axes after one group step. kind 'rot': turn by `amount` degrees about world axis k
+ * (right-handed; origins turn about their common centre). kind 'len': stretch every axis vector
+ * (direction × length) by factor `amount` along world axis k. Returns new axes; input untouched.
+ * 전체 축 한 단계 적용: 'rot' = 월드 k축 둘레 회전(영점은 공통 중심 둘레), 'len' = k축 방향으로 축 벡터 늘이기.
+ */
+export function transformAxesGroup(axes, kind, k, amount, exact = false) {
+  const r4 = exact ? (q) => q : (q) => Math.round(q * 1e4) / 1e4; // exact: envelope steps, not stored / 엔벨로프 단계는 반올림 안 함
+  const [p, q] = [(k + 1) % 3, (k + 2) % 3];
+  const th = (amount * Math.PI) / 180;
+  const [cs, sn] = [Math.cos(th), Math.sin(th)];
+  const turn = (v) => { const o = [...v]; o[p] = v[p] * cs - v[q] * sn; o[q] = v[p] * sn + v[q] * cs; return o; };
+  const mid = [0, 1, 2].map((j) => axes.reduce((s, a) => s + a.c[j], 0) / axes.length);
+  return axes.map((a) => {
+    const d = axisDirection(a);
+    const mag = Math.hypot(a.u[0], a.u[1], a.u[2]) || 1; // keep the stored vector's size / 저장된 벡터 크기 유지
+    let v = d.map((x) => x * a.len);
+    let c = a.c;
+    if (kind === 'rot') {
+      v = turn(v);
+      c = turn(a.c.map((x, j) => x - mid[j])).map((x, j) => x + mid[j]);
+    } else {
+      v[k] *= amount;
+    }
+    const n = Math.hypot(v[0], v[1], v[2]);
+    if (n < 1e-9) return { ...a, u: [...a.u], c: [...a.c] };
+    let u = v.map((x) => (x / n) * mag);
+    const top = Math.max(1, ...u.map(Math.abs));
+    u = u.map((x) => r4(x / top));
+    return {
+      ...a,
+      u,
+      len: r4(clamp(n, AXIS_LEN_RANGE[0], AXIS_LEN_RANGE[1])),
+      c: c.map((x) => r4(clamp(x, -AXIS_CENTER_RANGE, AXIS_CENTER_RANGE))),
+    };
+  });
+}
+
+// --------------------------------------------------------------------------
+// Axis envelopes / 축 엔벨로프
+// doc.axisEnv[key] = lane (normalizeEnvLane; x = time of the piece) moves one axis setting over the piece.
+// Keys — per axis i = 0…2 (A, B, C): `a<i>.c<k>` origin x / y / z, `a<i>.u<k>` direction vector x / y / z,
+// `a<i>.az`, `a<i>.el` (degrees), `a<i>.str` strength (1 / length); all axes: `g.rot<k>` (degrees), `g.len<k>` (×).
+// Order at each moment: origin and direction vector → azimuth / elevation → strength → the group lanes (turn x, y,
+// z, then length x, y, z), each group lane as its difference from the group slider's fixed value.
+// 축 설정을 곡 동안 움직이는 레인. 적용 순서: 영점·방향 벡터 → 방위각·고도각 → 강도 → 전체 축 (회전 x, y, z → 길이 x, y, z;
+// 전체 축 레인은 전체 축 슬라이더의 고정값과의 차이만큼 적용).
+// --------------------------------------------------------------------------
+const AXIS_ENV_KINDS = Object.freeze({
+  // hard: limits the ×15 range never crosses (core/wide-range.js); u has no ×15 (a direction is normalised anyway)
+  // hard: ×15 범위에서도 넘지 않는 한계; u는 ×15 없음 (방향은 어차피 정규화)
+  c: { min: -2, max: 2 }, u: { min: -1, max: 1, noWide: true }, az: { min: -180, max: 180 }, el: { min: -90, max: 90 }, str: { min: 0.25, max: 10, hard: [0.01, Infinity] },
+  rot: { min: -AXES_GROUP_ROT, max: AXES_GROUP_ROT }, len: { min: AXES_GROUP_LEN[0], max: AXES_GROUP_LEN[1], hard: [0.01, Infinity] },
+});
+export const AXIS_ENV_KEYS = Object.freeze([
+  ...[0, 1, 2].flatMap((i) => [...[0, 1, 2].map((k) => `a${i}.c${k}`), ...[0, 1, 2].map((k) => `a${i}.u${k}`), `a${i}.az`, `a${i}.el`, `a${i}.str`]),
+  ...[0, 1, 2].map((k) => `g.rot${k}`), ...[0, 1, 2].map((k) => `g.len${k}`),
+]);
+/** { key, axis (0…2, or −1 = all axes), kind, k, min, max } of a lane key, or null. / 레인 키 풀이 */
+export function axisEnvDef(key) {
+  const m = /^(?:a([0-2])|g)\.(c|u|az|el|str|rot|len)([0-2])?$/.exec(String(key));
+  if (!m || !AXIS_ENV_KEYS.includes(key)) return null;
+  return { key, id: key, axis: m[1] === undefined ? -1 : Number(m[1]), kind: m[2], k: m[3] === undefined ? -1 : Number(m[3]), ...AXIS_ENV_KINDS[m[2]] };
+}
+/** axisEnvDef with the ×15 range when doc.wide[key] is on. / ×15 적용 정의 */
+export const axisEnvDefOf = (doc, key) => { const d = axisEnvDef(key); return d && !d.noWide ? widenDef(d, isWide(doc, key)) : d; };
+/** A system parameter's definition with the ×15 range when doc.wide[id] is on. / ×15 적용 파라미터 정의 */
+export const chaosParamDef = (sys, doc, id) => { const d = sys.params.find((x) => x.id === id); return d ? widenDef(d, isWide(doc, id)) : null; };
+/** The fixed (slider) value a lane key stands for. / 레인 키의 고정(슬라이더) 값 */
+export function axisEnvStatic(doc, key, axes = resolveAxes(doc), group = resolveAxesGroup(doc)) {
+  const d = axisEnvDef(key);
+  if (!d) return 0;
+  if (d.axis < 0) return group[d.kind][d.k];
+  const a = axes[d.axis];
+  if (d.kind === 'c') return a.c[d.k];
+  if (d.kind === 'u') return a.u[d.k];
+  if (d.kind === 'str') return 1 / a.len;
+  return axisAngles(a)[d.kind];
+}
+/**
+ * The moving axes of a document, or null when no axis lane is on:
+ * { lanes: [[key, lane]], key (JSON, for signatures), values(u) → { key: value }, at(u) → the three axes },
+ * u = (time in the piece) / (length of the piece).
+ * 문서의 움직이는 축 (켜진 레인이 없으면 null). u = 곡 진행도.
+ */
+export function axesMotion(doc, duration) {
+  const lanes = [];
+  for (const key of AXIS_ENV_KEYS) {
+    const raw = doc?.axisEnv?.[key];
+    if (raw?.on) lanes.push([key, normalizeEnvLane(axisEnvDefOf(doc, key), raw)]);
+  }
+  if (!lanes.length) return null;
+  const base = resolveAxes(doc);
+  const g0 = resolveAxesGroup(doc);
+  let fns = null;
+  const compiled = () => fns || (fns = lanes.map(([key, lane]) => { const def = axisEnvDefOf(doc, key); const f = compileLane(lane, [0, duration]); return [key, (u) => clamp(f(u * duration), def.min, def.max)]; }));
+  const values = (u) => { const x = clamp(u, 0, 1); const o = {}; for (const [key, f] of compiled()) o[key] = f(x); return o; };
+  const at = (u) => {
+    const v = values(u);
+    let axes = base.map((a, i) => {
+      const c = [...a.c];
+      let dir = [...a.u];
+      let len = a.len;
+      for (let k = 0; k < 3; k++) {
+        if (v[`a${i}.c${k}`] !== undefined) c[k] = v[`a${i}.c${k}`];
+        if (v[`a${i}.u${k}`] !== undefined) dir[k] = v[`a${i}.u${k}`];
+      }
+      if (Math.hypot(dir[0], dir[1], dir[2]) < 1e-6) dir = [...a.u]; // never the zero vector / 영벡터 방지
+      const az = v[`a${i}.az`];
+      const elv = v[`a${i}.el`];
+      if (az !== undefined || elv !== undefined) { const ang = axisAngles({ u: dir }); dir = dirFromAngles(az ?? ang.az, elv ?? ang.el); }
+      const str = v[`a${i}.str`];
+      if (str !== undefined) len = clamp(1 / Math.max(0.01, str), AXIS_LEN_RANGE[0], AXIS_LEN_RANGE[1]);
+      return { ...a, u: dir, c, len };
+    });
+    for (let k = 0; k < 3; k++) if (v[`g.rot${k}`] !== undefined) axes = transformAxesGroup(axes, 'rot', k, v[`g.rot${k}`] - g0.rot[k], true);
+    for (let k = 0; k < 3; k++) if (v[`g.len${k}`] !== undefined) axes = transformAxesGroup(axes, 'len', k, v[`g.len${k}`] / g0.len[k], true);
+    return axes;
+  };
+  return { lanes, values, at, key: JSON.stringify([lanes, duration, g0]) };
 }
 
 /** Per-coordinate {mid, half} of the reference x/y/z range (portrait + axes). / 기준 x/y/z 정규화 틀 */
@@ -122,6 +318,38 @@ export function axisValues(A, v, a, out = new Float32Array(v.src.x.length)) {
 
 /** id → frozen system definition. / 시스템 정의 Map */
 export const CHAOS_SYSTEMS = new Map();
+
+/**
+ * Families of systems, in the order they are listed. A system names its family with `family` in its
+ * definition, or is looked up here by id. / 시스템 패밀리 (표시 순서). 정의의 family 또는 이 표에서 찾음.
+ *   attractor   strange attractors: the orbit never repeats and never leaves a bounded shape
+ *   driven      one oscillator, pushed from outside: resonance, locking, spikes
+ *   mechanics   bodies under forces: pendulum, gravity, friction, magnetic field
+ *   collective  many units acting on each other: synchronisation, populations
+ *   map         maps: one step = one note
+ *   curve       deterministic curves that are not dynamics
+ *   user        your own equations (chaos-user.js)
+ */
+export const CHAOS_FAMILIES = Object.freeze(['attractor', 'driven', 'mechanics', 'collective', 'map', 'curve', 'user']);
+const CHAOS_SYSTEM_FAMILY = Object.freeze({
+  lorenz: 'attractor', rossler: 'attractor', thomas: 'attractor', aizawa: 'attractor', chua: 'attractor', rikitake: 'attractor',
+  duffing: 'driven', vanderpol: 'driven', rlc: 'driven', josephson: 'driven', fhn: 'driven', laser: 'driven',
+  dpend: 'mechanics', threebody: 'mechanics', stickslip: 'mechanics', bottle: 'mechanics',
+  kuramoto: 'collective', lotka: 'collective',
+  logistic: 'map', henon: 'map', circle: 'map',
+  zeta: 'curve',
+});
+/** Family of a system (a map falls back to 'map', anything else to 'attractor'). / 시스템의 패밀리 */
+export function chaosFamilyOf(sys) {
+  const s = typeof sys === 'string' ? CHAOS_SYSTEMS.get(sys) : sys;
+  const f = s?.family || CHAOS_SYSTEM_FAMILY[s?.id];
+  return CHAOS_FAMILIES.includes(f) ? f : s?.kind === 'map' ? 'map' : 'attractor';
+}
+/** Systems grouped by family: [{ family, systems }], empty families left out. / 패밀리별 시스템 */
+export function chaosSystemsByFamily() {
+  // hidden: the registered user systems (one per definition) — the list shows their template / 등록된 사용자 시스템은 숨김
+  return CHAOS_FAMILIES.map((family) => ({ family, systems: [...CHAOS_SYSTEMS.values()].filter((s) => !s.hidden && chaosFamilyOf(s) === family) })).filter((g) => g.systems.length);
+}
 
 const P = (id, min, max, def, step) => Object.freeze({ id, min, max, default: def, step });
 
@@ -169,10 +397,11 @@ export function systemSources(sys) {
   return [...base, ...sys.extras.map((e) => e.id)];
 }
 
-/** Params clamped to the system's ranges (missing → default). / 시스템 파라미터 정리 */
-export function resolveSystemParams(sys, raw) {
+/** Params clamped to the system's ranges — the ×15 range where doc.wide says so (missing → default). / 시스템 파라미터 정리 */
+export function resolveSystemParams(sys, raw, doc = null) {
   const out = {};
-  for (const d of sys.params) {
+  for (const d0 of sys.params) {
+    const d = widenDef(d0, isWide(doc, d0.id));
     const v = Number(raw?.[d.id]);
     out[d.id] = Number.isFinite(v) ? clamp(v, d.min, d.max) : d.default;
   }
@@ -466,12 +695,95 @@ export function percentileRange(arr, lo = 0.02, hi = 0.98) {
 
 function sweepInfo(sys, doc) {
   const sw = doc.sweep || {};
-  const def = sys.params.find((d) => d.id === sw.param);
+  const def = chaosParamDef(sys, doc, sw.param);
   if (!sw.on || !def) return null;
-  return { param: def.id, from: clamp(Number(sw.from) || def.min, def.min, def.max), to: clamp(Number(sw.to) || def.max, def.min, def.max) };
+  // 0 is a value like any other (Duffing α runs −2 … 2): only a missing / non-numeric end falls back to the range end
+  // 0도 값입니다 (더핑 α는 −2 … 2): 비었거나 숫자가 아닐 때만 범위 끝으로
+  const end = (v, d) => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
+  return { param: def.id, from: clamp(end(sw.from, def.min), def.min, def.max), to: clamp(end(sw.to, def.max), def.min, def.max) };
 }
 
-const applySweep = (pp, sw, u) => { if (sw) pp[sw.param] = sw.from + (sw.to - sw.from) * clamp(u, 0, 1); };
+/**
+ * Parameter envelope lanes of a document: doc.env[paramId] = { on, dom: null | [a, b] (s), min, max, curve } — the
+ * lane of ui/envelope-window.js with the piece's time as x. An envelope on a parameter replaces a sweep of it.
+ * 문서의 파라미터 엔벨로프 레인: doc.env[id] (x = 곡 시간). 같은 파라미터의 스윕보다 우선.
+ */
+export function normalizeEnvLane(def, raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const fin = (v, d) => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
+  const pts = r.curve?.customPoints;
+  return {
+    on: !!r.on,
+    dom: Array.isArray(r.dom) && r.dom.length === 2 && Number.isFinite(Number(r.dom[0])) && Number(r.dom[1]) - Number(r.dom[0]) > 1e-6 ? [Number(r.dom[0]), Number(r.dom[1])] : null,
+    min: clamp(fin(r.min, def.min), def.min, def.max),
+    max: clamp(fin(r.max, def.max), def.min, def.max),
+    scale: 'lin',
+    curve: r.curve && typeof r.curve === 'object' && (r.curve.engine !== 'custom' || (Array.isArray(pts) && pts.length >= 2))
+      ? { ...r.curve }
+      : { engine: 'custom', reverse: false, inverse: false, customPoints: [{ x: 0, y: 0.5, handles: [] }, { x: 1, y: 0.5, handles: [] }] },
+  };
+}
+
+/** A new lane that holds `value` (so switching it on changes nothing yet). / 값을 그대로 유지하는 새 레인 */
+export function createEnvLane(def, value) {
+  const y = clamp((value - def.min) / Math.max(1e-12, def.max - def.min), 0, 1); // not rounded: the value must stay exactly / 반올림하지 않음 (값이 그대로여야 함)
+  return normalizeEnvLane(def, { on: true, curve: { engine: 'custom', reverse: false, inverse: false, customPoints: [{ x: 0, y, handles: [] }, { x: 1, y, handles: [] }] } });
+}
+
+/**
+ * Everything that moves a parameter over the piece: the sweep (one parameter, a straight ramp) and the envelope
+ * lanes. → null, or { sweep, lanes: [[id, lane]], ids, key } (key = JSON for signatures).
+ * 곡 동안 파라미터를 움직이는 것 전부: 스윕(직선)과 엔벨로프 레인.
+ */
+function motionInfo(sys, doc, duration) {
+  const lanes = [];
+  for (const def0 of sys.params) {
+    const raw = doc.env?.[def0.id];
+    if (raw?.on) lanes.push([def0.id, normalizeEnvLane(chaosParamDef(sys, doc, def0.id), raw)]);
+  }
+  let sweep = sweepInfo(sys, doc);
+  if (sweep && lanes.some(([id]) => id === sweep.param)) sweep = null;
+  if (!sweep && !lanes.length) return null;
+  // compiled on first use: signatures ask for the key on every frame / 처음 쓸 때 컴파일 (시그니처는 프레임마다 key만 읽음)
+  let fns = null;
+  const compiled = () => fns || (fns = lanes.map(([id, lane]) => { const def = chaosParamDef(sys, doc, id); const f = compileLane(lane, [0, duration]); return [id, (u) => clamp(f(u * duration), def.min, def.max)]; }));
+  return { sweep, lanes, compiled, ids: [...(sweep ? [sweep.param] : []), ...lanes.map(([id]) => id)], key: lanes.length ? JSON.stringify([sweep, lanes, duration]) : JSON.stringify(sweep) };
+}
+
+/** Write the moving parameters at u = (time in the piece) / (length of the piece). / 곡 진행도 u에서의 값 */
+const applySweep = (pp, mo, u) => {
+  if (!mo) return;
+  const x = clamp(u, 0, 1);
+  if (mo.sweep) pp[mo.sweep.param] = mo.sweep.from + (mo.sweep.to - mo.sweep.from) * x;
+  for (const [id, f] of mo.compiled()) pp[id] = f(x);
+};
+
+/**
+ * The three axes at every stage-A sample: per axis { w: [x, y, z] (direction / length), c: [x, y, z] } as
+ * Float32Arrays, so a voice projects with one pass. / 1단계 샘플마다의 세 축 (방향 ÷ 길이, 영점)
+ */
+function axisTracks(A, motion) {
+  const n = A.Ms;
+  const tr = [0, 1, 2].map(() => ({ w: [0, 1, 2].map(() => new Float32Array(n)), c: [0, 1, 2].map(() => new Float32Array(n)) }));
+  for (let j = 0; j < n; j++) {
+    const u = A.kind === 'flow' ? (n > 1 ? j / (n - 1) : 0) : j / A.rate / A.duration;
+    const axes = motion.at(u);
+    for (let i = 0; i < 3; i++) {
+      const d = axisDirection(axes[i]);
+      for (let k = 0; k < 3; k++) { tr[i].w[k][j] = d[k] / axes[i].len; tr[i].c[k][j] = axes[i].c[k]; }
+    }
+  }
+  return tr;
+}
+function axisValuesMoving(A, v, tr, out = new Float32Array(v.src.x.length)) {
+  const f = refFrame(A);
+  const { x, y, z } = v.src;
+  const n = Math.min(out.length, tr.w[0].length);
+  for (let j = 0; j < n; j++) {
+    out[j] = ((x[j] - f[0].mid) / f[0].half - tr.c[0][j]) * tr.w[0][j] + ((y[j] - f[1].mid) / f[1].half - tr.c[1][j]) * tr.w[1][j] + ((z[j] - f[2].mid) / f[2].half - tr.c[2][j]) * tr.w[2][j];
+  }
+  return out;
+}
 
 // LRU helper / LRU 캐시
 function lruGet(map, key) {
@@ -498,7 +810,7 @@ export const getReferenceCount = () => refCount;
  * 기본 초기값에서 긴 기준 궤적 → 소스별 2–98 퍼센타일, 중심, 지름. (system, params, sweep, dt) 캐시.
  */
 export function computeReference(sys, params, sweep, dt) {
-  const key = JSON.stringify([sys.id, params, sweep, sys.kind === 'flow' ? dt : 0]);
+  const key = JSON.stringify([sys.id, params, sweep ? sweep.key : null, sys.kind === 'flow' ? dt : 0]);
   const hit = lruGet(refCache, key);
   if (hit) return hit;
   refCount++;
@@ -559,6 +871,53 @@ export function computeReference(sys, params, sweep, dt) {
 }
 
 // ==========================================================================
+// Frozen orbit (the attractor of fixed parameter values) / 고정 파라미터의 궤도
+// ==========================================================================
+
+const orbitCache = new Map();
+export const ORBIT_POINTS = 2400;
+const ORBIT_STEPS = 14000; // integration budget of one orbit / 궤도 하나의 적분 예산
+
+/**
+ * One trajectory with the parameters held at `params` — what the phase portrait would show if those values never
+ * changed: default IC → transient → up to `simTime`. The portrait of a moving parameter (sweep / envelope) draws
+ * it for the values at the playhead. → { x, y, z: Float32Array, n, finite }. Cached by (system, params, dt, time).
+ * 파라미터를 params로 고정한 궤적 하나 — 값이 변하지 않을 때의 위상초상. 움직이는 파라미터의 재생 위치 값으로 그림.
+ */
+export function frozenOrbit(sys, params, dt = 0.005, simTime = 60) {
+  const flow = sys.kind === 'flow';
+  const key = JSON.stringify([sys.id, params, flow ? dt : 0, flow ? simTime : 0]);
+  const hit = orbitCache.get(key);
+  if (hit) return hit;
+  const dim = sys.dim;
+  const pp = { ...params };
+  const s = Float64Array.from(sys.defaultIC);
+  const c = new Float64Array(3);
+  const rk = flow ? createRK4(dim) : null;
+  const logistic = sys.id === 'logistic';
+  const step = (t, n) => { if (flow) rk(sys.deriv, s, pp, t, dt, s); else sys.step(s, pp, n, s); if (logistic) s[0] = clamp(s[0], 1e-12, 1 - 1e-12); };
+  const tSteps = flow ? Math.min(4000, Math.round(REF_TRANSIENT / dt)) : 200;
+  const total = flow ? Math.max(2, Math.min(ORBIT_STEPS, Math.ceil(simTime / dt))) : ORBIT_POINTS;
+  const stride = Math.max(1, Math.ceil(total / ORBIT_POINTS));
+  const cap = Math.floor(total / stride) + 1;
+  const x = new Float32Array(cap);
+  const y = new Float32Array(cap);
+  const z = new Float32Array(cap);
+  let bad = false;
+  for (let k = 0; k < tSteps && !bad; k++) { step((k - tSteps) * dt, k); bad = isBad(s); }
+  let n = 0;
+  for (let k = 0; k <= total && !bad; k++) {
+    if (k % stride === 0 && n < cap) { coordsOf(sys, s, pp, k * dt, c); x[n] = c[0]; y[n] = c[1]; z[n] = c[2]; n++; }
+    step(k * dt, k + tSteps);
+    bad = isBad(s);
+  }
+  const out = Object.freeze({ x, y, z, n, finite: !bad });
+  orbitCache.set(key, out);
+  while (orbitCache.size > 48) orbitCache.delete(orbitCache.keys().next().value);
+  return out;
+}
+
+// ==========================================================================
 // Document normalisation & signatures / 문서 정규화·시그니처
 // ==========================================================================
 
@@ -568,17 +927,20 @@ const int = (v, lo, hi, d) => clamp(Math.round(num(v, d)), lo, hi);
 /** Numeric run settings after clamping (shared by stage A and the UI). / 실행 설정 정리 */
 export function resolveRun(doc) {
   const sys = getChaosSystem(doc.system);
+  const duration = clamp(num(doc.duration, 30), 1, 600);
+  const motion = motionInfo(sys, doc, duration);
   return {
     sys,
-    params: resolveSystemParams(sys, doc.params),
-    sweep: sweepInfo(sys, doc),
+    params: resolveSystemParams(sys, doc.params, doc),
+    sweep: motion ? motion.sweep : null,
+    motion,
     seed: int(doc.seed, 0, 1e9, 1),
     N: int(doc.voices, 1, MAX_CHAOS_VOICES, 8),
     spread: clamp(num(doc.spread, 1e-6), 1e-12, 1),
     dt: clamp(num(doc.dt, 0.005), 1e-4, 0.1),
     transient: clamp(num(doc.transient, 20), 0, 5000),
     simTime: clamp(num(doc.simTime, 60), 1, 5000),
-    duration: clamp(num(doc.duration, 30), 1, 600),
+    duration,
     rate: clamp(num(doc.discrete?.rate, 8), 0.5, 32),
   };
 }
@@ -586,7 +948,7 @@ export function resolveRun(doc) {
 export function trajectorySignature(doc) {
   const r = resolveRun(doc);
   const map = r.sys.kind === 'map';
-  return JSON.stringify([r.sys.id, r.params, r.sweep, r.seed, r.N, r.spread, map ? 0 : r.dt, Math.round(r.transient * 1e6), r.simTime, r.duration, map ? r.rate : 0]);
+  return JSON.stringify([r.sys.id, r.params, r.motion ? r.motion.key : null, r.seed, r.N, r.spread, map ? 0 : r.dt, Math.round(r.transient * 1e6), r.simTime, r.duration, map ? r.rate : 0]);
 }
 
 // ==========================================================================
@@ -623,9 +985,9 @@ export function bakeChaosTrajectories(doc, { system = null, noCache = false } = 
   bakeCount++;
   const run = resolveRun(doc);
   const sys = system || run.sys;
-  const params = system ? resolveSystemParams(sys, doc.params) : run.params;
-  const sweep = system ? sweepInfo(sys, doc) : run.sweep;
+  const params = system ? resolveSystemParams(sys, doc.params, doc) : run.params;
   const { seed, N, spread, transient, simTime, duration, rate } = run;
+  const sweep = system ? motionInfo(sys, doc, duration) : run.motion; // sweep + envelope lanes / 스윕 + 엔벨로프 레인
   const flow = sys.kind === 'flow';
   const dim = sys.dim;
   let dt = run.dt;
@@ -673,7 +1035,9 @@ export function bakeChaosTrajectories(doc, { system = null, noCache = false } = 
   const voices = [];
   const dirs = [];
   for (let i = 0; i < N; i++) dirs.push(i === 0 ? null : unitVector(rand, dim, mask, new Float64Array(dim)));
-  const sweepVals = sweep ? new Float32Array(Ms) : null;
+  // value of every moving parameter at each sample (voice 0's clock) / 움직이는 파라미터의 샘플별 값
+  const paramVals = sweep ? Object.fromEntries(sweep.ids.map((id) => [id, new Float32Array(Ms)])) : null;
+  const sweepVals = sweep?.sweep ? paramVals[sweep.sweep.param] : null;
   let lyapunov = NaN;
 
   const s = new Float64Array(dim);
@@ -728,7 +1092,7 @@ export function bakeChaosTrajectories(doc, { system = null, noCache = false } = 
           for (let d = 0; d < dim; d++) d2 += (stInterp[d] - st0[j * dim + d]) ** 2;
           logd[j] = Math.log10(Math.max(Math.sqrt(d2), 1e-300));
         }
-        if (sweepVals && i === 0) sweepVals[j] = pp[sweep.param];
+        if (paramVals && i === 0) for (const id of sweep.ids) paramVals[id][j] = pp[id];
         j++;
       }
       if (k === sSteps) break;
@@ -833,7 +1197,8 @@ export function bakeChaosTrajectories(doc, { system = null, noCache = false } = 
     divergeSim: divergeIdx >= 0 ? sampleTau(divergeIdx) : null,
     anyDiverged: voices.some((v) => v.diverged),
     sweepVals,
-    sweep,
+    sweep: sweep ? sweep.sweep : null,
+    paramVals,
     steps: tSteps + (N + 1) * (sSteps + 2),
     bakeMs: (globalThis.performance || Date).now() - t0,
     sampleTau,
@@ -887,11 +1252,15 @@ function resolveChannel(sys, ch, fallbackSource, defaults) {
     curve: PITCH_CURVES.includes(ch?.curve) ? ch.curve : 'linear',
     invert: !!ch?.invert,
     quantize: QUANTIZE_MODES.includes(ch?.quantize) ? ch.quantize : 'off',
+    edo: sanitizeEdo(ch?.edo, 24), // steps per octave for 'edo' (1–72) / 옥타브당 음 수
     scale: SCALES[ch?.scale] ? ch.scale : 'major',
     root: int(ch?.root, 0, 11, 0),
     slewMs: clamp(num(ch?.slewMs, 0), 0, 2000),
     quantAmt: clamp(num(ch?.quantAmt, 1), 0, 1), // 0 = continuous … 1 = fully snapped / 양자화 정도
     sens: clamp(num(ch?.sens, 1), 0, 4), // sensitivity of the output to the source position / 민감도
+    // auto fit: the smallest … largest value the source takes over the piece (all voices) fills Low … High exactly
+    // 자동 맞춤: 곡 동안 소스가 갖는 최솟값 … 최댓값(모든 보이스)이 하한 … 상한을 정확히 채움
+    fit: !!ch?.fit,
   };
 }
 
@@ -910,10 +1279,13 @@ export function resolveMapping(doc) {
     normalize: NORMALIZE_MODES.includes(doc.normalize) ? doc.normalize : 'reference',
     axes: resolveAxes(doc),
   };
-  // A channel assigned to a 3-D axis reads that axis (first axis wins). / 3D 축 할당이 소스를 대신함
+  // A channel assigned to a 3-D axis reads that axis (first axis wins); one axis may drive several channels.
+  // 3D 축 할당이 소스를 대신함 (먼저 오는 축 우선). 축 하나가 채널 여러 개를 움직일 수 있음
   out.axes.forEach((a, i) => {
-    const ch = out[a.target];
-    if (ch && !AXIS_IDS.includes(ch.source)) ch.source = AXIS_IDS[i];
+    for (const tg of axisTargets(a)) {
+      const ch = out[tg];
+      if (ch && !AXIS_IDS.includes(ch.source)) ch.source = AXIS_IDS[i];
+    }
   });
   return out;
 }
@@ -930,7 +1302,7 @@ function mapChannel(values, range, ch, isPitch, out) {
     if (ch.invert) u = 1 - u;
     let y = ch.lo + (ch.hi - ch.lo) * shapeCurve(u, ch.curve);
     if (isPitch && ch.quantize !== 'off' && ch.quantAmt > 0) {
-      const q = ch.quantize === '12tet' ? Math.round(y) : quantizeToScale(y, ch.scale, ch.root);
+      const q = ch.quantize === '12tet' ? Math.round(y) : ch.quantize === 'edo' ? snapEdo(y, ch.edo, ch.root) : quantizeToScale(y, ch.scale, ch.root);
       y += ch.quantAmt * (q - y);
     }
     out[j] = clamp(y, lo, hi);
@@ -960,7 +1332,7 @@ function expandNotes(notes, rate, M, ramp, out) {
 }
 
 export function mappingSignature(doc, A) {
-  return `${A.bakeId}|${JSON.stringify(resolveMapping(doc))}`;
+  return `${A.bakeId}|${JSON.stringify(resolveMapping(doc))}|${axesMotion(doc, A.duration)?.key || ''}`;
 }
 
 /**
@@ -982,13 +1354,31 @@ export function bakeChaos(doc, opts = {}) {
   const ramp = mapping.discrete.mode === 'hold' ? 1 / BAKE_RATE : clamp(mapping.discrete.glideMs / 1000, 1 / BAKE_RATE, 1 / A.rate);
   const chans = ['pitch', 'gain', 'bright'];
   const ranges = {};
-  const voices = A.voices.map((v) => {
+  // axis envelopes: the axes move over the piece / 축 엔벨로프: 축이 곡 동안 움직임
+  const motion = axesMotion(doc, A.duration);
+  const tracks = motion && chans.some((c) => AXIS_IDS.includes(mapping[c].source)) ? axisTracks(A, motion) : null;
+  // source values of every channel and voice; a channel with auto fit takes its range from all of them
+  // 채널·보이스별 소스 값. 자동 맞춤 채널은 그 전체에서 범위를 얻음
+  const srcVals = {};
+  const fitRange = {};
+  for (const c of chans) {
+    const ch = mapping[c];
+    const ai = AXIS_IDS.indexOf(ch.source);
+    srcVals[c] = A.voices.map((v) => (ai >= 0 ? (tracks ? axisValuesMoving(A, v, tracks[ai]) : axisValues(A, v, mapping.axes[ai])) : v.src[ch.source]));
+    if (ch.fit) {
+      let lo = Infinity; let hi = -Infinity;
+      for (const arr of srcVals[c]) for (let j = 0; j < arr.length; j++) { const x = arr[j]; if (x < lo) lo = x; if (x > hi) hi = x; }
+      if (hi > lo) { fitRange[c] = [lo, hi]; ranges[c] = fitRange[c]; }
+    }
+  }
+  const voices = A.voices.map((v, vi) => {
     const res = { notes: flow ? null : {} };
     for (const c of chans) {
-      const ch = mapping[c];
-      const ai = AXIS_IDS.indexOf(ch.source);
-      const values = ai >= 0 ? axisValues(A, v, mapping.axes[ai]) : v.src[ch.source];
-      const range = mapping.normalize === 'reference' ? (ai >= 0 ? [-1, 1] : A.ref.ranges[ch.source]) : percentileRange(values);
+      const ai = AXIS_IDS.indexOf(mapping[c].source);
+      const values = srcVals[c][vi];
+      const fitted = fitRange[c];
+      const ch = fitted && mapping[c].sens !== 1 ? { ...mapping[c], sens: 1 } : mapping[c]; // fitted: the range itself is the sensitivity / 맞춤이 곧 민감도
+      const range = fitted || (mapping.normalize === 'reference' ? (ai >= 0 ? [-1, 1] : A.ref.ranges[ch.source]) : percentileRange(values));
       if (!ranges[c]) ranges[c] = range;
       const mapped = mapChannel(values, range, ch, c === 'pitch', new Float32Array(values.length));
       if (flow) {
@@ -1001,7 +1391,7 @@ export function bakeChaos(doc, opts = {}) {
     return res;
   });
   const stepMode = flow ? mapping.pitch.quantize !== 'off' && mapping.pitch.quantAmt >= 0.999 && mapping.pitch.slewMs < 10 : mapping.discrete.mode === 'hold';
-  const out = Object.freeze({ sig, A, M, voices, mapping, ranges, stepMode, ramp });
+  const out = Object.freeze({ sig, A, M, voices, mapping, ranges, stepMode, ramp, motion });
   if (sig) lruSet(mapCache, sig, out);
   return out;
 }

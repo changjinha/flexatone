@@ -8,6 +8,7 @@
  */
 
 import { registerSelfCheck, appState } from '../../core/state.js';
+import { glissLegato } from '../../core/legato.js';
 import { buildSpline } from '../../modules/spline3d.js';
 import { createSource, normalizeSpaceDoc, createDefaultSpaceParams, bakeSource, getKinematics, effectiveC } from './space-engine.js';
 import {
@@ -217,7 +218,7 @@ registerSelfCheck('space-f1: stems and channels in sound — stem targets, L / R
   }
   // The real renderer: stems of the Glissando editor add up to the whole / 실제 렌더러: 스템의 합 = 전체
   const st = listInstanceStems('@glissando');
-  if (!real?.stems || !st.ok || appState.legatoJoin) return; // one voice, or joined voices (a joint belongs to no single stem) / 보이스 하나이거나 이음 모드
+  if (!real?.stems || !st.ok || glissLegato().on) return; // one voice, or joined voices (a joint belongs to no single stem) / 보이스 하나이거나 이음 모드
   a.ok(describeInstance('@glissando#' + st.list[0].key).ok && describeInstance('@glissando#' + st.list[0].key).key !== describeInstance('@glissando').key, 'a stem has its own render key');
   const whole = await real.render('@glissando', 'doc', 24000, []);
   if (!whole) return;

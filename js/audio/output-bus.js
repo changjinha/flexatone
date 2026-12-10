@@ -5,7 +5,7 @@
  *
  *   Glissando / Risset / Field / scrub → getOutputBus(ctx) = fader GainNode
  *     fader.gain ← setTargetAtTime(A, t, τ = smoothMs)  (native one-pole: no zipper noise)
- *     fader → destination
+ *     fader → EQ (modules/output-eq.js, 5 biquads + bypass) → limiter → destination
  *     fader → [AudioWorklet 'fx-loudness' (Blob)] → silent sink → destination  (analysis tap)
  *   Worklet: modules/loudness-model.js LoudnessAnalyzer (FFT 1024 / hop 512 / 24 Bark / masking /
  *   α = 0.23 Sone), posting ~30 frames/s. Loudness Lock (mode 'sone') steers the fader from it.
@@ -17,6 +17,7 @@
 import { appState, normalizeOutputConfig } from '../core/state.js';
 import { outputAmpFor, ampDb, loudnessLockStep } from '../modules/output-stage.js';
 import { LoudnessAnalyzer, decodeLoudnessPacket } from '../modules/loudness-model.js';
+import { eqBiquads } from '../modules/output-eq.js';
 
 export const LOUDNESS_PROCESSOR = 'fx-loudness';
 export const METER_FPS = 30;
@@ -75,6 +76,7 @@ export function getLockDb() {
 
 /** 'off' | 'loading' | 'ready' | 'unsupported' | 'error' | 'idle' (no context yet). */
 export function getLoudnessStatus() {
+  if (offline) return 'ready';
   if (!bus) return 'idle';
   if (!normalizeOutputConfig(appState.output).analyzer) return 'off';
   return bus.status;
@@ -91,7 +93,61 @@ export function onLoudnessFrame(fn) {
   return () => listeners.delete(fn);
 }
 
+function emitFrame(frame) {
+  latest = frame;
+  for (const fn of listeners) {
+    try { fn(latest); } catch (e) { console.error(e); }
+  }
+}
+
+// ---- Offline feed (video render): the rendered sound goes through the same analyzer, frame by frame,
+// so the output bands show what the live analyzer would. Live packets are ignored meanwhile.
+// 오프라인 공급 (동영상 렌더): 렌더된 소리를 같은 분석기로 — 그동안 실시간 패킷은 무시
+let offline = null; // { an, packet, buf, pos, every, next }
+
+/** Start feeding `buffer` from `fromSec`. / 오프라인 분석 시작 */
+export function beginOfflineLoudness(buffer, fromSec = 0) {
+  if (!buffer) { offline = null; return; }
+  const c = normalizeOutputConfig(appState.output);
+  const sr = buffer.sampleRate;
+  const an = new LoudnessAnalyzer(sr, { fullScaleDbSpl: c.fullScaleDbSpl });
+  const every = Math.max(1, Math.round(sr / METER_FPS)); // ~30 packets per second of sound, like the worklet
+  const pos = Math.max(0, Math.round(fromSec * sr));
+  offline = { an, packet: new Float32Array(an.packetSize), buf: buffer, pos, every, next: pos + every };
+  latest = null;
+}
+
+/** Analyze the sound up to `sec` (moving forward only), posting a frame every 1/30 s of sound. / sec까지 분석 */
+export function advanceOfflineLoudness(sec) {
+  const o = offline;
+  if (!o) return;
+  const b = o.buf;
+  const target = Math.max(0, Math.round(sec * b.sampleRate));
+  const L = b.getChannelData(0);
+  const R = b.numberOfChannels > 1 ? b.getChannelData(1) : null;
+  while (o.pos < target) {
+    const n = Math.min(o.next - o.pos, target - o.pos);
+    const inBuf = Math.max(0, Math.min(n, b.length - o.pos));
+    if (inBuf > 0) o.an.push(L.subarray(o.pos, o.pos + inBuf), R ? R.subarray(o.pos, o.pos + inBuf) : null, inBuf);
+    if (n > inBuf) o.an.pushSilence(n - inBuf);
+    o.pos += n;
+    if (o.pos >= o.next) {
+      o.next += o.every;
+      o.an.writePacket(o.packet);
+      emitFrame(decodeLoudnessPacket(o.packet));
+    }
+  }
+}
+
+/** Back to the live analyzer. / 실시간 분석으로 복귀 */
+export function endOfflineLoudness() {
+  if (!offline) return;
+  offline = null;
+  latest = null;
+}
+
 function handlePacket(data) {
+  if (offline) return;
   const c = normalizeOutputConfig(appState.output);
   if (!c.analyzer) {
     latest = null;
@@ -102,9 +158,7 @@ function handlePacket(data) {
     lockDb = loudnessLockStep(lockDb, latest.totalSone, c);
     setFaderGain(c, 0.05);
   }
-  for (const fn of listeners) {
-    try { fn(latest); } catch (e) { console.error(e); }
-  }
+  emitFrame(latest);
 }
 
 function setFaderGain(c, tauSec) {
@@ -192,6 +246,46 @@ export function createLimiterSection(ctx, cfg = appState.output) {
   return { input, output, comp, set };
 }
 
+/**
+ * EQ section between the fader and the limiter: five biquads in series (bands that are off are exact
+ * pass-throughs) + a bypass path, switched by two gains like the limiter. Parameter changes glide (τ 15 ms).
+ * 페이더와 리미터 사이 EQ: 직렬 바이쿼드 5개 + 바이패스. 꺼진 밴드는 정확한 통과, 값 변경은 부드럽게.
+ * @returns {{ input: AudioNode, output: AudioNode, filters: BiquadFilterNode[], set: (eq: object, glide?: boolean) => void }}
+ */
+export function createEqSection(ctx, cfg = appState.output) {
+  const input = ctx.createGain();
+  const output = ctx.createGain();
+  const bypass = ctx.createGain();
+  const wet = ctx.createGain();
+  const filters = eqBiquads(null, ctx.sampleRate).map((b) => {
+    const f = ctx.createBiquadFilter();
+    f.type = b.type;
+    return f;
+  });
+  input.connect(bypass).connect(output);
+  let node = input;
+  for (const f of filters) node = node.connect(f);
+  node.connect(wet).connect(output);
+  const set = (eq, glide = true) => {
+    const t = ctx.currentTime;
+    const on = !!eq?.on;
+    const put = (p, v) => {
+      if (glide) p.setTargetAtTime(v, t, 0.015);
+      else p.value = v;
+    };
+    put(bypass.gain, on ? 0 : 1);
+    put(wet.gain, on ? 1 : 0);
+    eqBiquads(eq, ctx.sampleRate).forEach((b, i) => {
+      const f = filters[i];
+      put(f.frequency, b.frequency);
+      put(f.Q, b.Q);
+      put(f.gain, b.gain);
+    });
+  };
+  set(normalizeOutputConfig(cfg).eq, false);
+  return { input, output, filters, set };
+}
+
 /** Current gain reduction of the live limiter in dB (≤ 0), 0 when off. / 현재 리미터 게인 감소 */
 export function getLimiterReductionDb() {
   if (!bus?.limiter || !normalizeOutputConfig(appState.output).limiter) return 0;
@@ -202,10 +296,12 @@ export function getLimiterReductionDb() {
 export function attachOutputBus(ctx) {
   const fader = ctx.createGain();
   fader.gain.value = currentOutputAmp();
+  const eq = createEqSection(ctx);
   const limiter = createLimiterSection(ctx);
-  fader.connect(limiter.input);
+  fader.connect(eq.input);
+  eq.output.connect(limiter.input);
   limiter.output.connect(ctx.destination);
-  bus = { ctx, fader, out: limiter.output, limiter, meter: null, sink: null, status: 'loading', connected: false };
+  bus = { ctx, fader, out: limiter.output, eq, limiter, meter: null, sink: null, status: 'loading', connected: false };
   latest = null;
   loadAnalyzer(ctx);
   return fader;
@@ -238,12 +334,14 @@ export function getMasterTap() {
   return bus.tap;
 }
 
-/** Offline equivalent: static output gain → destination. / 오프라인 출력 (정적 게인) */
+/** Offline equivalent: static output gain → EQ → limiter → destination. / 오프라인 출력 (정적 게인) */
 export function createOfflineOutput(ctx, cfg = appState.output) {
   const g = ctx.createGain();
   g.gain.value = currentOutputAmp(cfg);
-  const lim = createLimiterSection(ctx, cfg); // same limiter as live → WAV = what you hear / 실시간과 동일
-  g.connect(lim.input);
+  const eq = createEqSection(ctx, cfg); // same EQ and limiter as live → WAV = what you hear / 실시간과 동일
+  const lim = createLimiterSection(ctx, cfg);
+  g.connect(eq.input);
+  eq.output.connect(lim.input);
   lim.output.connect(ctx.destination);
   return g;
 }
@@ -265,6 +363,7 @@ export function applyOutputConfig(cfg = appState.output) {
   }
   if (!bus) return;
   setFaderGain(c, c.smoothMs / 1000);
+  bus.eq?.set(c.eq);
   bus.limiter?.set(c.limiter, c.limiterCeilDb);
   if (bus.meter) {
     if (c.analyzer && !bus.connected) {

@@ -42,6 +42,8 @@ export function setProjectFileName(name) {
 export const getProjectFileName = () => current;
 
 function render() {
+  const ow = document.getElementById('btnOverwriteProject'); // File ▸ Overwrite: on while there is a file / 파일이 있을 때만
+  if (ow) { ow.disabled = !current; ow.title = t('io.overwriteTip', current); }
   const el = document.getElementById('lblProjectFile');
   if (!el) return;
   el.classList.toggle('hidden', !current);

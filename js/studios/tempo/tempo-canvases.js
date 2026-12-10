@@ -17,12 +17,16 @@ import { midiToNoteName } from '../../core/units.js';
 import { t } from '../../core/i18n.js';
 import { appState, endHistoryGesture } from '../../core/state.js';
 import { readCurve, evalS, phaseMatrix, syncDistance, subjectMidiAt } from './tempo-engine.js';
+import { meetPoints } from './tempo-laws.js';
 import { getTempoParams, editTempo, getTempoBake, isTempoVoiceAudible, voicePitchOffset, splitTempoVoice } from '../tempo-studio.js';
 import { getTempoPlayheadSec, isTempoPlaying } from './tempo-audio.js';
 import { drawCueLine, drawPlayheadLine } from '../../ui/transport-lines.js';
-import { wheelNavigate, zoomViewTime, zoomViewPitch } from '../../ui/view-nav.js';
+import { playheadDots } from '../../ui/playhead-dots.js';
+import { wheelNavigate, zoomViewTime, zoomViewPitch, scheduleFollow, followView } from '../../ui/view-nav.js';
 import { attachLocate, cueOrAudition } from '../../ui/locate-tool.js';
 import { sizeCanvas } from '../../ui/canvas-size.js';
+import { monitorBg } from '../../ui/monitor-bg.js';
+import { gridOn } from '../../ui/monitor-grid.js';
 
 const PAD = { left: 46, right: 12, top: 12, bottom: 20 };
 const BLACK = new Set([1, 3, 6, 8, 10]);
@@ -32,7 +36,7 @@ const MONO = '10px ui-monospace, Menlo, monospace';
 function begin(canvas, ctx) {
   const { dpr, w, h } = sizeCanvas(canvas);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#020617';
+  ctx.fillStyle = monitorBg();
   ctx.fillRect(0, 0, w, h);
   return { w, h, plotW: w - PAD.left - PAD.right, plotH: h - PAD.top - PAD.bottom };
 }
@@ -49,14 +53,17 @@ function timeTicks(ctx, m, tMin, tMax) {
   ctx.font = MONO;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
+  const gTime = gridOn(ctx, 'time'); // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
   for (let s = Math.ceil(tMin / step) * step; s <= tMax + 1e-9; s += step) {
     const x = m.timeToX(s);
-    ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
-    ctx.beginPath();
-    ctx.moveTo(x, PAD.top);
-    ctx.lineTo(x, PAD.top + m.plotH);
-    ctx.stroke();
-    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = 'rgba(47, 54, 65, 0.35)';
+    if (gTime) {
+      ctx.beginPath();
+      ctx.moveTo(x, PAD.top);
+      ctx.lineTo(x, PAD.top + m.plotH);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#6b7482';
     ctx.fillText(`${Number(s.toFixed(1))}s`, x, PAD.top + m.plotH + 4);
   }
 }
@@ -73,11 +80,18 @@ function vline(ctx, m, x, color, width = 1.5, dash = []) {
   ctx.restore();
 }
 
-function cueAndPlayhead(ctx, m) {
+/** dotsAt(u, dots) adds the playhead dots at time u (ui/playhead-dots.js), or null for none. */
+function cueAndPlayhead(ctx, m, dotsAt = null) {
   const tr = appState.transport;
   // Shared cue / playhead look (ui/transport-lines.js) / 공용 큐·플레이헤드 모양
   drawCueLine(ctx, m.timeToX(tr.cueSec || 0), PAD.top, PAD.top + m.plotH);
-  if (isTempoPlaying() && tr.playheadSec >= 0) drawPlayheadLine(ctx, m.timeToX(getTempoPlayheadSec()), PAD.top, PAD.top + m.plotH);
+  if (isTempoPlaying() && tr.playheadSec >= 0) {
+    const u = getTempoPlayheadSec();
+    const x = m.timeToX(u);
+    drawPlayheadLine(ctx, x, PAD.top, PAD.top + m.plotH);
+    const dots = playheadDots(x, { top: PAD.top, bottom: PAD.top + m.plotH });
+    if (dotsAt && dots.on) { dotsAt(u, dots); dots.draw(ctx); }
+  }
 }
 
 /**
@@ -147,9 +161,11 @@ export function createTempoCanvases(els, { requestRender }) {
       const pc = ((mm % 12) + 12) % 12;
       const yT = midiToY(mm + 0.5);
       const yB = midiToY(mm - 0.5);
-      ctx.fillStyle = BLACK.has(pc) ? 'rgba(15, 23, 42, 0.85)' : 'rgba(30, 41, 59, 0.32)';
-      ctx.fillRect(PAD.left, yT, m.plotW, Math.max(1, yB - yT));
-      if (pc === 0) {
+      if (gridOn(ctx, 'keys')) {
+        ctx.fillStyle = BLACK.has(pc) ? 'rgba(18, 21, 27, 0.85)' : 'rgba(30, 35, 43, 0.32)';
+        ctx.fillRect(PAD.left, yT, m.plotW, Math.max(1, yB - yT));
+      }
+      if (pc === 0 && gridOn(ctx, 'octave')) {
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
         ctx.beginPath();
         ctx.moveTo(PAD.left, midiToY(mm));
@@ -199,9 +215,22 @@ export function createTempoCanvases(els, { requestRender }) {
       ctx.restore();
       drawUnplayed(ctx, ghost, v.color, v.id === act);
     }
-    cueAndPlayhead(ctx, m);
+    // Playhead meets the line: a dot on each sounding voice / 플레이헤드와 선이 만나는 점
+    cueAndPlayhead(ctx, m, (u, dots) => {
+      if (u < 0 || u > doc.length) return;
+      for (const bv of bake.voices) {
+        const v = doc.voices[bv.index];
+        if (!bv.has || !isTempoVoiceAudible(v, doc) || readCurve(bv.gain, u) < 0.05) continue;
+        dots.add(midiToY(readCurve(bv.midi, u) + voicePitchOffset(v)), v.color);
+      }
+    });
     ctx.restore();
-    ctx.strokeStyle = '#1e293b';
+    // Follow the playhead when it leaves the window (Settings; the score graph shares the view) / 플레이헤드 따라가기 (설정)
+    const phNow = () => (isTempoPlaying() && appState.transport.playheadSec >= 0 ? getTempoPlayheadSec() : null);
+    scheduleFollow('tempo', vw.tMin, vw.tMax, phNow(), () => {
+      if (view && followView(view, phNow(), { ceil: doc.length })) requestRender(['tempo']);
+    }, { ceil: doc.length });
+    ctx.strokeStyle = '#1e232b';
     ctx.strokeRect(PAD.left, PAD.top, m.plotW, m.plotH);
     ctx.font = MONO;
     ctx.textAlign = 'right';
@@ -226,6 +255,8 @@ export function createTempoCanvases(els, { requestRender }) {
       yHi = Math.max(yHi, evalS(bv.track, vw.tMin), evalS(bv.track, vw.tMax));
     }
     if (doc.converge.enabled) { yLo = Math.min(yLo, doc.converge.sc); yHi = Math.max(yHi, doc.converge.sc); }
+    const meets = doc.voices.some((v) => v.tempo.mode === 'meet') ? meetPoints(doc) : []; // ◇ meeting points (tempo-laws.js) / 만남점
+    for (const q of meets) { yLo = Math.min(yLo, q.s); yHi = Math.max(yHi, q.s); }
     if (drag) ({ yLo, yHi } = drag);
     else {
       const padY = 0.06 * Math.max(1, yHi - yLo);
@@ -251,20 +282,20 @@ export function createTempoCanvases(els, { requestRender }) {
     if (k1 - k0 < 80) {
       for (let k = k0; k <= k1; k++) {
         const y = sToY(k * L);
-        ctx.strokeStyle = k === 0 ? 'rgba(148, 163, 184, 0.55)' : 'rgba(71, 85, 105, 0.45)';
+        ctx.strokeStyle = k === 0 ? 'rgba(147, 155, 168, 0.55)' : 'rgba(71, 85, 105, 0.45)';
         ctx.setLineDash(k === 0 ? [] : [3, 4]);
         ctx.beginPath();
         ctx.moveTo(PAD.left, y);
         ctx.lineTo(PAD.left + m.plotW, y);
         ctx.stroke();
         ctx.setLineDash([]);
-        if (k1 - k0 < 24) { ctx.fillStyle = '#475569'; ctx.fillText(`${k}L`, PAD.left + 3, y - 1); }
+        if (k1 - k0 < 24) { ctx.fillStyle = '#4a5361'; ctx.fillText(`${k}L`, PAD.left + 3, y - 1); }
       }
     }
     // s < 0 shading (not entered) / 진입 전 영역
     const y0 = sToY(0);
     if (y0 < PAD.top + m.plotH) {
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.55)';
+      ctx.fillStyle = 'rgba(18, 21, 27, 0.55)';
       ctx.fillRect(PAD.left, Math.max(PAD.top, y0), m.plotW, PAD.top + m.plotH - Math.max(PAD.top, y0));
     }
     for (const bv of bake.voices) {
@@ -282,6 +313,17 @@ export function createTempoCanvases(els, { requestRender }) {
       ctx.stroke();
       ctx.restore();
     }
+    for (const q of meets) {
+      ctx.save();
+      ctx.translate(m.timeToX(q.T), sToY(q.s));
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = drag?.hit?.kind === 'meet' && meets[drag.hit.index] === q ? '#67e8f9' : '#12151b';
+      ctx.strokeStyle = '#67e8f9';
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(-4.5, -4.5, 9, 9);
+      ctx.strokeRect(-4.5, -4.5, 9, 9);
+      ctx.restore();
+    }
     if (doc.converge.enabled) {
       const cx = m.timeToX(doc.converge.Tc);
       const cy = sToY(doc.converge.sc);
@@ -289,7 +331,7 @@ export function createTempoCanvases(els, { requestRender }) {
       ctx.translate(cx, cy);
       ctx.rotate(Math.PI / 4);
       ctx.fillStyle = drag ? '#f9a8d4' : '#f472b6';
-      ctx.strokeStyle = '#0f172a';
+      ctx.strokeStyle = '#12151b';
       ctx.lineWidth = 2;
       ctx.fillRect(-6, -6, 12, 12);
       ctx.strokeRect(-6, -6, 12, 12);
@@ -301,11 +343,16 @@ export function createTempoCanvases(els, { requestRender }) {
       ctx.textBaseline = cy - 20 < PAD.top ? 'top' : 'bottom';
       ctx.fillText(label, cx + (ctx.textAlign === 'right' ? -10 : 10), cy + (ctx.textBaseline === 'top' ? 8 : -6));
     }
-    cueAndPlayhead(ctx, m);
+    cueAndPlayhead(ctx, m, (u, dots) => {
+      for (const bv of bake.voices) {
+        const v = doc.voices[bv.index];
+        if (isTempoVoiceAudible(v, doc)) dots.add(sToY(evalS(bv.track, u)), v.color);
+      }
+    });
     ctx.restore();
-    ctx.strokeStyle = '#1e293b';
+    ctx.strokeStyle = '#1e232b';
     ctx.strokeRect(PAD.left, PAD.top, m.plotW, m.plotH);
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#939ba8';
     ctx.font = MONO;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
@@ -339,10 +386,10 @@ export function createTempoCanvases(els, { requestRender }) {
       for (let j = 0; j < nV; j++) {
         const d = syncDistance(P[i][j]);
         const bright = i === j ? 0.08 : Math.pow(1 - 2 * d, 6);
-        ctx.fillStyle = i === j ? '#0f172a' : `rgba(${Math.round(60 + 190 * bright)}, ${Math.round(70 + 140 * bright)}, ${Math.round(110 + 100 * bright)}, 1)`;
+        ctx.fillStyle = i === j ? '#12151b' : `rgba(${Math.round(60 + 190 * bright)}, ${Math.round(70 + 140 * bright)}, ${Math.round(110 + 100 * bright)}, 1)`;
         ctx.fillRect(mx + j * cell + 1, my + i * cell + 1, cell - 2, cell - 2);
         if (i !== j && cell >= 22) {
-          ctx.fillStyle = bright > 0.5 ? '#0f172a' : '#cbd5e1';
+          ctx.fillStyle = bright > 0.5 ? '#12151b' : '#b9c0ca';
           ctx.font = '9px ui-monospace, Menlo, monospace';
           ctx.fillText(P[i][j].toFixed(2), mx + (j + 0.5) * cell, my + (i + 0.5) * cell);
           ctx.font = MONO;
@@ -355,7 +402,7 @@ export function createTempoCanvases(els, { requestRender }) {
     const gy = my - 4;
     const gh = h - gy - 16;
     if (gw > 40) {
-      ctx.strokeStyle = '#1e293b';
+      ctx.strokeStyle = '#1e232b';
       ctx.strokeRect(gx, gy, gw, gh);
       const T = doc.length;
       const yOf = (p) => gy + (1 - p) * gh;
@@ -384,7 +431,7 @@ export function createTempoCanvases(els, { requestRender }) {
         ctx.stroke();
       }
       const ux = gx + clamp(u / T, 0, 1) * gw;
-      ctx.strokeStyle = isTempoPlaying() ? '#f8fafc' : '#fbbf24'; // playhead white / cue amber (shared look)
+      ctx.strokeStyle = isTempoPlaying() ? '#f5f6f8' : '#fbbf24'; // playhead white / cue amber (shared look)
       ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.moveTo(ux, gy); ctx.lineTo(ux, gy + gh); ctx.stroke();
       if (doc.converge.enabled) {
@@ -394,7 +441,7 @@ export function createTempoCanvases(els, { requestRender }) {
         ctx.beginPath(); ctx.moveTo(tx, gy); ctx.lineTo(tx, gy + gh); ctx.stroke();
         ctx.setLineDash([]);
       }
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = '#6b7482';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       ctx.fillText('0', gx - 9, yOf(0) - 6);
@@ -417,6 +464,21 @@ export function createTempoCanvases(els, { requestRender }) {
     const N = 240;
     const ys = [];
     for (let i = 0; i <= N; i++) { const mm = subjectMidiAt(sub, (i / N) * L * 0.99999, true); ys.push(mm); lo = Math.min(lo, mm); hi = Math.max(hi, mm); }
+    // the subject as voices play it (backwards / mirrored / intervals scaled, tempo-subject.js): one line per distinct
+    // copy, in the colour of the first voice that plays it — the active voice's copy drawn strong
+    // 보이스가 연주하는 주제 (역행 · 전위 · 음정 배율): 서로 다른 사본마다 선 하나, 활성 보이스의 사본은 진하게
+    const copies = new Map();
+    for (const bv of bake.voices) {
+      if (!bv.sub || bv.sub === sub) continue;
+      const v = doc.voices[bv.index];
+      const cur = copies.get(bv.sub);
+      if (!cur) copies.set(bv.sub, { color: v.color, active: v.id === doc.activeVoiceId, ys: null });
+      else if (v.id === doc.activeVoiceId) { cur.active = true; cur.color = v.color; }
+    }
+    for (const [cs, info] of copies) {
+      info.ys = [];
+      for (let i = 0; i <= N; i++) { const mm = subjectMidiAt(cs, (i / N) * L * 0.99999, true); info.ys.push(mm); lo = Math.min(lo, mm); hi = Math.max(hi, mm); }
+    }
     lo -= 2;
     hi += 2;
     const yOf = (mm) => 8 + (1 - (mm - lo) / Math.max(1, hi - lo)) * (h - 16);
@@ -431,7 +493,18 @@ export function createTempoCanvases(els, { requestRender }) {
     ctx.beginPath();
     ys.forEach((mm, i) => { const x = px((i / N) * L); if (i) ctx.lineTo(x, yOf(mm)); else ctx.moveTo(x, yOf(mm)); });
     ctx.stroke();
-    ctx.fillStyle = '#64748b';
+    for (const info of [...copies.values()].sort((a, b) => a.active - b.active)) {
+      ctx.save();
+      ctx.strokeStyle = info.color;
+      ctx.globalAlpha = info.active ? 0.95 : 0.4;
+      ctx.lineWidth = info.active ? 1.8 : 1;
+      if (!info.active) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      info.ys.forEach((mm, i) => { const x = px((i / N) * L); if (i) ctx.lineTo(x, yOf(mm)); else ctx.moveTo(x, yOf(mm)); });
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.fillStyle = '#6b7482';
     ctx.font = MONO;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
@@ -448,7 +521,7 @@ export function createTempoCanvases(els, { requestRender }) {
       ctx.fillStyle = v.color;
       ctx.globalAlpha = isTempoVoiceAudible(v, doc) ? 1 : 0.3;
       ctx.beginPath();
-      ctx.arc(x, yOf(subjectMidiAt(sub, tau, k === 0)), 4.5, 0, Math.PI * 2);
+      ctx.arc(x, yOf(subjectMidiAt(bv.sub || sub, tau, k === 0)), 4.5, 0, Math.PI * 2); // on its own copy of the subject / 자기 주제 사본 위에
       ctx.fill();
       ctx.globalAlpha = 1;
     }
@@ -484,15 +557,24 @@ export function createTempoCanvases(els, { requestRender }) {
     wheelNavigate(e, nv, m, pos(e.currentTarget, e), { ...navLimits(doc), pitch: !onScore });
     setNavView(nv, before === `${nv.midiMin}|${nv.midiMax}`);
   };
+  /** What is under the pointer in the score graph: ◆ { kind: 'conv' }, a meeting point ◇ { kind: 'meet', index }, or null. */
   const markerHit = (p) => {
     const doc = getTempoParams();
-    if (!doc.converge.enabled || !scoreM) return false;
-    return Math.hypot(p.x - scoreM.timeToX(doc.converge.Tc), p.y - scoreM.sToY(doc.converge.sc)) < 12;
+    if (!scoreM) return null;
+    if (doc.converge.enabled && Math.hypot(p.x - scoreM.timeToX(doc.converge.Tc), p.y - scoreM.sToY(doc.converge.sc)) < 12) return { kind: 'conv' };
+    if (doc.voices.some((v) => v.tempo.mode === 'meet')) {
+      const pts = meetPoints(doc);
+      let best = null;
+      pts.forEach((q, index) => { const d = Math.hypot(p.x - scoreM.timeToX(q.T), p.y - scoreM.sToY(q.s)); if (d < 11 && (!best || d < best.d)) best = { kind: 'meet', index, d }; });
+      return best;
+    }
+    return null;
   };
   const onDown = (e) => {
     const p = pos(els.score, e);
-    if (!markerHit(p)) return;
-    drag = { ...lastRange };
+    const hit = markerHit(p);
+    if (!hit) return;
+    drag = { ...lastRange, hit };
     try { els.score.setPointerCapture?.(e.pointerId); } catch { /* synthetic pointer */ }
     e.preventDefault();
   };
@@ -502,6 +584,18 @@ export function createTempoCanvases(els, { requestRender }) {
     const doc = getTempoParams();
     const Tc = clamp(Number(scoreM.xToTime(p.x).toFixed(2)), 0, doc.length);
     const sc = Number(scoreM.yToS(p.y).toFixed(2));
+    if (drag.hit.kind === 'meet') {
+      // a meeting point stays between its neighbours in time and in score position (the music never runs backwards)
+      // 만남점은 시각 · 악보 위치 모두 이웃 사이에 머묾 (음악이 거꾸로 가지 않음)
+      const pts = meetPoints(doc);
+      const i = drag.hit.index;
+      if (!pts[i]) return;
+      const GAP = 0.05;
+      const T = clamp(Tc, pts[i - 1] ? pts[i - 1].T + GAP : 0, pts[i + 1] ? pts[i + 1].T - GAP : doc.length);
+      const s = clamp(sc, pts[i - 1] ? pts[i - 1].s + GAP : -1e6, pts[i + 1] ? pts[i + 1].s - GAP : 1e6);
+      editTempo((d) => { const next = pts.map((q) => ({ ...q })); next[i] = { T: Number(T.toFixed(2)), s: Number(s.toFixed(2)) }; d.meet = { points: next }; d.preset = 'custom'; }, { coalesceKey: `tempo:meet-drag:${i}` });
+      return;
+    }
     editTempo((d) => { d.converge.Tc = Tc; d.converge.sc = sc; }, { coalesceKey: 'tempo:converge-drag' });
   };
   const onUp = (e) => {

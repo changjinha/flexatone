@@ -15,16 +15,21 @@
  * Lens: auto-fitted pitch range, wheel / Z / X = log zoom ×2, drag = pan.
  */
 
+import { drawPitchGridMarks } from '../../ui/pitch-ruler.js';
+import { gridOn, bindGridCanvas, gridEpoch } from '../../ui/monitor-grid.js';
 import { clamp } from '../../core/math-utils.js';
 import { midiToFreq, midiToNoteName } from '../../core/units.js';
 import { t } from '../../core/i18n.js';
 import { appState, endHistoryGesture } from '../../core/state.js';
-import { CURVE_MODES, sampleCurveLevels, quantizeMidi, normalizeFractalParams } from './fractal-engine.js';
+import { CURVE_MODES, sampleCurveLevels, curveMidiMapper, quantizeMidi, normalizeFractalParams, fifBaseFn } from './fractal-engine.js';
 import { getFractalParams, getFractalBake, editFractal } from '../fractal-studio.js';
+import { registerLegatoMonitor } from '../../ui/legato-overlay.js'; // Legato points on the main monitor / 메인 모니터 레가토 점
 import { drawCueLine, drawPlayheadLine } from '../../ui/transport-lines.js';
-import { wheelNavigate, zoomViewTime, zoomViewPitch } from '../../ui/view-nav.js';
+import { playheadDots } from '../../ui/playhead-dots.js';
+import { wheelNavigate, zoomViewTime, zoomViewPitch, scheduleFollow, followView } from '../../ui/view-nav.js';
 import { sizeCanvas } from '../../ui/canvas-size.js';
 import { cueOrAudition } from '../../ui/locate-tool.js';
+import { monitorBg } from '../../ui/monitor-bg.js';
 
 const PAD = { left: 46, right: 12, top: 12, bottom: 22 };
 const BLACK = new Set([1, 3, 6, 8, 10]);
@@ -54,16 +59,19 @@ function mainView(params, bake) {
 function drawPianoGrid(ctx, m, fine) {
   const { view } = m;
   const step = view.midiMax - view.midiMin > 60 ? 12 : 1;
+  const gKeys = gridOn(ctx, 'keys'); // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
+  const gOct = gridOn(ctx, 'octave');
+  const gSemi = step === 1 && gridOn(ctx, 'semi');
   for (let midi = Math.floor(view.midiMin); midi <= Math.ceil(view.midiMax); midi++) {
     const pc = ((midi % 12) + 12) % 12;
-    if (step === 1 || fine) {
+    if ((step === 1 || fine) && gKeys) {
       const yTop = m.midiToY(midi + 0.5);
       const yBot = m.midiToY(midi - 0.5);
-      ctx.fillStyle = BLACK.has(pc) ? 'rgba(15, 23, 42, 0.85)' : 'rgba(30, 41, 59, 0.32)';
+      ctx.fillStyle = BLACK.has(pc) ? 'rgba(18, 21, 27, 0.85)' : 'rgba(30, 35, 43, 0.32)';
       ctx.fillRect(PAD.left, yTop, m.plotW, Math.max(1, yBot - yTop));
     }
-    if (pc === 0 || step === 1) {
-      ctx.strokeStyle = pc === 0 ? 'rgba(56, 189, 248, 0.28)' : 'rgba(51, 65, 85, 0.3)';
+    if (pc === 0 ? gOct : gSemi) {
+      ctx.strokeStyle = pc === 0 ? 'rgba(56, 189, 248, 0.28)' : 'rgba(47, 54, 65, 0.3)';
       ctx.lineWidth = pc === 0 ? 1 : 0.6;
       ctx.beginPath();
       ctx.moveTo(PAD.left, m.midiToY(midi));
@@ -71,6 +79,7 @@ function drawPianoGrid(ctx, m, fine) {
       ctx.stroke();
     }
   }
+  drawPitchGridMarks(ctx, { x0: PAD.left, x1: PAD.left + m.plotW, midiMin: view.midiMin, midiMax: view.midiMax, midiToY: m.midiToY, studio: 'fractal' }); // the track's pitch grid (ui/pitch-ruler.js) / 트랙의 음고 격자
 }
 
 function timeStep(view) {
@@ -81,9 +90,10 @@ function timeStep(view) {
 
 /** Vertical time grid (inside the plot clip). / 시간 격자 */
 function drawTimeGrid(ctx, m) {
+  if (!gridOn(ctx, 'time')) return; // ⊞ / 모니터 격자
   const { view } = m;
   const stepT = timeStep(view);
-  ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
+  ctx.strokeStyle = 'rgba(47, 54, 65, 0.45)';
   ctx.lineWidth = 0.6;
   for (let s = Math.ceil(view.tMin / stepT) * stepT; s <= view.tMax + 1e-9; s += stepT) {
     const x = m.timeToX(s);
@@ -97,7 +107,7 @@ function drawTimeGrid(ctx, m) {
 /** Pitch / time labels (outside the plot clip). / 음고·시간 라벨 */
 function drawLabels(ctx, m) {
   const { view } = m;
-  ctx.fillStyle = '#94a3b8';
+  ctx.fillStyle = '#939ba8';
   ctx.font = '11px ui-monospace, Menlo, monospace';
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
@@ -112,6 +122,23 @@ function drawLabels(ctx, m) {
   const stepT = timeStep(view);
   const digits = stepT >= 1 ? 0 : Math.min(4, Math.ceil(-Math.log10(stepT) - 1e-9));
   for (let s = Math.ceil(view.tMin / stepT) * stepT; s <= view.tMax + 1e-9; s += stepT) ctx.fillText(`${s.toFixed(digits)}s`, m.timeToX(s), PAD.top + m.plotH + 4);
+}
+
+/**
+ * Playhead meets the line: one dot per baked voice sounding at `sec` (linear between samples).
+ * 플레이헤드와 선이 만나는 점: `sec`에 울리는 보이스마다 점 하나.
+ */
+function voiceDots(ctx, m, bake, sec) {
+  const dots = playheadDots(m.timeToX(sec), { top: PAD.top, bottom: PAD.top + m.plotH });
+  if (!dots.on) return;
+  for (const v of bake.voices) {
+    const f = (sec - v.startSec) * v.rate;
+    if (!(f >= 0) || f > v.midi.length - 1) continue;
+    const i = Math.floor(f);
+    const y = i >= v.midi.length - 1 ? v.midi[i] : v.midi[i] + (f - i) * (v.midi[i + 1] - v.midi[i]);
+    dots.add(m.midiToY(y), v.color);
+  }
+  dots.draw(ctx);
 }
 
 /** Polyline of a sampled curve with per-column min/max (detail survives at any zoom). */
@@ -149,6 +176,7 @@ function strokeSamples(ctx, m, get, count, tAt) {
  * @returns {{ render: (opts?) => void, destroy: () => void, resetLens: () => void }}
  */
 export function createFractalCanvases(els, { requestRender }) {
+  registerLegatoMonitor('fractal', () => { const p = getFractalParams(); const m = metrics(els.main, curView(p, getFractalBake(p))); return { canvas: els.main, timeToX: m.timeToX, midiToY: m.midiToY }; });
   const mainCtx = els.main.getContext('2d');
   const lensCtx = els.lens.getContext('2d');
   const staticMain = document.createElement('canvas');
@@ -189,7 +217,9 @@ export function createFractalCanvases(els, { requestRender }) {
   // ---------------------------------------------------------------- main
   function fifHandles(params, m) {
     if (params.mode !== 'fif') return [];
-    return params.fif.points.map((q, i) => ({ i, px: m.timeToX(q.x * params.length), py: m.midiToY(params.lo + q.y * (params.hi - params.lo)) }));
+    // base = curve: the points sit on the curve (only their x is theirs) / 곡선 기준선: 점은 곡선 위에 (x만 점의 것)
+    const f = params.fif.base === 'curve' ? fifBaseFn(params) : null;
+    return params.fif.points.map((q, i) => ({ i, px: m.timeToX(q.x * params.length), py: m.midiToY(params.lo + (f ? f(q.x) : q.y) * (params.hi - params.lo)) }));
   }
 
   function drawStaticMain(params, bake, m) {
@@ -197,7 +227,7 @@ export function createFractalCanvases(els, { requestRender }) {
     staticMain.height = els.main.height;
     const ctx = staticMain.getContext('2d');
     ctx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, m.w, m.h);
     ctx.save();
     ctx.beginPath();
@@ -231,11 +261,17 @@ export function createFractalCanvases(els, { requestRender }) {
       }
     }
     if (params.mode === 'fif') {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
+      ctx.strokeStyle = 'rgba(147, 155, 168, 0.5)';
       ctx.setLineDash([3, 3]);
       ctx.lineWidth = 1;
       ctx.beginPath();
-      fifHandles(params, m).forEach((h, i) => (i ? ctx.lineTo(h.px, h.py) : ctx.moveTo(h.px, h.py)));
+      if (params.fif.base === 'curve') {
+        // the base curve itself, dashed / 기준 곡선 자체를 점선으로
+        const f = fifBaseFn(params);
+        for (let i = 0; i <= 160; i++) { const x = i / 160; const px = m.timeToX(x * params.length); const py = m.midiToY(params.lo + f(x) * (params.hi - params.lo)); if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); }
+      } else {
+        fifHandles(params, m).forEach((h, i) => (i ? ctx.lineTo(h.px, h.py) : ctx.moveTo(h.px, h.py)));
+      }
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -246,7 +282,8 @@ export function createFractalCanvases(els, { requestRender }) {
   function renderMain(params, bake) {
     const view = curView(params, bake);
     const m = metrics(els.main, view);
-    const key = [bake.sig, els.main.width, els.main.height, view.midiMin, view.midiMax, view.tMin, view.tMax].join('|');
+    bindGridCanvas(staticMain, els.main); // ⊞ the cached layer follows this monitor's grids / 캐시 레이어가 모니터 격자 설정을 따름
+    const key = [bake.sig, els.main.width, els.main.height, view.midiMin, view.midiMax, view.tMin, view.tMax, gridEpoch()].join('|');
     if (key !== staticKey) { drawStaticMain(params, bake, m); staticKey = key; }
     const ctx = mainCtx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -267,7 +304,7 @@ export function createFractalCanvases(els, { requestRender }) {
     for (const h of fifHandles(params, m)) {
       const active = (drag?.type === 'fif' && drag.i === h.i) || (hover && Math.hypot(hover.x - h.px, hover.y - h.py) < 9);
       ctx.fillStyle = active ? '#f0abfc' : '#e879f9';
-      ctx.strokeStyle = '#020617';
+      ctx.strokeStyle = '#0b0d11';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.arc(h.px, h.py, active ? 6 : 4.5, 0, Math.PI * 2);
@@ -277,7 +314,16 @@ export function createFractalCanvases(els, { requestRender }) {
     // Shared cue / playhead look (ui/transport-lines.js) / 공용 큐·플레이헤드 모양
     const tr = appState.transport;
     drawCueLine(ctx, m.timeToX(tr.cueSec), PAD.top, PAD.top + m.plotH);
-    if (tr.playing && tr.playheadSec >= 0) drawPlayheadLine(ctx, m.timeToX(tr.playheadSec), PAD.top, PAD.top + m.plotH);
+    if (tr.playing && tr.playheadSec >= 0) {
+      drawPlayheadLine(ctx, m.timeToX(tr.playheadSec), PAD.top, PAD.top + m.plotH);
+      voiceDots(ctx, m, bake, tr.playheadSec);
+    }
+    // Follow the playhead when it leaves the window (Settings) / 플레이헤드가 창을 벗어나면 따라감 (설정)
+    const full = mainView(params, bake);
+    scheduleFollow('fractal', view.tMin, view.tMax, tr.playing ? tr.playheadSec : null, () => {
+      const nv = { ...curView(params, bake) };
+      if (followView(nv, appState.transport.playing ? appState.transport.playheadSec : null, { ceil: full.tMax })) { userView = nv; requestRender(['fractal']); }
+    }, { ceil: full.tMax });
     ctx.restore();
     if (hover && m.inPlot(hover) && els.hud) {
       const sec = m.xToTime(hover.x);
@@ -308,8 +354,9 @@ export function createFractalCanvases(els, { requestRender }) {
         const n = Math.max(64, Math.min(1600, Math.round(cols * 2)));
         const { arrays } = sampleCurveLevels(p, [v.level], n, x0, x1);
         const { lo, hi } = bake.info.norm;
+        const toMidi = curveMidiMapper(p, n, x0, x1); // the range may follow an envelope / 음역이 엔벨로프를 따를 수 있음
         const data = new Float32Array(n);
-        for (let i = 0; i < n; i++) data[i] = clamp(quantizeMidi(p.lo + ((arrays[0][i] - lo) / (hi - lo)) * (p.hi - p.lo), p.quantize, p.scale, p.scaleRoot), 0, 127);
+        for (let i = 0; i < n; i++) data[i] = clamp(quantizeMidi(toMidi(i, (arrays[0][i] - lo) / (hi - lo)), p.quantize, p.scale, p.scaleRoot, p.edo), 0, 127);
         traces.push({ color: '#f0abfc', start: v.startSec + x0 * p.length, step: ((x1 - x0) * p.length) / (n - 1), data, width: 1.6, alpha: 1, hiRes: true });
       }
     }
@@ -319,7 +366,8 @@ export function createFractalCanvases(els, { requestRender }) {
   function renderLens(params, bake) {
     const ln = ensureLens(bake);
     const { w } = sizeCanvas(els.lens);
-    const key = [bake.sig, ln.a.toFixed(6), ln.b.toFixed(6), els.lens.width, els.lens.height].join('|');
+    bindGridCanvas(staticLens, els.lens);
+    const key = [bake.sig, ln.a.toFixed(6), ln.b.toFixed(6), els.lens.width, els.lens.height, gridEpoch()].join('|');
     let m;
     if (key !== lensKey) {
       const traces = lensTraces(params, bake, ln, w - PAD.left - PAD.right);
@@ -333,7 +381,7 @@ export function createFractalCanvases(els, { requestRender }) {
       staticLens.height = els.lens.height;
       const ctx = staticLens.getContext('2d');
       ctx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
-      ctx.fillStyle = '#020617';
+      ctx.fillStyle = monitorBg();
       ctx.fillRect(0, 0, m.w, m.h);
       ctx.save();
       ctx.beginPath();
@@ -364,6 +412,7 @@ export function createFractalCanvases(els, { requestRender }) {
     const tr = appState.transport;
     if (tr.playing && tr.playheadSec >= ln.a && tr.playheadSec <= ln.b) {
       drawPlayheadLine(ctx, m.timeToX(tr.playheadSec), PAD.top, PAD.top + m.plotH);
+      voiceDots(ctx, m, bake, tr.playheadSec);
     }
   }
 
@@ -405,7 +454,7 @@ export function createFractalCanvases(els, { requestRender }) {
         const q = pts[i];
         if (!q) return;
         if (i > 0 && i < pts.length - 1) q.x = Number(clamp(sec / d.length, pts[i - 1].x + 0.01, pts[i + 1].x - 0.01).toFixed(4));
-        q.y = Number(clamp((midi - d.lo) / (d.hi - d.lo), -0.25, 1.25).toFixed(4));
+        if (d.fif.base !== 'curve') q.y = Number(clamp((midi - d.lo) / (d.hi - d.lo), -0.25, 1.25).toFixed(4)); // on a base curve a point only moves along it / 곡선 기준선에서는 곡선을 따라서만 이동
       }, { coalesceKey: 'fractal-fif-drag' });
     } else if (drag.type === 'lens') {
       const t1 = m.xToTime(p.x);

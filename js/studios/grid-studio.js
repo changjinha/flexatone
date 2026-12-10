@@ -2,7 +2,7 @@
  * Flexatone — studios/grid-studio.js
  * Layer 2 (studios): Grid Studio plugin — the studio that deforms the COORDINATE SPACE. It has no
  * lines of its own to edit: it shows the lines of another studio on the time × pitch grid and bends
- * that grid (liquify, lens, twirl, wave, turbulence, pixelate, mirror, glitch, halftone, chromatic
+ * that grid (liquify, lens, twirl, wave, turbulence, axis scale, affine, coordinate system, pixelate, mirror, glitch, halftone, chromatic
  * copies). The source voices are never touched; they are heard where the warped space puts them.
  * 계층 2 (studios): 그리드 스튜디오 플러그인 — 좌표 공간을 변형하는 스튜디오. 직접 편집하는 선이 없고,
  * 다른 스튜디오의 선을 시간 × 음고 격자 위에 보여 주며 그 격자를 휨. 원본 보이스는 건드리지 않음.
@@ -23,8 +23,9 @@ import { captureCurveToCustomPoints, evaluateCurveObjectY } from '../modules/cur
 import { timbreSpecToVoiceFields } from '../modules/timbre-spec.js';
 import { evaluateVoiceAmplitudeAtTime } from '../modules/gain-bus.js';
 import { createWarpStage, WARP_MAX_STACK, RESTORE_MAX_OPS, PULL_MAX_OPS } from '../modules/space-warp.js';
+import { registerDiscretizeView } from '../modules/discretize.js';
 import { StudioRegistry, MAX_GENERATED_VOICES } from './registry.js';
-import { registerTrajectorySource, listSourceLines, listSendSources, MEAN_LINE } from './trajectory-link.js';
+import { registerTrajectorySource, registerTrajectoryTarget, listSourceLines, listSendSources, sourceDoc, heardKey, MEAN_LINE, ALL_LINES } from './trajectory-link.js';
 import './grid/grid-i18n.js'; // merges the EN/KO keys before any tab is drawn / 탭 표시 전에 번역 키 병합
 import {
   createDefaultGridParams, sanitizeGridParams, bakeGrid, demoLines, gridPresetSpace, fitGridView, gridDomain, runAt, linesSignature, GRID_OWN, GRID_PRESET_IDS,
@@ -139,22 +140,45 @@ export function gridSourceStudios() {
 }
 
 const OWN_LINES = Object.freeze(demoLines());
-let lineMemo = { studio: null, key: null, lines: [] };
+let lineMemo = { studio: null, inst: null, key: null, pick: '', lines: [] };
+let lineDepth = 0;
+
+/** The Glissando voices a document's lines come from (the source instance's, else the editor's). / 선의 원본 글리산도 보이스 */
+export function gridSourceVoices(params) {
+  if (params?.source?.studio !== 'glissando') return [];
+  return sourceDoc('glissando', params.source.inst || null)?.voices || [];
+}
 
 /**
- * The lines the space carries: of the chosen source studio (its editor / focused document, read-only)
- * or the demo lines. Memoised on the source document. / 공간이 옮길 선 (선택한 소스 스튜디오의 선, 읽기 전용)
+ * The lines the space carries: of the chosen source studio — the Manager instance named in `source.inst`
+ * (whether or not it is in the editor), else the document in that studio's editor — read-only, or the demo
+ * lines. Memoised on the source document.
+ * 공간이 옮길 선: 선택한 소스 스튜디오의 선 (source.inst의 인스턴스, 없으면 에디터의 문서), 읽기 전용.
  */
 export function getGridLines(params = getGridParams()) {
   const studio = params.source.studio;
-  if (studio === GRID_OWN || studio === GRID_ID) return OWN_LINES;
+  if (studio === GRID_OWN) return OWN_LINES;
+  const inst = params.source.inst || null;
+  // a Grid reads another Grid only as a named instance (the routing never lets one read itself; the depth
+  // guard is for a stale record) / 그리드 → 그리드는 지정된 다른 인스턴스일 때만 (깊이 제한은 낡은 기록 대비)
+  if (studio === GRID_ID && (!inst || lineDepth > 8)) return OWN_LINES;
+  if (lineDepth > 8) return []; // a stale record that reads itself through a Warp / 곡률을 거쳐 자기 자신을 읽는 낡은 기록
+  const heard = !!params.source.heard; // the lines as that track sounds in the Manager / 매니저에서 들리는 대로
+  const doc = sourceDoc(studio, inst);
   // identity of what the source reads; the Glissando voices are edited in place, so their text is the key
   // 소스가 읽는 것의 식별값 (글리산도 보이스는 제자리 수정되므로 직렬화한 값이 키)
-  const key = studio === 'glissando' ? `g|${JSON.stringify(appState.voices)}` : appState.studioParams?.[studio];
-  if (lineMemo.studio === studio && lineMemo.key === key && key !== undefined) return lineMemo.lines;
+  const key = studio === 'glissando' ? `g|${JSON.stringify(doc?.voices)}` : doc;
+  const want = Array.isArray(params.source.lines) ? params.source.lines : null; // keys chosen by sends; null = every line / 보내기가 고른 키
+  let pick = want ? want.join('\u0001') : '';
+  if (heard) { lineDepth++; try { pick += `\u0002${heardKey(studio, inst)}`; } finally { lineDepth--; } }
+  if (lineMemo.studio === studio && lineMemo.inst === inst && lineMemo.key === key && lineMemo.pick === pick && key !== undefined) return lineMemo.lines;
   let lines = [];
-  try { lines = listSourceLines(studio).filter((l) => l.key !== MEAN_LINE); } catch { lines = []; }
-  lineMemo = { studio, key, lines };
+  lineDepth++;
+  try {
+    const all = listSourceLines(studio, inst, { heard });
+    lines = want ? all.filter((l) => want.includes(String(l.key))) : all.filter((l) => l.key !== MEAN_LINE);
+  } catch { lines = []; } finally { lineDepth--; }
+  lineMemo = { studio, inst, key, pick, lines };
   return lines;
 }
 
@@ -170,7 +194,7 @@ export function fitGridToLines(params = getGridParams()) {
 
 /** The Glissando voice a run comes from (only when the source is the Glissando Studio). / 조각의 원본 보이스 */
 export function runSourceVoice(params, run) {
-  return params.source.studio === 'glissando' ? appState.voices.find((v) => v.id === run.key) || null : null;
+  return params.source.studio === 'glissando' ? gridSourceVoices(params).find((v) => v.id === run.key) || null : null;
 }
 
 /** Amplitude 0..1 of a run at absolute time: warp gain × (the source voice's own envelope when it is kept). */
@@ -251,8 +275,8 @@ export const gridTimelineEnd = (params) => getGridBake(params).endSec;
 /** What the result depends on (lines + space + sound); view and brush edits keep it. / 결과를 결정하는 키 */
 export function gridResultKey(doc) {
   const p = resolveGridDoc(doc);
-  const snd = p.source.studio === 'glissando' && p.sound === 'source' ? JSON.stringify(appState.voices.map((v) => [v.id, v.timbre, v.timbreMode, v.timbreFunc, v.baseGain, v.gainMode, v.gainPoints, v.gainEngineObj, v.muted, v.solo])) : '';
-  return `${linesSignature(getGridLines(p))}|${p.seed}|${JSON.stringify([p.space, p.range, p.sound, p.timbre, p.gain, p.tremolo, p.source])}|${snd}`;
+  const snd = p.source.studio === 'glissando' && p.sound === 'source' ? JSON.stringify(gridSourceVoices(p).map((v) => [v.id, v.timbre, v.timbreMode, v.timbreFunc, v.baseGain, v.gainMode, v.gainPoints, v.gainEngineObj, v.muted, v.solo])) : '';
+  return `${linesSignature(getGridLines(p))}|${p.seed}|${JSON.stringify([p.space, p.affect, p.range, p.sound, p.timbre, p.gain, p.tremolo, p.source, p.legato ?? null, p.voiceMod ?? null])}|${snd}`;
 }
 
 /** Document + runs as plain JSON. / 내보내기 JSON */
@@ -286,10 +310,44 @@ export const GridStudio = {
 };
 
 StudioRegistry.register(GridStudio);
+// Discretize toolbox: "Show in Result" switches the stepped lines in the Result (a view setting, no undo step)
+// 이산화 툴박스: "Result에 표시"로 Result의 계단형 선을 켜고 끔 (보기 설정, 실행 취소 없음)
+registerDiscretizeView(GRID_ID, {
+  label: 'dz.showResult',
+  get: () => getGridParams().view.showDz,
+  set: (on) => editGrid((d) => { d.view.showDz = !!on; }, { history: false }),
+});
 
 // Trajectory Sends: the warped lines can be sent on to another studio or to the Master.
 // 궤적 보내기: 변형된 선을 다른 스튜디오·마스터로 보낼 수 있음
 registerTrajectorySource(GRID_ID, { lines: (doc) => gridMasterLines(doc) });
+
+// Receiving: the Grid carries many lines, so a send tells it which lines of which studio to carry (it keeps
+// reading them live). Sends from one studio add up (one "all lines" send = every line); when sends come from
+// different studios the last one in the list decides the studio. No sends left = the Grid's own demo lines.
+// 받기: 그리드는 여러 선을 옮기므로 보내기는 "어느 스튜디오의 어떤 선"인지만 알림(선은 계속 실시간으로 읽음). 같은 스튜디오의
+// 보내기는 합쳐지고, 스튜디오가 다르면 목록의 마지막 것이 스튜디오를 정함. 보내기가 없으면 그리드 자체 시범 선.
+registerTrajectoryTarget(GRID_ID, {
+  multi: true,
+  apply() { /* one composed line has no meaning here; see applyLines / 합성 선 하나는 의미 없음 */ },
+  applyLines(spec, { history = true, link = null } = {}) {
+    editGrid((d) => {
+      if (!spec.length) { d.source = { studio: GRID_OWN, inst: null, lines: null }; d.trajLink = null; return; }
+      // the last send decides the studio AND the instance; sends of that same instance add up / 마지막 보내기가 스튜디오와 인스턴스를 정함
+      const last = spec[spec.length - 1];
+      const studio = last.studio;
+      const inst = last.inst || null;
+      const mine = spec.filter((x) => x.studio === studio && (x.inst || null) === inst);
+      const next = { studio, inst, ...(mine.some((x) => x.heard) ? { heard: true } : {}), lines: mine.some((x) => x.line === ALL_LINES && !x.keys?.length) ? null : [...new Set(mine.flatMap((x) => (x.line === ALL_LINES ? x.keys.map(String) : [String(x.line)])))] };
+      // the view is fitted when other lines arrive — not when a record from before `inst` is only completed
+      // 다른 선이 올 때만 뷰를 맞춤 (inst가 없던 예전 기록을 채우기만 할 때는 그대로)
+      const same = d.source.studio === studio && JSON.stringify(d.source.lines ?? null) === JSON.stringify(next.lines) && (!d.source.inst || d.source.inst === inst);
+      d.source = next;
+      d.trajLink = link;
+      if (!same) Object.assign(d.view, fitGridToLines(d));
+    }, { history });
+  },
+});
 
 export { GRID_PRESET_IDS, GRID_OWN };
 

@@ -17,6 +17,8 @@
  * Double-click = set the cue. / 더블클릭 = 큐 지정
  */
 
+import { drawPitchGridMarks } from '../../ui/pitch-ruler.js';
+import { gridOn } from '../../ui/monitor-grid.js';
 import { trimClip } from '../../core/line-clip.js';
 import { drawUnplayed } from '../../ui/line-link.js';
 import { strokeSpan, processStroke } from './draw-engine.js';
@@ -28,11 +30,15 @@ import {
   computeStroke, createStroke, newStrokeId, thinRaw, roundRaw, offsetRaw, enterDirectMode, pieceAnchors, piecePitchAt,
   pieceWidthAt, applyTransform, cutRaw, STROKE_COLORS, DRAW_CELL,
 } from './draw-engine.js';
-import { createWarpStage, LIQUIFY_MAX_OPS } from '../../modules/space-warp.js';
+import { createWarpStage, LIQUIFY_MAX_OPS, simplifyPath, LIQ_MAX_PTS_V2 } from '../../modules/space-warp.js';
 import { getDrawParams, editDraw, getActiveStroke, isStrokeAudible, getProcessedMap, splitStroke } from '../draw-studio.js';
+import { registerLegatoMonitor } from '../../ui/legato-overlay.js'; // Legato points on the main monitor / 메인 모니터 레가토 점
 import { drawCueLine, drawPlayheadLine } from '../../ui/transport-lines.js';
+import { playheadDots } from '../../ui/playhead-dots.js';
+import { scheduleFollow, followView } from '../../ui/view-nav.js';
 import { attachLocate, cueOrAudition } from '../../ui/locate-tool.js';
 import { sizeCanvas } from '../../ui/canvas-size.js';
+import { monitorBg } from '../../ui/monitor-bg.js';
 
 export const PAD = { left: 52, right: 14, top: 14, bottom: 24 };
 const BLACK = new Set([1, 3, 6, 8, 10]);
@@ -83,16 +89,20 @@ function ghostPolyline(m, g) {
 function drawGrid(ctx, m, params) {
   const view = params.view;
   const semi = params.grid?.pitchDiv !== 'off';
+  const gKeys = gridOn(ctx, 'keys'); // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
+  const gOct = gridOn(ctx, 'octave');
+  const gSemi = semi && gridOn(ctx, 'semi');
+  const gTime = gridOn(ctx, 'time');
   for (let midi = Math.floor(view.midiMin); midi <= Math.ceil(view.midiMax); midi++) {
     const pc = ((midi % 12) + 12) % 12;
     const yTop = m.midiToY(midi + 0.5);
     const yBot = m.midiToY(midi - 0.5);
-    if (semi) {
-      ctx.fillStyle = BLACK.has(pc) ? 'rgba(15, 23, 42, 0.85)' : 'rgba(30, 41, 59, 0.32)';
+    if (semi && gKeys) {
+      ctx.fillStyle = BLACK.has(pc) ? 'rgba(18, 21, 27, 0.85)' : 'rgba(30, 35, 43, 0.32)';
       ctx.fillRect(PAD.left, yTop, m.plotW, Math.max(1, yBot - yTop));
     }
-    if (semi || pc === 0) {
-      ctx.strokeStyle = pc === 0 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(51, 65, 85, 0.3)';
+    if (pc === 0 ? gOct : gSemi) {
+      ctx.strokeStyle = pc === 0 ? 'rgba(56, 189, 248, 0.3)' : 'rgba(47, 54, 65, 0.3)';
       ctx.lineWidth = pc === 0 ? 1.1 : 0.7;
       ctx.beginPath();
       ctx.moveTo(PAD.left, m.midiToY(midi));
@@ -103,11 +113,11 @@ function drawGrid(ctx, m, params) {
   const div = Number(params.grid?.timeDiv) || 0;
   const span = view.tMax - view.tMin;
   const step = div > 0 ? div * Math.max(1, Math.ceil(span / div / 80)) : 0;
-  if (step > 0) {
+  if (step > 0 && gTime) {
     for (let s = Math.ceil(view.tMin / step) * step; s <= view.tMax + 1e-9; s += step) {
       const x = m.timeToX(s);
       const whole = Math.abs(s - Math.round(s)) < 1e-6;
-      ctx.strokeStyle = whole ? 'rgba(100, 116, 139, 0.45)' : 'rgba(51, 65, 85, 0.35)';
+      ctx.strokeStyle = whole ? 'rgba(107, 116, 130, 0.45)' : 'rgba(47, 54, 65, 0.35)';
       ctx.lineWidth = whole ? 1 : 0.6;
       ctx.beginPath();
       ctx.moveTo(x, PAD.top);
@@ -115,10 +125,11 @@ function drawGrid(ctx, m, params) {
       ctx.stroke();
     }
   }
+  drawPitchGridMarks(ctx, { x0: PAD.left, x1: PAD.left + m.plotW, midiMin: view.midiMin, midiMax: view.midiMax, midiToY: m.midiToY, studio: 'draw' }); // the track's pitch grid (ui/pitch-ruler.js) / 트랙의 음고 격자
 }
 
 function drawAxes(ctx, m, view) {
-  ctx.fillStyle = '#94a3b8';
+  ctx.fillStyle = '#939ba8';
   ctx.font = '11px ui-monospace, Menlo, monospace';
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
@@ -137,6 +148,7 @@ function drawAxes(ctx, m, view) {
  * @returns {{ render: () => void, destroy: () => void, metrics: () => object }}
  */
 export function createDrawCanvases(els, hooks) {
+  registerLegatoMonitor('draw', () => { const m = drawMetrics(els.main, getDrawParams().view); return { canvas: els.main, timeToX: m.timeToX, midiToY: m.midiToY }; });
   const ctx = els.main.getContext('2d');
   let drag = null;
   let hover = null;
@@ -251,7 +263,7 @@ export function createDrawCanvases(els, hooks) {
     const active = getActiveStroke(params);
     const sel = new Set(params.selectedIds || []);
     ctx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, m.w, m.h);
     ctx.save();
     ctx.beginPath();
@@ -269,15 +281,15 @@ export function createDrawCanvases(els, hooks) {
       if (res.ghost?.length) drawUnplayed(ctx, res.ghost.map((g) => ghostPolyline(m, g)), s.color, s.id === active?.id);
       const audible = isStrokeAudible(s, params);
       const isSel = sel.has(s.id);
-      if (isSel) for (const pl of lines) strokePath(pl, '#f8fafc', 0.22, 1.9);
+      if (isSel) for (const pl of lines) strokePath(pl, '#f5f6f8', 0.22, 1.9);
       for (const pl of lines) strokePath(pl, s.color, audible ? 0.92 : 0.25);
       if (s.id === active?.id && params.tool === 'node') {
         for (const pc of res.pieces) {
           for (const a of pieceAnchors(pc)) {
             const x = m.timeToX(a.t);
             const y = m.midiToY(a.p);
-            ctx.fillStyle = s.direct ? '#f472b6' : '#e2e8f0';
-            ctx.strokeStyle = '#020617';
+            ctx.fillStyle = s.direct ? '#f472b6' : '#d6dae1';
+            ctx.strokeStyle = '#0b0d11';
             ctx.lineWidth = 1.5;
             ctx.fillRect(x - 4, y - 4, 8, 8);
             ctx.strokeRect(x - 4, y - 4, 8, 8);
@@ -287,14 +299,14 @@ export function createDrawCanvases(els, hooks) {
       if (s.id === active?.id && params.tool !== 'node') {
         // raw points of the active stroke (faint) / 활성 획의 원시 점
         const tr = applyTransform(s.raw, s.transform);
-        ctx.fillStyle = 'rgba(226, 232, 240, 0.35)';
+        ctx.fillStyle = 'rgba(214, 218, 225, 0.35)';
         for (const q of tr) ctx.fillRect(m.timeToX(q.t) - 1, m.midiToY(q.p) - 1, 2, 2);
       }
     }
 
     // Live drawing preview: raw (grey) + processed (colour) / 그리는 중 미리보기
     if (drag?.type === 'draw' && drag.raw.length >= 2) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.7)';
+      ctx.strokeStyle = 'rgba(147, 155, 168, 0.7)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       drag.raw.forEach((q, i) => { const x = m.timeToX(q.t); const y = m.midiToY(q.p); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
@@ -335,7 +347,26 @@ export function createDrawCanvases(els, hooks) {
     // Shared cue / playhead look (ui/transport-lines.js) / 공용 큐·플레이헤드 모양
     const tr = appState.transport;
     drawCueLine(ctx, m.timeToX(tr.cueSec), PAD.top, PAD.top + m.plotH);
-    if (tr.playing && tr.playheadSec >= 0) drawPlayheadLine(ctx, m.timeToX(tr.playheadSec), PAD.top, PAD.top + m.plotH);
+    if (tr.playing && tr.playheadSec >= 0) {
+      const ph = tr.playheadSec;
+      const x = m.timeToX(ph);
+      drawPlayheadLine(ctx, x, PAD.top, PAD.top + m.plotH);
+      // Playhead meets the line: a dot on each sounding stroke (ui/playhead-dots.js) / 플레이헤드와 선이 만나는 점
+      const dots = playheadDots(x, { top: PAD.top, bottom: PAD.top + m.plotH });
+      if (dots.on) {
+        for (const s of params.strokes) {
+          const res = map.get(s.id);
+          if (!res || !isStrokeAudible(s, params)) continue;
+          for (const pc of res.pieces) {
+            if (ph < pc.t0 || ph > pc.t0 + pc.dur || !(pieceWidthAt(pc, ph) > 0.001)) continue;
+            dots.add(m.midiToY(piecePitchAt(pc, ph)), s.color);
+          }
+        }
+        dots.draw(ctx);
+      }
+    }
+    // Follow the playhead when it leaves the window (Settings) / 플레이헤드가 창을 벗어나면 따라감 (설정)
+    scheduleFollow('draw', view.tMin, view.tMax, tr.playing ? tr.playheadSec : null, () => editDraw((d) => { followView(d.view, appState.transport.playing ? appState.transport.playheadSec : null); }, { history: false }));
     ctx.restore();
     drawAxes(ctx, m, view);
 
@@ -450,13 +481,21 @@ export function createDrawCanvases(els, hooks) {
     } else if (drag.type === 'line') {
       drag.b = lineSnap(m, toPt(m, p, drag.w), e.shiftKey, params);
     } else if (drag.type === 'warp') {
-      if (Math.hypot(p.x - drag.last.x, p.y - drag.last.y) >= 3) {
-        drag.pts.push([m.xToTime(p.x) / DRAW_CELL.ut, m.yToMidi(p.y) / DRAW_CELL.um]);
-        drag.last = p;
-        commitWarp(drag);
+      // every position the pointer reported since the last event, like the freehand tool / 프리핸드처럼 모든 위치를 읽음
+      const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+      let moved = false;
+      for (const ev of evs.length ? evs : [e]) {
+        const q = pos(ev);
+        if (Math.hypot(q.x - drag.last.x, q.y - drag.last.y) < 1.5) continue;
+        drag.pts.push([m.xToTime(q.x) / DRAW_CELL.ut, m.yToMidi(q.y) / DRAW_CELL.um]);
+        drag.last = q;
+        moved = true;
       }
+      if (moved) commitWarp(drag);
     } else if (drag.type === 'erase') {
-      drag.path.push(p);
+      // the eraser's path too: a fast sweep must not skip over a line / 지우개 경로도 (빠르게 쓸어도 선을 건너뛰지 않게)
+      const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+      for (const ev of evs.length ? evs : [e]) drag.path.push(pos(ev));
     } else if (drag.type === 'box') {
       drag.x1 = p.x;
       drag.y1 = p.y;
@@ -492,7 +531,9 @@ export function createDrawCanvases(els, hooks) {
 
   /** Write the brush stroke being dragged into the active stroke's Liquify effect (one undo step per drag). */
   function commitWarp(d0) {
-    const pts = d0.pts.length > 60 ? d0.pts.filter((_, k) => k % Math.ceil(d0.pts.length / 60) === 0 || k === d0.pts.length - 1) : d0.pts;
+    // thinned by shape, up to 256 points; v: 2 = the path is a curve through them (as in Grid Studio)
+    // 모양 기준 단순화 (최대 256점), v: 2 = 점들을 지나는 곡선 (그리드 스튜디오와 동일)
+    const pts = simplifyPath(d0.pts, LIQ_MAX_PTS_V2);
     editDraw((d) => {
       const s = d.strokes.find((x) => x.id === d0.id);
       if (!s) return;
@@ -501,7 +542,7 @@ export function createDrawCanvases(els, hooks) {
       if (!it) { it = createWarpStage('liquify', { id: 'w-liquify' }); s.fx.unshift(it); }
       it.on = true;
       const liq = d.liq || {};
-      const op = { tool: liq.tool || 'push', size: Number(liq.size) || 8, strength: Number(liq.strength) || 0.6, pts: pts.map((q) => [q[0], q[1]]) };
+      const op = { tool: liq.tool || 'push', size: Number(liq.size) || 8, strength: Number(liq.strength) || 0.6, v: 2, pts: pts.map((q) => [q[0], q[1]]) };
       if (d0.opIndex < it.params.ops.length) it.params.ops[d0.opIndex] = op; else it.params.ops.push(op);
     }, { coalesceKey: 'draw-warp' });
   }

@@ -7,19 +7,23 @@
  * 시계(시작 … 시작 + 지속시간), 옅은 꼬리 = 소리가 아직 도착하는 구간. 'pinned' 스플라인의 시각 핀 = 마름모.
  *
  * Gestures / 조작: drag a block = start · drag its right edge = duration · drag a pin = node time
- * (kept between its neighbours) · click a row = select the source · double-click = cue.
+ * (kept between its neighbours) · click a row = select the source · double-click = cue ·
+ * click / drag the time ruler on top = cue (playing goes on from there).
  * One drag = one undo step. Shares the cue / playhead look with the other time canvases.
  */
 
 import { clamp, roundTo } from '../../core/math-utils.js';
+import { frameSkips } from '../../ui/frame-mask.js';
 import { t } from '../../core/i18n.js';
 import { appState, endHistoryGesture } from '../../core/state.js';
 import { getKinematics, getListenerMotion } from './space-engine.js';
 import { getSpaceParams, editSpace, getSpaceBake, isSourceAudible } from './space-doc.js'; // the document on screen: studio or Space Master / 화면의 문서
 import { drawCueLine, drawPlayheadLine } from '../../ui/transport-lines.js';
 import { cueOrAudition } from '../../ui/locate-tool.js';
+import { seekCue } from '../../ui/studio-host.js';
 import { sizeCanvas2d } from '../../ui/canvas-size.js';
 import { sourceLooks } from './space-emphasis.js';
+import { monitorBg } from '../../ui/monitor-bg.js';
 
 const PAD = { left: 96, right: 12, top: 18, bottom: 6 };
 const ROW = 22;
@@ -39,7 +43,7 @@ export function timelineRows(doc) {
     };
   });
   const lm = getListenerMotion(doc);
-  if (lm) rows.unshift({ id: '@listener', name: t('space.tlListener'), color: '#e2e8f0', start: lm.kin.start, dur: lm.kin.dur, t1: lm.kin.start + lm.kin.dur, audible: true, pins: [], durFixed: false, listener: true });
+  if (lm) rows.unshift({ id: '@listener', name: t('space.tlListener'), color: '#d6dae1', start: lm.kin.start, dur: lm.kin.dur, t1: lm.kin.start + lm.kin.dur, audible: true, pins: [], durFixed: false, listener: true });
   return rows;
 }
 
@@ -56,18 +60,19 @@ export function createSpaceTimeline(canvas, { requestRender }) {
   };
 
   function render() {
+    if (frameSkips(canvas)) return; // left out of a video render (ui/frame-mask.js) / 동영상 렌더에서 빠짐
     const doc = getSpaceParams();
     canvas.style.height = `${timelineHeight(doc)}px`;
     const { ctx, w, h } = sizeCanvas2d(canvas);
     const ax = axis(w, doc);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = monitorBg();
     ctx.fillRect(0, 0, w, h);
     ctx.font = FONT;
     const step = [0.5, 1, 2, 5, 10, 20, 50].find((s) => (s / ax.len) * ax.pw >= 46) || 100;
     for (let s = 0; s <= ax.len + 1e-9; s += step) {
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.4)';
+      ctx.strokeStyle = 'rgba(47, 54, 65, 0.4)';
       ctx.beginPath(); ctx.moveTo(ax.X(s), PAD.top - 4); ctx.lineTo(ax.X(s), h); ctx.stroke();
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = '#6b7482';
       ctx.fillText(`${roundTo(s, 1)}s`, ax.X(s) + 2, 11);
     }
     const tr0 = appState.transport;
@@ -76,7 +81,7 @@ export function createSpaceTimeline(canvas, { requestRender }) {
       ctx.globalAlpha = looks.get(r.id)?.a ?? 1;
       const y = PAD.top + i * ROW;
       const on = r.id === doc.activeSourceId;
-      ctx.fillStyle = on ? '#e2e8f0' : '#94a3b8';
+      ctx.fillStyle = on ? '#d6dae1' : '#939ba8';
       ctx.fillText(r.name.slice(0, 13), 6, y + 15);
       const x0 = ax.X(r.start);
       const x1 = ax.X(r.start + r.dur);
@@ -84,7 +89,7 @@ export function createSpaceTimeline(canvas, { requestRender }) {
       ctx.fillRect(x0, y + 5, Math.max(1, ax.X(r.t1) - x0), ROW - 10);
       ctx.fillStyle = alpha(r.color, r.audible ? (on ? 0.75 : 0.5) : 0.2);
       ctx.fillRect(x0, y + 3, Math.max(2, x1 - x0), ROW - 6);
-      if (r.durFixed) { ctx.fillStyle = '#f8fafc'; ctx.fillRect(x1 - 2, y + 3, 2, ROW - 6); } // draggable end / 끌 수 있는 끝
+      if (r.durFixed) { ctx.fillStyle = '#f5f6f8'; ctx.fillRect(x1 - 2, y + 3, 2, ROW - 6); } // draggable end / 끌 수 있는 끝
       for (const p of r.pins) {
         const px = ax.X(r.start + p.t);
         ctx.fillStyle = '#fbbf24';
@@ -116,6 +121,12 @@ export function createSpaceTimeline(canvas, { requestRender }) {
     if (e.button !== 0 || e.altKey) return;
     const doc = getSpaceParams();
     const p = pos(e);
+    if (p.y < PAD.top) { // time ruler: move the cue / 시간 눈금: 큐 이동
+      drag = { type: 'ruler' };
+      try { canvas.setPointerCapture?.(e.pointerId); } catch { /* synthetic pointer */ }
+      seekCue(axis(canvas.clientWidth, doc).T(p.x));
+      return;
+    }
     const h = hit(p, doc);
     if (!h) return;
     if (!h.row.listener && doc.activeSourceId !== h.row.id) editSpace((d) => { d.activeSourceId = h.row.id; }, { history: false });
@@ -124,9 +135,10 @@ export function createSpaceTimeline(canvas, { requestRender }) {
     try { canvas.setPointerCapture?.(e.pointerId); } catch { /* synthetic pointer */ }
   };
   const onMove = (e) => {
-    if (!drag) return;
+    if (!drag) { canvas.style.cursor = pos(e).y < PAD.top ? 'col-resize' : ''; return; }
     const doc = getSpaceParams();
     const ax = axis(canvas.clientWidth, doc);
+    if (drag.type === 'ruler') { seekCue(clamp(ax.T(pos(e).x), 0, ax.len)); return; }
     const dSec = ((pos(e).x - drag.x) / ax.pw) * ax.len;
     const id = drag.row.id;
     if (drag.type === 'block') editRow(id, (s) => { s.start = roundTo(clamp(drag.start + dSec, 0, 600), 2); }, 'space-tl-start');
@@ -147,7 +159,7 @@ export function createSpaceTimeline(canvas, { requestRender }) {
     }
   };
   const onUp = (e) => {
-    if (drag) endHistoryGesture();
+    if (drag && drag.type !== 'ruler') endHistoryGesture();
     drag = null;
     try { canvas.releasePointerCapture?.(e.pointerId); } catch { /* not captured */ }
     requestRender(['space']);

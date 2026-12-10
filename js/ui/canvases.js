@@ -9,6 +9,9 @@
  * so one gesture = one undo step. / 모든 편집은 core 액션을 거치며, 드래그 1회 = 실행 취소 1단계.
  */
 
+import { registerLegatoMonitor } from './legato-overlay.js';
+import { drawPitchGridMarks, snapPitchToView, snapIntervalToView } from './pitch-ruler.js';
+import { gridOn } from './monitor-grid.js';
 import { clamp, roundTo, getSegmentControlArrays, solveSegmentParamS, findSplineSegmentIndex, splitSplineSegmentPreservingShape, elevateSplineSegmentHandles, removeSplinePoint, fitStrokeToSpline } from '../core/math-utils.js';
 import { midiToFreq, freqToMidi, freqToNorm, midiToNoteName, ampToDb } from '../core/units.js';
 import { t } from '../core/i18n.js';
@@ -22,6 +25,7 @@ import {
   setViewport,
   setPref,
   selectVoice,
+  selectVoices,
   updateVoices,
   endHistoryGesture,
   createDefaultRegion,
@@ -46,22 +50,28 @@ import { evaluateVoiceGainAtNormT, getGainEngineRange, envelopeToAmp, voiceEnvel
 import { StudioRegistry } from '../studios/registry.js';
 import { uiState } from './ui-state.js';
 import { drawCueLine, drawPlayheadLine } from './transport-lines.js';
+import { playheadDots } from './playhead-dots.js';
+import { registerNowSounding, maxConcurrent, oneRow } from './now-formula.js';
+import { curveSnapPrefs, polylineExtrema } from './curve-snap.js';
+import { finalCurveLines } from '../modules/curve-final-formula.js';
+import { scheduleFollow, followTimeWindow } from './view-nav.js';
 import { setCueSec, startScrubAudio, updateScrubAudio, stopScrubAudio, isPlaying } from '../audio/audio-engine.js';
+import { monitorBg, monitorPlot, monitorKeyRow } from './monitor-bg.js';
 
 const MPAD = { left: 46, right: 10, top: 18, bottom: 20 };
 const GPAD = { left: 34, right: 10, top: 8, bottom: 16 };
 const COLORS = {
-  bg: '#020617',
-  plot: '#0b1222',
+  bg: '#0b0d11',
+  plot: '#12151b',
   black: '#070d1a',
-  grid: 'rgba(148,163,184,0.10)',
-  gridStrong: 'rgba(148,163,184,0.22)',
-  label: '#64748b',
-  ruler: '#0f172a',
+  grid: 'rgba(147,155,168,0.10)',
+  gridStrong: 'rgba(147,155,168,0.22)',
+  label: '#6b7482',
+  ruler: '#12151b',
   cue: '#fbbf24',
-  playhead: '#f8fafc',
+  playhead: '#f5f6f8',
   deriv: '#f59e0b',
-  ghost: 'rgba(148,163,184,0.45)',
+  ghost: 'rgba(147,155,168,0.45)',
   gain: '#34d399',
 };
 const HIT_ANCHOR = 9;
@@ -299,24 +309,27 @@ function niceStep(span, px, minPx) {
 
 function drawMainGrid(ctx, m) {
   const { plotX, plotY, plotW, plotH, vp } = m;
-  ctx.fillStyle = COLORS.plot;
+  ctx.fillStyle = monitorPlot(COLORS.plot);
   ctx.fillRect(plotX, plotY, plotW, plotH);
   ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
   ctx.textBaseline = 'middle';
 
   if (m.piano) {
     const pxPerSemi = plotH / Math.max(1e-6, vp.midiMax - vp.midiMin);
+    const gKeys = gridOn(ctx, 'keys'); // ⊞ grids of this monitor (ui/monitor-grid.js) / 모니터 격자 켜기·끄기
+    const gOct = gridOn(ctx, 'octave');
+    const gSemi = gridOn(ctx, 'semi');
     for (let midi = Math.floor(vp.midiMin); midi <= Math.ceil(vp.midiMax); midi++) {
       const yTop = m.valToY(midi + 0.5);
       const yBot = m.valToY(midi - 0.5);
       const pc = ((midi % 12) + 12) % 12;
-      if ([1, 3, 6, 8, 10].includes(pc) && pxPerSemi >= 3) {
-        ctx.fillStyle = COLORS.black;
+      if (gKeys && [1, 3, 6, 8, 10].includes(pc) && pxPerSemi >= 3) {
+        ctx.fillStyle = monitorKeyRow(COLORS.black);
         ctx.fillRect(plotX, Math.max(plotY, yTop), plotW, Math.min(plotY + plotH, yBot) - Math.max(plotY, yTop));
       }
       const y = m.valToY(midi);
       if (y < plotY || y > plotY + plotH) continue;
-      if (pc === 0 || pxPerSemi >= 6) {
+      if ((pc === 0 && gOct) || (pc !== 0 && pxPerSemi >= 6 && gSemi)) {
         ctx.strokeStyle = pc === 0 ? COLORS.gridStrong : COLORS.grid;
         ctx.beginPath();
         ctx.moveTo(plotX, y);
@@ -324,39 +337,46 @@ function drawMainGrid(ctx, m) {
         ctx.stroke();
       }
       if (pc === 0 || pxPerSemi >= 12) {
-        ctx.fillStyle = pc === 0 ? '#94a3b8' : COLORS.label;
+        ctx.fillStyle = pc === 0 ? '#939ba8' : COLORS.label;
         ctx.textAlign = 'right';
         ctx.fillText(midiToNoteName(midi), plotX - 5, y);
       }
     }
+    drawPitchGridMarks(ctx, { x0: plotX, x1: plotX + plotW, midiMin: vp.midiMin, midiMax: vp.midiMax, midiToY: m.valToY, studio: 'glissando' }); // the track's pitch grid / 트랙의 음고 격자
   } else {
     const step = niceStep(vp.normYMax - vp.normYMin, plotH, 28);
+    const gVal = gridOn(ctx, 'value');
     for (let v = Math.ceil(vp.normYMin / step) * step; v <= vp.normYMax + 1e-9; v += step) {
       const y = m.valToY(v);
       const strong = Math.abs(v) < 1e-9 || Math.abs(v - 1) < 1e-9;
       ctx.strokeStyle = strong ? COLORS.gridStrong : COLORS.grid;
-      ctx.beginPath();
-      ctx.moveTo(plotX, y);
-      ctx.lineTo(plotX + plotW, y);
-      ctx.stroke();
-      ctx.fillStyle = strong ? '#94a3b8' : COLORS.label;
+      if (gVal) {
+        ctx.beginPath();
+        ctx.moveTo(plotX, y);
+        ctx.lineTo(plotX + plotW, y);
+        ctx.stroke();
+      }
+      ctx.fillStyle = strong ? '#939ba8' : COLORS.label;
       ctx.textAlign = 'right';
       ctx.fillText(roundTo(v, 2).toFixed(2), plotX - 5, y);
     }
   }
 
   // Time grid + ruler / 시간 격자와 눈금자
-  ctx.fillStyle = COLORS.ruler;
+  ctx.fillStyle = monitorPlot(COLORS.ruler);
   ctx.fillRect(plotX, 0, plotW, plotY);
   const tStep = niceStep(vp.timeMax - vp.timeMin, plotW, 70);
   ctx.textAlign = 'center';
+  const gTime = gridOn(ctx, 'time');
   for (let s = Math.ceil(vp.timeMin / tStep) * tStep; s <= vp.timeMax + 1e-9; s += tStep) {
     const x = m.timeToX(s);
     ctx.strokeStyle = COLORS.grid;
-    ctx.beginPath();
-    ctx.moveTo(x, plotY);
-    ctx.lineTo(x, plotY + plotH);
-    ctx.stroke();
+    if (gTime) {
+      ctx.beginPath();
+      ctx.moveTo(x, plotY);
+      ctx.lineTo(x, plotY + plotH);
+      ctx.stroke();
+    }
     ctx.fillStyle = COLORS.label;
     ctx.fillText(`${roundTo(s, 2)}s`, x, plotY + plotH + 10);
     ctx.fillRect(x - 0.5, plotY - 5, 1, 5);
@@ -365,7 +385,7 @@ function drawMainGrid(ctx, m) {
   // Grid subdivisions of the active voice span / 활성 보이스 구간 분할선
   const v = getActiveVoice();
   const sub = Number(appState.gridSub) || 0;
-  if (v && sub > 0) {
+  if (v && sub > 0 && gridOn(ctx, 'sub')) {
     ctx.save();
     ctx.setLineDash([2, 4]);
     ctx.strokeStyle = 'rgba(56,189,248,0.12)';
@@ -521,7 +541,7 @@ function drawVoices(ctx, m, opts = {}) {
   for (const tn of [0, 1]) {
     const x = m.timeToX(active.startTime + tn * active.duration);
     const y = voiceNormToPlotY(active, evaluateCurveObjectY(active, tn), m);
-    ctx.fillStyle = appState.locateMode ? '#f8fafc' : active.color;
+    ctx.fillStyle = appState.locateMode ? '#f5f6f8' : active.color;
     ctx.strokeStyle = COLORS.bg;
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -570,7 +590,7 @@ function drawVoices(ctx, m, opts = {}) {
     }
     for (const a of anchors) {
       const on = isSel('anchor', a.i);
-      ctx.fillStyle = on ? '#fde047' : '#f8fafc';
+      ctx.fillStyle = on ? '#fde047' : '#f5f6f8';
       ctx.strokeStyle = ectx.nodeId ? '#e879f9' : active.color;
       ctx.lineWidth = 2;
       const r = on ? 5.5 : 4;
@@ -595,6 +615,29 @@ function drawVoices(ctx, m, opts = {}) {
  * semi-transparent floating tooltip next to the cursor with t, Note, Hz and y.
  * 축 테두리 추적 배지와 커서 옆 반투명 좌표 툴팁 (t, Note, Hz, y).
  */
+/** Box selection in progress: the box, and the lines it touches outlined. / 박스 선택 중: 상자와 닿는 선 강조 */
+function drawMarquee(ctx, m) {
+  if (drag?.type !== 'marquee') return;
+  const r = marqueeRect(drag, m);
+  const hits = new Set(drag.hits || []);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(m.plotX, m.plotY, m.plotW, m.plotH);
+  ctx.clip();
+  ctx.lineWidth = 4;
+  ctx.globalAlpha = 0.35;
+  ctx.strokeStyle = '#7dd3fc';
+  for (const c of renderedCurves) if (hits.has(c.id)) strokePolyline(ctx, c.pts);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = 'rgba(56,189,248,0.10)';
+  ctx.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+  ctx.strokeStyle = 'rgba(125,211,252,0.9)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 3]);
+  ctx.strokeRect(r.x0 + 0.5, r.y0 + 0.5, r.x1 - r.x0, r.y1 - r.y0);
+  ctx.restore();
+}
+
 function drawPointerOverlay(ctx, m) {
   if (!hover || !inPlot(hover, m) || (drag && drag.type !== 'pan' && drag.type !== 'axis')) return;
   const p = hover;
@@ -614,7 +657,7 @@ function drawPointerOverlay(ctx, m) {
   ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
   ctx.textBaseline = 'middle';
   // Crosshair / 십자선
-  ctx.strokeStyle = 'rgba(148,163,184,0.25)';
+  ctx.strokeStyle = 'rgba(147,155,168,0.25)';
   ctx.setLineDash([2, 3]);
   ctx.beginPath();
   ctx.moveTo(m.plotX, p.y);
@@ -628,7 +671,7 @@ function drawPointerOverlay(ctx, m) {
     const x = align === 'right' ? cx - w : align === 'center' ? cx - w / 2 : cx;
     ctx.fillStyle = '#0284c7';
     ctx.fillRect(x, cy - 7, w, 14);
-    ctx.fillStyle = '#f8fafc';
+    ctx.fillStyle = '#f5f6f8';
     ctx.textAlign = 'left';
     ctx.fillText(text, x + 4, cy);
   };
@@ -647,23 +690,61 @@ function drawPointerOverlay(ctx, m) {
   let ty = p.y + 14;
   if (tx + w > m.plotX + m.plotW) tx = p.x - 14 - w;
   if (ty + h > m.plotY + m.plotH) ty = p.y - 14 - h;
-  ctx.fillStyle = 'rgba(2,6,23,0.72)';
+  ctx.fillStyle = 'rgba(11,13,17,0.72)';
   ctx.strokeStyle = 'rgba(56,189,248,0.45)';
   ctx.lineWidth = 1;
   ctx.fillRect(tx, ty, w, h);
   ctx.strokeRect(tx + 0.5, ty + 0.5, w - 1, h - 1);
-  ctx.fillStyle = '#e2e8f0';
+  ctx.fillStyle = '#d6dae1';
   ctx.textAlign = 'left';
   lines.forEach((l, i) => ctx.fillText(l, tx + 7, ty + 10 + i * 13));
   ctx.restore();
 }
+
+/**
+ * "Now sounding" window (ui/now-formula.js, its own window and a video monitor): the final function of every
+ * heard voice at that time, one row each; as many rows as voices ever sound together. / 지금 지나가는 함수 창
+ */
+registerNowSounding('glissando', (sec) => {
+  const anySolo = appState.voices.some((v) => v.solo);
+  const heard = appState.voices.filter((v) => !v.muted && (!anySolo || v.solo));
+  const capacity = maxConcurrent(heard.map((v) => [v.startTime, getVoiceEnd(v)]));
+  const rowOf = (v, tn) => ({ color: v.color, name: v.name, t: tn, text: oneRow(finalCurveLines(v)) });
+  const rows = [];
+  for (const v of heard) {
+    if (sec < v.startTime || sec > getVoiceEnd(v)) continue;
+    rows.push(rowOf(v, clamp((sec - v.startTime) / Math.max(1e-9, v.duration), 0, 1)));
+  }
+  return { rows, capacity, all: heard.map((v) => rowOf(v, 0)) };
+});
 
 function drawTransportLines(ctx, m) {
   // Shared cue / playhead look (ui/transport-lines.js) / 공용 큐·플레이헤드 모양
   const tr = appState.transport;
   const span = { left: m.plotX, right: m.plotX + m.plotW };
   drawCueLine(ctx, m.timeToX(tr.cueSec || 0), m.plotY, m.plotY + m.plotH, span);
-  if (tr.playheadSec >= 0) drawPlayheadLine(ctx, m.timeToX(tr.playheadSec), m.plotY, m.plotY + m.plotH, span);
+  if (tr.playheadSec >= 0) {
+    const x = m.timeToX(tr.playheadSec);
+    drawPlayheadLine(ctx, x, m.plotY, m.plotY + m.plotH, span);
+    // Playhead meets the line: a dot on each sounding voice (Settings → Playback) / 플레이헤드와 선이 만나는 점
+    const dots = playheadDots(x, { top: m.plotY, bottom: m.plotY + m.plotH, ...span });
+    if (dots.on) {
+      const anySolo = appState.voices.some((v) => v.solo);
+      for (const v of appState.voices) {
+        if (v.muted || (anySolo && !v.solo)) continue;
+        if (tr.playheadSec < v.startTime || tr.playheadSec > getVoiceEnd(v)) continue;
+        const tn = (tr.playheadSec - v.startTime) / Math.max(1e-9, v.duration);
+        dots.add(voiceNormToPlotY(v, evaluateCurveObjectY(v, tn), m), v.color);
+      }
+      dots.draw(ctx);
+    }
+  }
+  // Follow the playhead when it leaves the window (Settings) / 플레이헤드가 창을 벗어나면 따라감 (설정)
+  scheduleFollow('glissando', m.vp.timeMin, m.vp.timeMax, tr.playheadSec, () => {
+    const vp = appState.viewport;
+    const f = followTimeWindow(vp.timeMin, vp.timeMax, appState.transport.playheadSec);
+    if (f) setViewport({ timeMin: f[0], timeMax: f[1] });
+  });
 }
 
 /** Redraw the main canvas. / 메인 캔버스 다시 그리기 */
@@ -672,7 +753,7 @@ export function renderMainCanvas() {
   sizeCanvas(mainView);
   const ctx = mainView.ctx;
   ctx.setTransform(mainView.dpr, 0, 0, mainView.dpr, 0, 0);
-  ctx.fillStyle = COLORS.bg;
+  ctx.fillStyle = monitorBg(COLORS.bg);
   ctx.fillRect(0, 0, mainView.w, mainView.h);
   const m = getMainMetrics();
   drawMainGrid(ctx, m);
@@ -680,6 +761,7 @@ export function renderMainCanvas() {
   drawVoices(ctx, m);
   drawTransportLines(ctx, m);
   drawPointerOverlay(ctx, m);
+  drawMarquee(ctx, m);
   updateHud(m);
   mainView.canvas.style.cursor = cursorFor(hover, m);
 }
@@ -691,7 +773,7 @@ export function renderMainCanvas() {
 /** Darken a voice colour (#rrggbb) so it prints on white. / 흰 배경에서 읽히도록 어둡게 */
 function inkColor(hex) {
   const n = /^#?([0-9a-f]{6})$/i.exec(hex || '');
-  if (!n) return '#111827';
+  if (!n) return '#12151b';
   const v = parseInt(n[1], 16);
   const f = 0.62;
   return `rgb(${Math.round(((v >> 16) & 255) * f)},${Math.round(((v >> 8) & 255) * f)},${Math.round((v & 255) * f)})`;
@@ -705,7 +787,7 @@ function readyForExport() {
   return true;
 }
 
-const CLEAN_INK = '#111827';
+const CLEAN_INK = '#12151b';
 const CLEAN_FONT = '"JetBrains Mono", ui-monospace, monospace';
 const CLEAN_FONT_PX = 10;
 
@@ -849,7 +931,7 @@ export function renderMainScreenshot(mode = 'full', scale = 2) {
   if (mode === 'clean') {
     drawCleanChart(ctx, m);
   } else {
-    ctx.fillStyle = COLORS.bg;
+    ctx.fillStyle = monitorBg(COLORS.bg);
     ctx.fillRect(0, 0, m.w, m.h);
     drawMainGrid(ctx, m);
     drawRegions(ctx, m);
@@ -935,7 +1017,7 @@ function hitTest(p, m) {
 }
 
 function cursorFor(p, m) {
-  if (drag) return drag.type === 'freehand' || drag.type === 'regionNew' ? 'crosshair' : drag.type === 'regionEdge' || drag.type === 'trim' ? 'ew-resize' : drag.type === 'bend' ? 'ns-resize' : 'grabbing';
+  if (drag) return drag.type === 'freehand' || drag.type === 'regionNew' || drag.type === 'marquee' ? 'crosshair' : drag.type === 'regionEdge' || drag.type === 'trim' ? 'ew-resize' : drag.type === 'bend' ? 'ns-resize' : 'grabbing';
   if (!p) return 'default';
   if (appState.selectMode && inPlot(p, m)) {
     const hit = regionHit(p, m, getActiveVoice());
@@ -949,7 +1031,7 @@ function cursorFor(p, m) {
   if (h.type === 'start' || h.type === 'end') return 'ew-resize';
   if (h.type === 'customCurve') return 'grab';
   if (h.type === 'curve') return appState.locateMode ? 'move' : 'pointer';
-  if (h.type === 'empty') return 'grab';
+  if (h.type === 'empty') return appState.locateMode ? 'crosshair' : 'grab';
   return 'default';
 }
 
@@ -965,8 +1047,78 @@ function pitchSideAtDot(v, tn) {
   return null;
 }
 
-const snapTime = (sec) => (appState.locateSnap ? Math.round(sec * 10) / 10 : sec);
-const snapSemis = (d) => (appState.locateSnap ? Math.round(d) : d);
+// Snap has two kinds (appState.locateSnapMode): 'grid' — 0.1 s and the pitch grid of the track on screen
+// (ui/pitch-ruler.js: absolute pitches go to the grid, moves to whole steps of it); 'curve' — the start, end and
+// spline anchors — and, when switched on in Settings, the local min / max (ui/curve-snap.js) — of the nearest other
+// line, within the reach set in Settings (12 px by default; time and pitch together; farther away nothing snaps).
+// / 스냅 두 가지: 격자(0.1초 + 화면 트랙의 음고 격자), 곡선(가장 가까운 다른 선의 시작·끝·스플라인 점 — 설정에서 켜면
+// 로컬 최소·최대도 — 설정의 거리(기본 12 px) 이내, 시간과 음고를 함께; 그보다 멀면 스냅 안 함).
+const curveSnapOn = () => !!appState.locateSnap && appState.locateSnapMode === 'curve';
+
+// The other lines do not change during one gesture: their snap points are worked out once per pointer press.
+// 한 동작 동안 다른 선은 그대로라 스냅 점은 누를 때마다 한 번만 계산.
+let snapCache = null;
+const resetCurveSnapCache = () => { snapCache = null; };
+
+/** Screen points a line snaps to in curve snap: start, end, spline anchors, local min / max of every line not in `skip`. */
+function curveSnapPoints(m, skip = null) {
+  const pr = curveSnapPrefs();
+  const vp = m.vp;
+  const key = [[...(skip || [])].sort().join(','), m.piano, vp.timeMin, vp.timeMax, vp.midiMin, vp.midiMax, vp.normYMin, vp.normYMax, m.w, m.h, pr.extrema, pr.local, (appState.voices || []).length].join('|');
+  if (snapCache?.key === key) return snapCache.pts;
+  const out = [];
+  for (const v of appState.voices || []) {
+    if (skip?.has(v.id)) continue;
+    const y0 = voiceNormToPlotY(v, evaluateCurveObjectY(v, 0), m);
+    const y1 = voiceNormToPlotY(v, evaluateCurveObjectY(v, 1), m);
+    out.push({ x: m.timeToX(v.startTime), y: y0 }, { x: m.timeToX(getVoiceEnd(v)), y: y1 });
+    for (const a of customHandlesOnScreen(v, m).anchors) out.push({ x: a.x, y: a.y }); // spline anchors (none for other engines)
+    // local min / max, found on the drawn line, then refined on the curve itself / 로컬 최소·최대: 그린 선에서 찾고 곡선에서 다듬음
+    if (pr.extrema) for (const q of polylineExtrema(voicePolyline(v, m), pr.local)) out.push(refineExtremum(v, m, q));
+  }
+  const pts = out.filter((q) => Number.isFinite(q.x) && Number.isFinite(q.y));
+  snapCache = { key, pts };
+  return pts;
+}
+
+/** A local min / max found on the screen polyline, refined to ±2 px on the voice's own curve. / 극값을 곡선에서 다듬기 */
+function refineExtremum(v, m, q) {
+  const s0 = m.xToTime(q.x - 2);
+  const s1 = m.xToTime(q.x + 2);
+  let best = q;
+  for (let i = 0; i <= 40; i++) {
+    const sec = clamp(s0 + ((s1 - s0) * i) / 40, v.startTime, getVoiceEnd(v));
+    const y = voiceNormToPlotY(v, evaluateCurveObjectY(v, (sec - v.startTime) / Math.max(1e-9, v.duration)), m);
+    if (q.kind === 'max' ? y < best.y : y > best.y) best = { x: m.timeToX(sec), y, kind: q.kind };
+  }
+  return best;
+}
+
+/** Nearest snap point to screen (x, y) — by x only when y is null — within the curve snap reach, or null. */
+function nearestCurvePoint(x, y, m, skip, pts = curveSnapPoints(m, skip)) {
+  let best = null;
+  let bestD = curveSnapPrefs().px;
+  for (const q of pts) {
+    const d = y === null ? Math.abs(q.x - x) : Math.hypot(q.x - x, q.y - y);
+    if (d <= bestD) { bestD = d; best = q; }
+  }
+  return best;
+}
+
+/** Curve snap of a point in world units (sec, val = midi or norm y; val null = time only). */
+function curveSnapWorld(sec, val, m, skip) {
+  const q = nearestCurvePoint(m.timeToX(sec), val === null ? null : m.valToY(val), m, skip);
+  return q ? { sec: m.xToTime(q.x), val: val === null ? null : m.yToVal(q.y) } : null;
+}
+
+const editedIds = () => new Set(appState.selectedVoiceIds?.length ? [...appState.selectedVoiceIds, appState.activeVoiceId] : [appState.activeVoiceId]);
+const snapTime = (sec, skip = null) => {
+  if (!appState.locateSnap) return sec;
+  if (curveSnapOn()) return curveSnapWorld(sec, null, getMainMetrics(), skip)?.sec ?? sec;
+  return Math.round(sec * 10) / 10;
+};
+const snapSemis = (d) => (appState.locateSnap && !curveSnapOn() ? snapIntervalToView(d, 'glissando') : d);
+const snapMidi = (m) => (appState.locateSnap && !curveSnapOn() ? snapPitchToView(m, 'glissando') : m);
 const CANVAS_SCOPE = ['canvas', 'gain', 'panels', 'matrix'];
 
 function editActive(fn, key) {
@@ -1021,6 +1173,7 @@ async function beginRulerDrag(p, m) {
 
 function onMainPointerDown(evt) {
   if (evt.button !== 0) return;
+  resetCurveSnapCache();
   const m = getMainMetrics();
   const p = pointerPos(evt, mainView);
   capture(mainView.canvas, evt.pointerId);
@@ -1111,13 +1264,63 @@ function onMainPointerDown(evt) {
       const group = (appState.groupApplyMode && sel.length > 1 && sel.includes(h.id) ? sel.map(getVoiceById).filter(Boolean) : [target])
         .map((g) => ({ id: g.id, start: g.startTime, f0: g.f0Hz, f1: g.f1Hz }));
       drag = { type: 'move', id: h.id, p0: p, orig: { start: target.startTime, f0: target.f0Hz, f1: target.f1Hz }, group, midi0: m.piano ? m.yToVal(p.y) : 0 };
+      // where the line starts and ends (world units), for curve snap / 곡선 스냅용 선의 시작·끝
+      drag.ends = [[target.startTime, 0], [getVoiceEnd(target), 1]].map(([sec, tn]) => ({ sec, val: m.yToVal(voiceNormToPlotY(target, evaluateCurveObjectY(target, tn), m)) }));
     }
     return;
   }
   if (h.type === 'empty') {
     setSelection(null);
+    // Locate: drag a box to select every line it touches (⌥ + drag still pans; ⇧ / ⌘ add to the selection)
+    // 이동: 상자를 그려 닿는 선을 모두 선택 (⌥ + 드래그는 화면 이동, ⇧ / ⌘는 선택에 더하기)
+    if (appState.locateMode && !evt.altKey) {
+      drag = { type: 'marquee', p0: p, p1: p, additive: evt.shiftKey || evt.metaKey || evt.ctrlKey };
+      return;
+    }
     drag = { type: 'pan', p0: p, vp0: { ...appState.viewport } };
   }
+}
+
+/** Box of a marquee drag, kept inside the plot. / 박스 선택 상자 (플롯 안으로 제한) */
+function marqueeRect(d, m) {
+  const cx = (x) => clamp(x, m.plotX, m.plotX + m.plotW);
+  const cy = (y) => clamp(y, m.plotY, m.plotY + m.plotH);
+  const x0 = cx(Math.min(d.p0.x, d.p1.x));
+  const x1 = cx(Math.max(d.p0.x, d.p1.x));
+  const y0 = cy(Math.min(d.p0.y, d.p1.y));
+  const y1 = cy(Math.max(d.p0.y, d.p1.y));
+  return { x0, y0, x1, y1 };
+}
+
+/** Does the segment a–b touch the box (Liang–Barsky)? / 선분이 상자에 닿는가 */
+function segmentTouchesRect(ax, ay, bx, by, r) {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  for (const [pp, q] of [[-dx, ax - r.x0], [dx, r.x1 - ax], [-dy, ay - r.y0], [dy, r.y1 - ay]]) {
+    if (Math.abs(pp) < 1e-12) { if (q < 0) return false; continue; }
+    const tt = q / pp;
+    if (pp < 0) { if (tt > t1) return false; if (tt > t0) t0 = tt; } else { if (tt < t0) return false; if (tt < t1) t1 = tt; }
+  }
+  return true;
+}
+
+/** Ids of the lines (as drawn) that touch the box even a little. / 상자에 조금이라도 닿는 선 */
+function linesInRect(r) {
+  const ids = [];
+  for (const c of renderedCurves) {
+    const pts = c.pts || [];
+    let hit = false;
+    for (let i = 0; i < pts.length && !hit; i++) {
+      const a = pts[i];
+      const b = pts[i + 1] || a;
+      if (![a[0], a[1], b[0], b[1]].every(Number.isFinite)) continue;
+      hit = segmentTouchesRect(a[0], a[1], b[0], b[1], r);
+    }
+    if (hit) ids.push(c.id);
+  }
+  return ids;
 }
 
 function panViewport(m, vp, dx, dy, { time = true, value = true } = {}) {
@@ -1163,6 +1366,11 @@ function onMainPointerMove(evt) {
     case 'pan':
       panViewport(m, drag.vp0, p.x - drag.p0.x, p.y - drag.p0.y);
       break;
+    case 'marquee':
+      drag.p1 = p;
+      drag.hits = linesInRect(marqueeRect(drag, m));
+      requestRender(['canvas']);
+      break;
     case 'axis':
       panViewport(m, drag.vp0, p.x - drag.p0.x, p.y - drag.p0.y, { time: drag.axis === 'x', value: drag.axis === 'y' });
       break;
@@ -1202,8 +1410,14 @@ function onMainPointerMove(evt) {
     }
     case 'start':
     case 'end': {
-      const sec = snapTime(clamp(m.xToTime(p.x), 0, MAX_TIME));
-      const midi = m.piano ? snapSemis(m.yToVal(p.y)) : null;
+      let sec = snapTime(clamp(m.xToTime(p.x), 0, MAX_TIME), editedIds());
+      let midi = m.piano ? snapMidi(m.yToVal(p.y)) : null;
+      if (curveSnapOn()) {
+        const raw = clamp(m.xToTime(p.x), 0, MAX_TIME);
+        const hit = curveSnapWorld(raw, m.piano ? m.yToVal(p.y) : null, m, editedIds());
+        sec = hit ? clamp(hit.sec, 0, MAX_TIME) : raw;
+        if (hit && m.piano) midi = hit.val;
+      }
       editLocate((vv) => {
         const side = pitchSideAtDot(vv, drag.type === 'start' ? 0 : 1);
         if (drag.type === 'start') {
@@ -1220,7 +1434,7 @@ function onMainPointerMove(evt) {
     case 'trim': {
       if (!drag.moved && Math.abs(p.x - drag.p0.x) < 3) break;
       drag.moved = true;
-      const sec = snapTime(clamp(m.xToTime(p.x), 0, MAX_TIME));
+      const sec = snapTime(clamp(m.xToTime(p.x), 0, MAX_TIME), new Set([drag.id]));
       // y is ignored on purpose: the line keeps its own shape / y는 무시 — 선은 자기 모양 그대로
       updateVoices((vv) => trimLineEdge(vv, drag.orig, drag.side, sec, { minDur: MIN_DURATION, maxTime: MAX_TIME }), { ids: [drag.id], coalesceKey: `locate-trim-${drag.side}`, scope: CANVAS_SCOPE });
       break;
@@ -1228,13 +1442,34 @@ function onMainPointerMove(evt) {
     case 'move': {
       const target = getVoiceById(drag.id);
       if (!target) break;
-      const dSec = m.xToTime(p.x) - m.xToTime(drag.p0.x);
-      const dSemi = m.piano ? snapSemis(m.yToVal(p.y) - drag.midi0) : 0;
+      let dSec = m.xToTime(p.x) - m.xToTime(drag.p0.x);
+      let dSemi = m.piano ? snapSemis(m.yToVal(p.y) - drag.midi0) : 0;
+      let curveHit = false;
+      if (curveSnapOn() && drag.ends) {
+        // the dragged line's start or end — whichever comes nearer — lands on the nearest other line's point
+        // 끄는 선의 시작·끝 중 더 가까운 쪽이 가장 가까운 다른 선의 점에 붙음
+        const skip = new Set(drag.group.map((g) => g.id));
+        const pts = curveSnapPoints(m, skip);
+        let best = null;
+        for (const e of drag.ends) {
+          const x = m.timeToX(e.sec + dSec);
+          const y = m.piano ? m.valToY(e.val + dSemi) : null;
+          const q = nearestCurvePoint(x, y, m, skip, pts);
+          if (!q) continue;
+          const d = y === null ? Math.abs(q.x - x) : Math.hypot(q.x - x, q.y - y);
+          if (!best || d < best.d) best = { d, e, q };
+        }
+        if (best) {
+          dSec = m.xToTime(best.q.x) - best.e.sec;
+          if (m.piano) dSemi = m.yToVal(best.q.y) - best.e.val;
+          curveHit = true;
+        }
+      }
       // The dragged line snaps; the other selected lines follow it: by the same time shift (Sync /
       // Offset — a rigid move) or with their start scaled by the same factor (Ratio). Pitch always
       // moves by the same interval. / 끄는 선이 스냅되고 나머지 선택 선이 따라감: 같은 시간 이동(동기화·
       // 덧셈) 또는 시작 시각에 같은 배율(비율). 음고는 항상 같은 음정.
-      const leadStart = clamp(snapTime(drag.orig.start + dSec), 0, MAX_TIME);
+      const leadStart = clamp(curveHit || curveSnapOn() ? drag.orig.start + dSec : snapTime(drag.orig.start + dSec), 0, MAX_TIME);
       const ratio = appState.groupEditMode === 'ratio' && drag.orig.start > 1e-6 ? leadStart / drag.orig.start : null;
       const by = new Map(drag.group.map((g) => [g.id, g]));
       updateVoices((vv) => {
@@ -1266,6 +1501,12 @@ function onMainPointerUp(evt) {
   try { mainView.canvas.releasePointerCapture(evt.pointerId); } catch { /* not captured */ }
   if (d.type === 'ruler' && d.scrub) stopScrubAudio();
   if (d.type === 'trim' && !d.moved) selectVoice(d.id, { additive: true }); // plain ⌘-click / 그냥 ⌘ 클릭
+  if (d.type === 'marquee' && Math.hypot(d.p1.x - d.p0.x, d.p1.y - d.p0.y) > 3) {
+    const ids = linesInRect(marqueeRect(d, getMainMetrics()));
+    selectVoices(ids, { additive: d.additive });
+    // Several lines asked for = edit them together (like Select all) / 여러 선 선택 = 함께 편집
+    if (appState.selectedVoiceIds.length > 1 && !appState.groupApplyMode) setPref('groupApplyMode', true, ['panels', 'selection', 'canvas']);
+  }
   selectToolUp(d);
   if (d.type === 'freehand') {
     const pts = fitStrokeToSpline(d.raw);
@@ -1311,7 +1552,7 @@ function onMainDblClick(evt) {
   if (h.type === 'curve' && appState.locateMode) {
     const target = getVoiceById(h.id);
     endHistoryGesture();
-    const ev = target ? splitVoice(h.id, snapTime(m.xToTime(p.x))) : null;
+    const ev = target ? splitVoice(h.id, snapTime(m.xToTime(p.x), new Set([h.id]))) : null;
     endHistoryGesture();
     if (ev?.result) showToastFn(t('clip.splitDone', target.name));
     else showToastFn(t('clip.splitNa'));
@@ -1554,7 +1795,7 @@ function selectToolMove(p, m) {
   const v = getActiveVoice();
   if (!v) return;
   const sec = clamp(m.xToTime(p.x), v.startTime, getVoiceEnd(v));
-  const tn = secToTn(v, appState.locateSnap ? clamp(snapTime(sec), v.startTime, getVoiceEnd(v)) : sec);
+  const tn = secToTn(v, appState.locateSnap ? clamp(snapTime(sec, new Set([v.id])), v.startTime, getVoiceEnd(v)) : sec);
   if (drag.type === 'regionNew') {
     drag.t1 = tn;
     requestRender(['canvas']);
@@ -1654,9 +1895,9 @@ export function renderGainCanvas() {
   const ctx = gainView.ctx;
   const g = gainMetrics();
   ctx.setTransform(gainView.dpr, 0, 0, gainView.dpr, 0, 0);
-  ctx.fillStyle = COLORS.bg;
+  ctx.fillStyle = monitorBg(COLORS.bg);
   ctx.fillRect(0, 0, gainView.w, gainView.h);
-  ctx.fillStyle = COLORS.plot;
+  ctx.fillStyle = monitorPlot(COLORS.plot);
   ctx.fillRect(g.plotX, g.plotY, g.plotW, g.plotH);
   ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
   ctx.textBaseline = 'middle';
@@ -1664,13 +1905,16 @@ export function renderGainCanvas() {
   // dB unit: label the grid in dB through the voice's taper (A/B) / dB 단위는 dB 눈금
   const unitVoice = getActiveVoice();
   const dbAxis = unitVoice?.gainUnit === 'db' ? envelopeTaper(voiceEnvelopeOpts(unitVoice).dbRange, unitVoice.dbTaper) : null;
+  const gVal = gridOn(ctx, 'value'); // ⊞ grids of this monitor / 모니터 격자
   for (const e of [0, 0.25, 0.5, 0.75, 1]) {
     const y = g.envToY(e);
     ctx.strokeStyle = e === 0 || e === 1 ? COLORS.gridStrong : COLORS.grid;
-    ctx.beginPath();
-    ctx.moveTo(g.plotX, y);
-    ctx.lineTo(g.plotX + g.plotW, y);
-    ctx.stroke();
+    if (gVal) {
+      ctx.beginPath();
+      ctx.moveTo(g.plotX, y);
+      ctx.lineTo(g.plotX + g.plotW, y);
+      ctx.stroke();
+    }
     ctx.fillStyle = COLORS.label;
     let label = e.toFixed(2);
     if (dbAxis) {
@@ -1680,7 +1924,8 @@ export function renderGainCanvas() {
     ctx.fillText(label, g.plotX - 4, y);
   }
   const sub = Number(appState.gridSub) || 0;
-  for (let k = 0; sub > 0 && k <= sub; k++) {
+  const gSub = sub > 0 && gridOn(ctx, 'sub');
+  for (let k = 0; gSub && k <= sub; k++) {
     const x = g.tToX(k / sub);
     ctx.strokeStyle = k === 0 || k === sub ? COLORS.gridStrong : COLORS.grid;
     ctx.beginPath();
@@ -1727,7 +1972,7 @@ export function renderGainCanvas() {
       ctx.fill();
     }
     for (const a of anchors) {
-      ctx.fillStyle = '#f8fafc';
+      ctx.fillStyle = '#f5f6f8';
       ctx.strokeStyle = COLORS.gain;
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -1891,6 +2136,8 @@ export function initCanvases(hooks) {
   requestRender = hooks.requestRender;
   showToastFn = hooks.showToast;
   mainView.canvas = document.getElementById('mainCanvas');
+  // Legato points on the main monitor (piano view: time × pitch) / 메인 모니터 레가토 점 (피아노 보기)
+  registerLegatoMonitor('glissando', () => { if (appState.viewMode !== 'piano' || !mainView.canvas) return null; const m = getMainMetrics(); return { canvas: mainView.canvas, timeToX: m.timeToX, midiToY: m.midiToY }; });
   mainView.ctx = mainView.canvas.getContext('2d');
   gainView.canvas = document.getElementById('gainCanvas');
   gainView.ctx = gainView.canvas.getContext('2d');

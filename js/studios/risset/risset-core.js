@@ -28,6 +28,7 @@ import { createDefaultTremolo, normalizeTremolo, isTremoloOn, tremoloHz } from '
 import { createTremoloEvaluator } from '../../modules/tremolo.js';
 import { createDefaultVoiceMod, normalizeVoiceMod, voiceModFrame } from '../../core/voice-mod.js';
 import { evaluateCurveObjectY } from '../../modules/curve-engine.js';
+import { slotEngineIds } from '../../modules/engine-traits.js';
 import { compensationForCount } from '../../modules/gain-bus.js';
 import { computeOffsets, GRID_MODES } from './harmony-grid.js';
 import { evalGlobalEnvelope, envelopeSlope, EQ_PRESETS, sanitizeEqNode, ENV_SHAPES, MAX_EQ_NODES, eqChainResponseDb } from './peq-envelope.js';
@@ -44,7 +45,7 @@ export const MIN_VOICES = 2;
 export const MAX_VOICES = 60;
 export const SHAPE_KINDS = Object.freeze(['linear', 'cosine', 'sine', 'polynomial', 'engine']);
 /** Curve engines usable as a trajectory shape (all with E(0)=0, E(1)=1). / 셰이핑용 엔진 */
-export const SHAPE_ENGINES = Object.freeze(['harmonic', 'anticipation', 'ratchet', 'bezier', 'plateau', 'expo', 'trig']);
+export const SHAPE_ENGINES = Object.freeze(slotEngineIds('risset.shape')); // the shared list of the slot (modules/engine-traits.js) / 슬롯 공용 목록
 /** Live/offline output trim: 1/√N compensation × this. / 출력 트림 */
 export const OUTPUT_TRIM = 0.65;
 /** Base MIDI range: −49 ≈ 0.5 Hz (rhythm band) … 96 (A-3). / 기준 MIDI 범위 */
@@ -58,6 +59,83 @@ export { MAX_REGIONS, MAX_SLOTS, createDefaultRegion } from './space-regions.js'
 export function voiceColor(i) {
   return `hsl(${Math.round((i * 360) / MAX_VOICES) % 360}, 85%, 64%)`;
 }
+
+// --------------------------------------------------------------------------
+// Received line (Sends) / 받은 선
+//   position : the line's pitch IS the place of voice 0 on the circle — φ(τ) = (m(τ) − base) / span.
+//              The Glissando rate is not used while the line leads (the stored rate is untouched).
+//   center   : the rotation stays the studio's own; the bell centre follows the line.
+// The line is read on the field clock (automation clock, × time speed); before its start the first
+// pitch holds, after its end the last pitch holds or the line repeats.
+// 위치: 선의 음높이가 곧 보이스 0의 원 위 위치 (글리산도 속도는 쓰지 않음, 저장값은 그대로).
+// 종 중심: 회전은 스튜디오 설정대로, 종 모양 창의 중심만 선을 따름. 선은 음장 시계로 읽음.
+// --------------------------------------------------------------------------
+export const FOLLOW_MODES = Object.freeze(['position', 'center']);
+export const FOLLOW_AFTER = Object.freeze(['hold', 'loop']);
+export const FOLLOW_MAX_PTS = 256;
+
+export function createDefaultFollow() {
+  return { on: false, mode: 'position', after: 'hold', start: 0, len: 0, pts: [] };
+}
+
+export function sanitizeFollow(raw) {
+  const d = createDefaultFollow();
+  const r = raw && typeof raw === 'object' ? raw : {};
+  let pts = (Array.isArray(r.pts) ? r.pts : []).map((q) => ({ s: Number(q?.s), midi: Number(q?.midi) })).filter((q) => Number.isFinite(q.s) && Number.isFinite(q.midi) && q.s >= 0).sort((a, b) => a.s - b.s);
+  if (pts.length > FOLLOW_MAX_PTS) { const n = pts.length; pts = Array.from({ length: FOLLOW_MAX_PTS }, (_, k) => pts[Math.round((k * (n - 1)) / (FOLLOW_MAX_PTS - 1))]); }
+  const len = pts.length >= 2 ? Math.max(0.05, pts[pts.length - 1].s) : 0;
+  return {
+    on: !!r.on && pts.length >= 2,
+    mode: FOLLOW_MODES.includes(r.mode) ? r.mode : d.mode,
+    after: FOLLOW_AFTER.includes(r.after) ? r.after : d.after,
+    start: clamp(Number(r.start) || 0, 0, 3600),
+    len,
+    pts,
+  };
+}
+
+/** The received line when it leads, else null. / 따라갈 선 (없으면 null) */
+export const followOf = (params) => (params?.follow?.on && params.follow.pts?.length >= 2 ? params.follow : null);
+
+/** Local time on the line for a field-clock time. / 음장 시각 → 선 위의 시각 */
+function followLocal(fol, tau) {
+  const x = tau - fol.start;
+  if (!(x > 0)) return 0;
+  if (x < fol.len) return x;
+  return fol.after === 'loop' ? x % fol.len : fol.len;
+}
+
+function followAtLocal(fol, x) {
+  const pts = fol.pts;
+  let lo = 0;
+  let hi = pts.length - 1;
+  if (x <= pts[0].s) return pts[0].midi;
+  if (x >= pts[hi].s) return pts[hi].midi;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pts[mid].s <= x) lo = mid; else hi = mid; }
+  const a = pts[lo];
+  const b = pts[hi];
+  return a.midi + ((b.midi - a.midi) * (x - a.s)) / Math.max(1e-9, b.s - a.s);
+}
+
+/** Pitch of the received line at field-clock time τ (MIDI). / 받은 선의 음높이 */
+export function followMidi(fol, tau) {
+  return followAtLocal(fol, followLocal(fol, tau));
+}
+
+/** Slope of the received line at τ in semitones per field second (0 where it holds). / 받은 선의 기울기 */
+export function followSlope(fol, tau) {
+  const x = tau - fol.start;
+  if (!(x > 0) || (x >= fol.len && fol.after !== 'loop')) return 0;
+  const h = Math.min(1e-3, fol.len / 4);
+  const c = clamp(followLocal(fol, tau), 0, fol.len - h); // inside the line: no jump at a loop seam / 반복 이음매에서 튀지 않게
+  return (followAtLocal(fol, c + h) - followAtLocal(fol, c)) / h;
+}
+
+/** Unwrapped master phase the line asks for at τ. / 선이 요구하는 (풀린) 마스터 위상 */
+export const followPhase = (params, fol, tau) => (followMidi(fol, tau) - params.baseMidi) / Math.max(1, params.spanSemitones);
+
+/** Whole playing time of a Risset document (s): range and default (the former fixed Timeline length 8 s). */
+export const RISSET_DURATION = Object.freeze({ min: 1, max: 600, def: 8 });
 
 /** Default Risset document (stored in appState.studioParams.risset). / 기본 리세 문서 */
 export function createDefaultRissetParams() {
@@ -129,9 +207,16 @@ export function createDefaultRissetParams() {
     engineMode: 'auto',
     tremolo: createDefaultTremolo(), // studio-level output tremolo (LFO backend); audio-only / 스튜디오 출력 트레몰로
     voiceMod: createDefaultVoiceMod(), // per-voice tremolo + vibrato with randomizer (core/voice-mod.js) / 보이스별 트레몰로·비브라토
-    // Export / bake / 내보내기
+    // Duration: the studio's whole playing time — Timeline length, own Play (stops at the end, or starts over with
+    // Loop), WAV / video export, the Manager clip length until a clip is resized there.
+    // 재생 시간: 스튜디오 전체 재생 시간 — 타임라인 길이, 자체 재생(끝에서 정지, Loop면 처음부터), WAV·동영상
+    // 내보내기, Manager 클립 길이(그곳에서 길이를 바꾸기 전까지).
+    durationSec: RISSET_DURATION.def,
+    // Export / bake / 내보내기 (exportSec: former WAV length, replaced by durationSec; kept so old files load / 이전 WAV 길이)
     exportSec: 15,
     timeRate: 1, // time speed: × real time for the field's own clock (0 … 4) / 시간 흐름 속도
+    // A line received through Sends (studios/trajectory-targets.js): what it moves / 보내기로 받은 선이 움직이는 것
+    follow: createDefaultFollow(),
     bakeSec: 8,
     // View / 보기
     view: { viewMode: 'piano', showTrails: true, showMaskBand: true, timeWindowSec: 16, offsetsExpanded: false },
@@ -141,6 +226,12 @@ export function createDefaultRissetParams() {
 }
 
 /** Clamp/repair a document read from a project or the prototype's JSON. / 문서 정규화 */
+/** Playing time of a document (any raw / partial document; default when unset). / 문서의 재생 시간 */
+export function rissetDuration(doc) {
+  const v = Number(doc?.durationSec);
+  return Number.isFinite(v) && v > 0 ? clamp(Math.round(v * 100) / 100, RISSET_DURATION.min, RISSET_DURATION.max) : RISSET_DURATION.def;
+}
+
 export function sanitizeRissetParams(raw) {
   const d = createDefaultRissetParams();
   const p = { ...d, ...deepClone(raw || {}) };
@@ -154,6 +245,8 @@ export function sanitizeRissetParams(raw) {
   p.spectralTilt = clamp(Number(p.spectralTilt) || 0, -12, 12);
   p.colorCtl = sanitizeColorCtl(p.colorCtl);
   p.timeRate = timeRateOf(p);
+  p.durationSec = rissetDuration(p);
+  p.follow = sanitizeFollow(p.follow);
   // Base pitch reaches down into the rhythm band (MIDI −49 ≈ 0.5 Hz, A-3); 0.01 st resolution.
   // 기준 음고는 리듬 대역(≈0.5 Hz)까지 내려감.
   p.baseMidi = clamp(Math.round((Number.isFinite(Number(p.baseMidi)) ? Number(p.baseMidi) : 24) * 100) / 100, BASE_MIDI_RANGE[0], BASE_MIDI_RANGE[1]);
@@ -334,7 +427,7 @@ export function regionPhiFn(params, rt, region) {
   const st = regionState(rt, region);
   const v = st.v;
   if (Math.abs(v) < 1e-12) return () => st.phase;
-  if (params.shapeKind === 'linear') return (tau) => st.phase + v * tau;
+  if (params.shapeKind === 'linear' || st.led) return (tau) => st.phase + v * tau; // led = a received line gives the speed (no shape) / 받은 선이 속도를 정함
   const F0 = shapedTime(params, st.shapeTimeSec, rt.eff);
   return (tau) => st.phase + v * (shapedTime(params, st.shapeTimeSec + tau, rt.eff) - F0);
 }
@@ -519,7 +612,7 @@ function stepRegions(params, rt, dt, scrubbing, dtIn = dt) {
   if (rt.classic) {
     // Classic field: slot i = voice i, always sounding / 기존 음장
     const st = regionState(rt, regions[0]);
-    Object.assign(st, { phase: rt.masterPhase, shapeTimeSec: rt.shapeTimeSec, v: rt.eff.rateHz, angleDeg: 0 });
+    Object.assign(st, { phase: rt.masterPhase, shapeTimeSec: rt.shapeTimeSec, v: rt.following ? rt.frameVel : rt.eff.rateHz, led: !!rt.following, angleDeg: 0 });
     if (rt.slots.length !== N) rt.slots = Array.from({ length: N }, (_, i) => ({ active: true, region: 0, voice: i, s: 0, amp: 0, gain: 0, vel: 0, idle: 0, fresh: rt.slots[i] === undefined, matched: true }));
     const sig = rt.sig;
     for (let i = 0; i < N; i++) {
@@ -573,8 +666,10 @@ function stepRegions(params, rt, dt, scrubbing, dtIn = dt) {
     if (r.linkRate && !ownTime) {
       st.phase = rt.masterPhase;
       st.shapeTimeSec = rt.shapeTimeSec;
-      st.v = rt.eff.rateHz;
+      st.v = rt.following ? rt.frameVel : rt.eff.rateHz; // a received line leads the linked regions too / 받은 선은 연결된 영역도 이끎
+      st.led = !!rt.following;
     } else {
+      st.led = false;
       st.v = ownAuto || ownTime ? er.rateHz : r.rateHz; // a region's own rate lane / clock moves its speed / 영역 속도 레인·시계
       if (!scrubbing && Math.abs(st.v) > 1e-6) {
         st.phase = wrap01(st.phase + st.v * shapeSpeed(pr, st.shapeTimeSec, er) * dtR);
@@ -595,7 +690,7 @@ function stepRegions(params, rt, dt, scrubbing, dtIn = dt) {
     // Un-rotated points move with the region speed (+ dynamics drift); rotated ones get a finite difference.
     // 회전 없는 점은 영역 속도(+동역학)로, 회전된 점은 차분으로 속도 추정.
     const rotated = Math.abs(((st.angleDeg % 360) + 360) % 360) > 1e-9;
-    const vReg = st.v * (Math.abs(st.v) > 1e-12 ? shapeSpeed(pr, st.shapeTimeSec, er) : 0);
+    const vReg = st.led ? st.v : st.v * (Math.abs(st.v) > 1e-12 ? shapeSpeed(pr, st.shapeTimeSec, er) : 0);
     if (!rt.regionEffs) rt.regionEffs = {};
     rt.regionEffs[r.id] = er;
     const eqR = eqPerRegion ? pr.eqNodes : null;
@@ -671,6 +766,16 @@ const STAGE_PHASE = defineStage('phaseCore', (st, dt) => {
   rt.eff = computeEffective(params, rt.autoTimeSec, params.colorCtl.enabled ? rt.color.out : null);
   const v = rt.eff.rateHz;
   rt.frameVel = 0;
+  rt.following = false;
+  const fol = followOf(params);
+  if (fol && fol.mode === 'center') rt.eff.envCenter = clamp(followPhase(params, fol, rt.autoTimeSec), 0.05, 0.95);
+  if (fol && fol.mode === 'position') {
+    // the line leads: place from its pitch, speed from its slope (cycles per field second) / 선이 이끎: 위치 = 음높이, 속도 = 기울기
+    rt.following = true;
+    rt.masterPhase = wrap01(followPhase(params, fol, rt.autoTimeSec));
+    if (!scrubbing) { rt.frameVel = followSlope(fol, rt.autoTimeSec) / Math.max(1, params.spanSemitones); rt.shapeTimeSec += dt; }
+    return;
+  }
   if (!scrubbing && Math.abs(v) > 1e-6) {
     rt.frameVel = v * shapeSpeed(params, rt.shapeTimeSec, rt.eff);
     rt.masterPhase = wrap01(rt.masterPhase + rt.frameVel * dt);
@@ -737,14 +842,18 @@ function cbWidths(params, st, out) {
 const STAGE_DYNAMICS = defineStage('dynamics', (st, dt) => {
   const { params, rt } = st.ctx;
   const d = params.dyn;
-  if (!isDynamicsOn(d)) { rt.dyn.N = 0; return; }
+  if (!isDynamicsOn(d)) {
+    rt.dyn.N = 0;
+    if (rt.dynBake) rt.dynClock += dt; // automated off → on: the pre-integrated clock keeps time / 오토메이션으로 꺼진 동안도 사전 적분 시계 진행
+    return;
+  }
   const ds = rt.dyn;
   const N = st.N;
   const grid = phaseOffsets(params);
   const key = `${N}|${Array.from(grid).map((g) => g.toFixed(6)).join(',')}`;
   if (rt.dynKey !== key || ds.N !== N) { resetDynState(ds, grid, N); rt.dynKey = key; ds.staticKey = ''; }
   const env = { mass: st.mass, buoy: st.buoy, grid: ds.grid, cbw: cbWidths(params, st, rt.cbwScratch || (rt.cbwScratch = new Float64Array(MAX_VOICES))) };
-  if (rt.dynBake) {
+  if (rt.dynBake && rt.dynBake.N === N) {
     const b = rt.dynBake;
     const pos = Math.min(b.steps, rt.dynClock * DYN_RATE);
     const k0 = Math.floor(pos);
@@ -785,7 +894,7 @@ export const getDynBakeCount = () => dynBakeCount;
 
 /** Physics signature: every field that changes the trajectories (no view / export settings). */
 export function dynSignature(params) {
-  const { view, exportSec, bakeSec, activeRegion, activeAutoKey, engineMode, eqNodes, masterGain, pitchText, tremolo, voiceMod, ...rest } = params;
+  const { view, exportSec, bakeSec, durationSec, activeRegion, activeAutoKey, engineMode, eqNodes, masterGain, pitchText, tremolo, voiceMod, ...rest } = params;
   return JSON.stringify(rest);
 }
 
@@ -794,8 +903,8 @@ export function dynSignature(params) {
  * reuse a cached bake with the same signature that is long enough.
  * 격자에서 결정적으로 사전 적분 (같은 시그니처면 캐시 재사용).
  */
-export function bakeDynamics(params, seconds) {
-  const sig = dynSignature(params);
+export function bakeDynamics(params, seconds, auto = null) {
+  const sig = dynSignature(params) + (auto ? `|auto:${auto.sig}` : '');
   const hit = DYN_CACHE.get(sig);
   const steps = Math.ceil(seconds * DYN_RATE) + 2;
   if (hit && hit.steps >= steps) return hit;
@@ -805,8 +914,12 @@ export function bakeDynamics(params, seconds) {
   const N = params.voiceCount;
   const data = new Float32Array((steps + 1) * N);
   const dt = 1 / DYN_RATE;
+  // Timeline automation (core/automation.js lanesWriter): the trajectories follow the lanes, read on the
+  // runtime clock (= the Timeline time of the render) / 타임라인 오토메이션: 런타임 시계로 레인을 읽으며 적분
+  const work = auto ? deepClone(params) : params;
   for (let k = 0; k <= steps; k++) {
-    stepRuntime(params, rt, k === 0 ? 0 : dt, { running: true, rng });
+    if (auto) auto.apply(work, k * dt);
+    stepRuntime(work, rt, k === 0 ? 0 : dt, { running: true, rng });
     for (let i = 0; i < N; i++) data[k * N + i] = rt.dyn.x[i];
   }
   const out = { data, N, steps };
@@ -820,9 +933,9 @@ export function bakeDynamics(params, seconds) {
  * (only when dynamics are on; otherwise null → callers keep their usual runtime).
  * 재현 가능한 렌더용 런타임 (동역학이 켜진 경우).
  */
-export function createBakedRuntime(params, seconds) {
-  if (!isDynamicsOn(params.dyn)) return null;
-  const bake = bakeDynamics(params, seconds);
+export function createBakedRuntime(params, seconds, auto = null) {
+  if (!isDynamicsOn(params.dyn) && !auto?.touches('dyn')) return null;
+  const bake = bakeDynamics(params, seconds, auto);
   const rt = createRissetRuntime(params, seededUniform(params.dyn.seed * 104729 + 3));
   rt.dynBake = bake;
   rt.dynClock = 0;
@@ -914,7 +1027,10 @@ export function buildControlFrame(params, rt, { scale = outputScale(params, rt.e
   const slots = into && into.length >= n * 4 ? into : new Float32Array(Math.max(4, n * 4));
   // Tempo Manager × time speed: runtime s → real s. Region slots already carry their speed (per region).
   // 템포 × 시간 속도 (영역 슬롯은 영역별 속도가 이미 반영됨)
-  const ts = (Number(rt.timeScale) > 0 ? Number(rt.timeScale) : 1) * (rt.classic ? timeRateOf(params) : 1);
+  // holdRatio: Discretize time axis — the field clock is stepped by held time, so ω follows it (0 while held)
+  // 이산화 시간 축: 음장 시계가 붙잡은 시간만큼만 진행하므로 ω도 그 비율 (붙잡힌 동안 0)
+  const hr = Number.isFinite(rt.holdRatio) ? rt.holdRatio : 1;
+  const ts = (Number(rt.timeScale) > 0 ? Number(rt.timeScale) : 1) * (rt.classic ? timeRateOf(params) : 1) * hr;
   for (let j = 0; j < n; j++) {
     const sl = rt.slots[j];
     slots[j * 4] = sl.s;

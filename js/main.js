@@ -8,6 +8,8 @@
  * Dependency direction: main → ui → audio → studios → modules → core.
  */
 
+import { mergeStudioDoc } from './studios/project-merge.js';
+import { isSelfCheckPage, runSelfCheckPage } from './ui/selfcheck-page.js';
 import './studios/glissando-studio.js'; // registers the Glissando Studio plugin / 플러그인 등록
 import './studios/risset-studio.js'; // registers the Risset Studio plugin / 리세 스튜디오 등록
 import './studios/field-studio.js'; // registers the Field Studio plugin / 필드 스튜디오 등록
@@ -17,6 +19,7 @@ import './studios/space-studio.js'; // registers the Space Studio plugin / 스�
 import './studios/tempo-studio.js'; // registers the Tempo Studio plugin (tempo canons) / 템포 스튜디오 등록
 import './studios/chaos-studio.js'; // registers the Chaos Studio plugin / 카오스 스튜디오 등록
 import './studios/fractal-studio.js'; // registers the Fractal Studio plugin / 프랙탈 스튜디오 등록
+import './studios/now-sounding-providers.js'; // "Now sounding" rows of Cloud / Tempo / Field / Risset / Space / 지금 지나가는 함수 공급자
 import './studios/wave-studio.js'; // registers the Wave Studio plugin (PDE on the pitch axis) / 웨이브 스튜디오 등록
 import './studios/grid-studio.js'; // registers the Grid Studio plugin (painted raster + image effects) / 그리드 스튜디오 등록
 import './ui/workspaces.js'; // studio workspaces (UI + audio tier) / 스튜디오 작업 공간
@@ -34,7 +37,7 @@ import {
   redo,
   canUndo,
   canRedo,
-  duplicateVoice,
+  duplicateVoices,
   endHistoryGesture,
   loadProjectData,
   parseProjectData,
@@ -56,15 +59,28 @@ import {
 import { initCanvases, renderMainCanvas, renderGainCanvas, fitAllViewport, zoomPitch, zoomTime, zoomBoth, nudgeSelection, clearCanvasSelection, deleteSelectedRegion } from './ui/canvases.js';
 import { initPanels, renderPanels, setToggle, setSegment } from './ui/panels.js';
 import { renderTremoloPanel } from './ui/tremolo-panel.js';
-import { initStudioHost, syncStudioLayout, isWorkspaceActive, renderWorkspace, activeTransport, stopAllAudio, fitWorkspace } from './ui/studio-host.js';
+import { initStudioHost, syncStudioLayout, isWorkspaceActive, renderWorkspace, renderWorkspaceLive, activeTransport, stopAllAudio, fitWorkspace } from './ui/studio-host.js';
+import { LIVE_VIEW } from './ui/live-view.js';
 import { takeScreenshot } from './ui/screenshot.js';
-import { initRackLayout, syncRackLayout, resetRackLayout } from './ui/rack-layout.js';
+import { initRackLayout, syncRackLayout, resetRackLayout, setMonitorPlayHandler, paintMonitorPlay } from './ui/rack-layout.js';
+import { setGridRedraw } from './ui/monitor-grid.js';
+import { setPlayPoint, getPlayPoint } from './modules/discretize.js';
 import { initStudioMonitors, renderStudioMonitors } from './ui/studio-monitors.js';
 import { initShortcutHelp, toggleShortcutHelp, renderShortcutButton } from './ui/shortcut-help.js';
 import { initTrajectoryUi } from './ui/trajectory-ui.js';
 import { initSendRouter } from './ui/send-router.js';
 import { initStudioTempoUi } from './ui/studio-tempo-ui.js';
+import { initCueEdit } from './ui/cue-edit.js';
 import { initMidiWindow } from './ui/midi-window.js';
+import { initShell, initErrorSurface } from './ui/shell.js';
+import { renderDiscretizeRack } from './ui/discretize-rack.js';
+import { renderStageRacks } from './ui/stage-racks.js';
+import { renderResultMonitors, initResultMonitors } from './ui/result-monitors.js';
+import { renderStudioStack, initStudioStack } from './ui/studio-stack.js';
+import { initLineImport } from './ui/line-import.js';
+import { initCommandPalette } from './ui/command-palette.js';
+import { initStartScreen } from './ui/start-screen.js';
+import { initSettingsWindow } from './ui/settings-window.js';
 import { initScreenshotModeChip } from './ui/screenshot-mode-chip.js';
 import { initNumberScrub } from './ui/number-scrub.js';
 import { initOptionInspector } from './ui/option-inspector.js';
@@ -75,11 +91,35 @@ import { initSliderReset } from './ui/slider-reset.js';
 import { initManagerPanel, renderManagerPanel, toggleManagerPanel, isManagerOpen, toggleManagerCycle } from './ui/manager-panel.js';
 import { stopAllManager } from './audio/manager-mixer.js';
 import { ensureManager, distinctTrackColor } from './core/manager-state.js';
+import './core/studio-stack.js'; // Studio Stacks: actions + self-checks / 스튜디오 스택
+import './studios/stack-ports.js'; // what studios send over stack links + the resolver / 스택 연결 송신부·리졸버
 import { initAutosave, markFileSaved, hasUnsavedFileChanges } from './core/autosave.js';
+import { adoptLegacyFlows } from './ui/signal-flow.js';
 import { initFileNameChip, setProjectFileName } from './ui/file-name-chip.js';
 import { openStudioVideoDialog } from './ui/studio-video.js';
 import { openTrackExportDialog } from './ui/track-export.js';
-import { saveProjectToFile, initReloadGuard, askSaveBeforeLoad, askLoadStudios } from './ui/project-file.js';
+import { createLegatoRack } from './ui/legato-rack.js';
+import { glissLegato } from './core/legato.js';
+
+// Glissando's Legato Join: the shared block (ui/legato-rack.js) inside the multi-voice module, saved in the
+// Glissando document (studioParams.glissando.legato; a document without it reads the old app-wide settings)
+// 글리산도 레가토 연결: 다중 보이스 모듈 안의 공용 블록, 글리산도 문서에 저장
+let glissLegatoRack = null;
+function syncGlissLegato() {
+  const host = document.getElementById('glissLegatoHost');
+  if (!host) return;
+  if (!glissLegatoRack) {
+    glissLegatoRack = createLegatoRack({
+      studio: 'glissando',
+      embedded: true,
+      get: () => ({ legato: glissLegato() }),
+      edit: (fn, { coalesceKey } = {}) => { const d = { legato: glissLegato() }; fn(d); StudioRegistry.setParams('glissando', { legato: d.legato }, { coalesceKey }); },
+    });
+    host.append(glissLegatoRack.root);
+  }
+  glissLegatoRack.sync();
+}
+import { saveProjectToFile, saveStudiosToFiles, initReloadGuard, askSaveBeforeLoad, askLoadStudios, overwriteProjectFile, reportSave, initSaveShortcut, pickProjectFile, setProjectFileHandle, initProjectFileHandle } from './ui/project-file.js';
 
 /** Transport of the active studio (Glissando, Field, …). / 활성 스튜디오 트랜스포트 */
 const tp = () => activeTransport();
@@ -150,6 +190,9 @@ function flush() {
   const scopes = new Set(dirty);
   dirty.clear();
   try {
+    // A live view gesture alone (orbit / pan / wheel, ui/live-view.js): draw the monitors, nothing else
+    // 라이브 보기 제스처만: 모니터만 그림
+    if (scopes.size === 1 && scopes.has(LIVE_VIEW) && isWorkspaceActive() && renderWorkspaceLive()) return;
     if (scopes.has('all') || scopes.has('lang')) applyLanguage();
     syncStudioLayout();
     syncRackLayout(); // movable racks: re-apply saved places / 이동 랙 위치 재적용
@@ -167,7 +210,12 @@ function flush() {
       }
       if (!(scopes.size === 1 && scopes.has('transport'))) renderTremoloPanel();
     }
+    renderDiscretizeRack(); // the shared Discretize toolbox of the studio on screen / 화면 스튜디오의 공용 이산화 툴박스
+    renderStageRacks(); // extra Discretize / Vibrato boxes of the Signal flow / 시그널 플로우의 추가 단계 상자
     renderStudioMonitors(scopes); // voice list + timeline + Send & export in every studio / 모든 스튜디오의 보이스 목록·타임라인·후처리
+    renderResultMonitors(); // the Result monitors the user added (Signal flow) / 사용자가 추가한 Result 모니터
+    renderStudioStack(); // Studio Stack: rail entries, stack bar / toolbox / monitor / 스튜디오 스택
+    paintMonitorPlay(); // ▶ / ■ on every monitor follows the transport / 모니터 ▶ 상태
   } catch (err) {
     console.error('[Flexatone] render error:', err);
   }
@@ -208,12 +256,15 @@ function renderHeader() {
   setSegment(piano ? $('btnViewPiano') : $('btnViewNorm'), piano ? $('btnViewNorm') : $('btnViewPiano'), 'sky');
   setToggle($('btnLocateMode'), appState.locateMode);
   setToggle($('btnSelectMode'), appState.selectMode);
-  setToggle($('btnLegatoJoin'), appState.legatoJoin !== false);
+  syncGlissLegato();
   const sj = $('selectSampleJoin');
   if (sj && document.activeElement !== sj) sj.value = appState.sampleJoin || 'restart';
-  const glide = $('inputJoinGlide');
-  if (glide && document.activeElement !== glide) glide.value = String(appState.joinGlideMs ?? 12);
   setToggle($('btnLocateSnap'), appState.locateSnap);
+  const snapMode = $('selectSnapMode');
+  if (snapMode) {
+    if (document.activeElement !== snapMode) snapMode.value = appState.locateSnapMode === 'curve' ? 'curve' : 'grid';
+    snapMode.disabled = !appState.locateSnap;
+  }
   setToggle($('btnScrubAudio'), appState.scrubAudio);
   setToggle($('btnShowDeriv'), appState.showDeriv);
   const grid = $('selectGridSub');
@@ -227,8 +278,30 @@ function renderHeader() {
 async function onPlay() {
   try {
     const wasPlaying = tp().isPlaying();
+    if (!wasPlaying) setPlayPoint(null); // the header plays the final output / 헤더 재생 = 최종 출력
     const ok = await tp().togglePause();
     if (!wasPlaying && ok === false) showToast(t('toast.noAudio'), 'error');
+  } catch (err) {
+    console.error(err);
+    showToast(String(err.message || err), 'error');
+  }
+  requestRender(['transport']);
+}
+
+/**
+ * ▶ of a monitor (ui/rack-layout.js): play the studio up to that monitor's point of the Signal flow (modules/discretize.js
+ * setPlayPoint, live playback only). The same monitor again = stop. / 모니터 ▶: 그 모니터 지점까지 재생. 다시 누르면 정지
+ */
+async function onMonitorPlay(at) {
+  const studio = StudioRegistry.resolveStudioId();
+  const cur = getPlayPoint();
+  const same = tp().isPlaying() && cur?.studio === studio && cur.at === at;
+  if (tp().isPlaying()) stopAllAudio();
+  if (same) { setPlayPoint(null); requestRender(['transport']); return; }
+  setPlayPoint(studio, at);
+  try {
+    const ok = await tp().togglePause();
+    if (ok === false) showToast(t('toast.noAudio'), 'error');
   } catch (err) {
     console.error(err);
     showToast(String(err.message || err), 'error');
@@ -248,7 +321,35 @@ async function onExportWav() {
 }
 
 /** Reload into the default document (autosave skips the restore on `?new`). / 새 프로젝트 */
-function onNewProject() {
+/** Every studio id the app has (rail order). / 앱의 모든 스튜디오 id */
+const ALL_STUDIO_IDS = () => StudioRegistry.list().map((s) => s.id);
+
+/**
+ * New: choose the studios that go back to their defaults. Every studio ticked = a new project (as before);
+ * some = only those are reset, the rest of the work stays, and "Previous" brings the reset ones back.
+ * 새로: 기본값으로 되돌릴 스튜디오 선택. 전부 체크 = 새 프로젝트, 일부 = 그 스튜디오만 초기화 ('이전 작업'으로 복구 가능)
+ */
+async function onNewProject() {
+  const all = ALL_STUDIO_IDS();
+  const now = serializeProject({ samples: false });
+  const picked = await askLoadStudios(all, {
+    titleKey: 'reset.title', bodyKey: 'reset.body', okKey: 'reset.ok',
+    summary: (id) => { const n = (now.manager?.instances || []).filter((i) => i?.studio === id).length; return n ? t('reset.info', n) : ''; },
+  });
+  if (!picked || !picked.length) return;
+  if (picked.length < all.length) {
+    stopAllAudio();
+    stopAllManager();
+    const res = loadProjectData(filterProjectStudios(now, all.filter((id) => !picked.includes(id))));
+    if (!res.ok) { showToast(t('toast.loadError'), 'error'); return; }
+    setPreviousWork(now);
+    ensureManager();
+    StudioRegistry.activate(StudioRegistry.resolveStudioId());
+    fitAllViewport();
+    const name = (id) => { const s = t(`studio.${id}`); return s === `studio.${id}` ? id : s; };
+    showToast(t('toast.resetStudios', picked.map(name).join(', ')));
+    return;
+  }
   if (hasUnsavedFileChanges() && !globalThis.confirm(t('confirm.newProject'))) return;
   stopAllAudio();
   stopAllManager();
@@ -258,15 +359,46 @@ function onNewProject() {
 }
 
 async function onSaveProject() {
-  const res = await saveProjectToFile();
+  reportSave(await saveProjectToFile(), showToast);
+}
+
+// Overwrite the loaded / last saved project file / 불러온(마지막 저장) 프로젝트 파일에 덮어쓰기
+async function onOverwriteProject() {
+  reportSave(await overwriteProjectFile(), showToast);
+}
+
+// Load: the browser's open window where it can (so Overwrite can write back), else the file input
+// 불러오기: 가능하면 파일 열기 창(덮어쓰기용 핸들), 아니면 파일 입력
+async function onPickProjectFile() {
+  const got = await pickProjectFile($('fileLoadProject'));
+  if (got) await loadProjectFile(got.file, got.handle);
+}
+
+// Save chosen studios on their own (one file each, or together) / 선택한 스튜디오만 따로 저장
+async function onSaveStudios() {
+  const now = serializeProject({ samples: false });
+  const studios = listProjectStudios(now);
+  const pick = await askLoadStudios(studios, {
+    titleKey: 'saveStudios.title', bodyKey: 'saveStudios.body', okKey: 'saveStudios.ok', split: true,
+    summary: (id) => {
+      const a = summarizeProjectStudio(now, id);
+      return a.count ? (a.kind === 'voices' ? t('prevWork.voices', a.count) : t('prevWork.instances', a.count)) : '';
+    },
+  });
+  if (!pick || !pick.studios.length) return;
+  const { res, files } = await saveStudiosToFiles(pick.studios, { separate: pick.separate });
   if (res === 'error') showToast(t('toast.saveError'), 'error');
-  else if (res !== 'cancelled') showToast(t('toast.saved'));
+  else if (res !== 'cancelled') showToast(t('toast.savedStudios', files.length, files.join(', ')));
 }
 
 async function onLoadFile(evt) {
   const file = evt.target.files?.[0];
   evt.target.value = '';
   if (!file) return;
+  await loadProjectFile(file, null);
+}
+
+async function loadProjectFile(file, handle) {
   stopAllAudio();
   stopAllManager();
   try {
@@ -281,11 +413,19 @@ async function onLoadFile(evt) {
     const adding = pick.mode !== 'replace';
     const before = serializeProject({ samples: false }); // to come back to / 되돌아가기용
     let added = 0;
+    const parts = []; // what Add did to each studio's document / 추가가 스튜디오 문서마다 한 일
     if (adding) {
       const n0 = before.manager?.instances?.length || 0;
-      data = appendProjectStudios(before, data, keep, { recolor: distinctTrackColor });
+      data = appendProjectStudios(before, data, keep, { recolor: distinctTrackColor, mergeDoc: mergeStudioDoc, report: parts });
       added = (data.manager?.instances?.length || 0) - n0;
-    } else if (keep.length < studios.length) data = filterProjectStudios(data, keep);
+    } else if (pick.resetOthers) {
+      // Replace, the others at their defaults / 교체, 나머지는 기본값
+      if (keep.length < studios.length) data = filterProjectStudios(data, keep);
+    } else {
+      // Replace, the studios that are not ticked stay as they are now (default) / 교체, 체크하지 않은 스튜디오는 지금 그대로 (기본)
+      const others = ALL_STUDIO_IDS().filter((id) => !keep.includes(id));
+      data = mergeProjectStudios(filterProjectStudios(data, keep), before, others);
+    }
     const res = loadProjectData(data);
     if (!res.ok) {
       showToast(t('toast.loadError'), 'error');
@@ -297,9 +437,12 @@ async function onLoadFile(evt) {
     fitAllViewport();
     if (adding) {
       // still the current project (with changes not in its file) / 여전히 현재 프로젝트 (파일에 없는 변경)
-      showToast(t('toast.added', added));
+      const name = (id) => { const s = t(`studio.${id}`); return s === `studio.${id}` ? id : s.replace(/ Studio$| 스튜디오$/, ''); };
+      const text = parts.map((p) => t(`loadPart.${p.how}`, name(p.studio), p.added) + (p.dropped ? t('loadPart.dropped', p.dropped) : '')).join(', ');
+      showToast(text ? t('toast.addedParts', text, added) : t('toast.added', added));
       return;
     }
+    setProjectFileHandle(handle); // what Overwrite writes to (null: none) / 덮어쓰기 대상
     setProjectFileName(file.name);
     markFileSaved();
     showToast(t('toast.loaded'));
@@ -359,7 +502,12 @@ function onStudioTab(id) {
 function bindHeader() {
   const on = (id, ev, fn) => $(id)?.addEventListener(ev, fn);
   on('btnPlay', 'click', onPlay);
-  on('btnStop', 'click', () => { stopAllAudio(); requestRender(['transport']); });
+  on('btnStop', 'click', () => { stopAllAudio(); setPlayPoint(null); requestRender(['transport']); });
+  setGridRedraw(() => requestRender(['all'])); // ⊞ monitor grids changed / 모니터 격자 변경
+  setMonitorPlayHandler({
+    play: onMonitorPlay,
+    isOn: (at) => { const p = getPlayPoint(); return !!p && tp().isPlaying() && p.studio === StudioRegistry.resolveStudioId() && p.at === at; },
+  });
   on('btnLoop', 'click', () => toggleLooping());
   on('btnCueReset', 'click', () => resetCue());
   on('btnUndo', 'click', () => undo());
@@ -371,8 +519,10 @@ function bindHeader() {
   });
   on('btnNewProject', 'click', onNewProject);
   on('btnSaveProject', 'click', onSaveProject);
+  on('btnOverwriteProject', 'click', onOverwriteProject);
+  on('btnSaveStudios', 'click', onSaveStudios);
   // Offer to save the current work before a project (or preset) replaces it / 불러오기 전에 현재 작업 저장 여부 확인
-  on('btnLoadProject', 'click', () => askSaveBeforeLoad({ showToast, pickFile: () => $('fileLoadProject').click() }));
+  on('btnLoadProject', 'click', () => askSaveBeforeLoad({ showToast, pickFile: onPickProjectFile }));
   on('fileLoadProject', 'change', onLoadFile);
   on('btnPrevWork', 'click', onPrevWork);
   // Export ▾ → WAV / MP4 below the button / 내보내기 ▾ → 아래의 WAV / MP4
@@ -405,10 +555,9 @@ function bindHeader() {
     if (!appState.selectMode && appState.locateMode) setPref('locateMode', false, ['canvas', 'view']);
     setPref('selectMode', !appState.selectMode, ['canvas', 'view', 'panels']);
   });
-  on('btnLegatoJoin', 'click', () => setPref('legatoJoin', appState.legatoJoin === false, ['view']));
   on('selectSampleJoin', 'change', (e) => setPref('sampleJoin', e.target.value, ['view']));
-  on('inputJoinGlide', 'change', (e) => setPref('joinGlideMs', Math.max(0, Math.min(200, Math.round(Number(e.target.value) || 0))), ['view']));
   on('btnLocateSnap', 'click', () => setPref('locateSnap', !appState.locateSnap, ['view']));
+  on('selectSnapMode', 'change', (e) => setPref('locateSnapMode', e.target.value === 'curve' ? 'curve' : 'grid', ['view']));
   on('btnScrubAudio', 'click', () => setPref('scrubAudio', !appState.scrubAudio, ['view']));
   on('btnShowDeriv', 'click', () => setPref('showDeriv', !appState.showDeriv, ['canvas', 'view']));
   on('btnPitchZoomOut', 'click', () => zoomPitch(1.25));
@@ -448,7 +597,7 @@ async function onSpace() {
  * Global shortcuts / 전역 단축키
  *   Space        play ⇄ stop (return to cue); Manager open → Manager cycle   재생 ⇄ 정지 (매니저가 열려 있으면 매니저)
  *   Enter        pause & pin the cue / resume       일시정지·플레이헤드 고정 / 재개
- *   Shift+R      duplicate active voice after its end  끝점 뒤에 복제
+ *   Shift+R      duplicate selected voices after their end  선택 보이스들을 끝점 뒤에 복제
  *   Arrows       nudge selected point/handle, Locate F₀/F₁ end, or whole voice
  *   Shift+Arrows coarse nudge                       크게 이동
  *   Esc          stop + clear point selection       정지·선택 해제
@@ -494,7 +643,7 @@ function bindKeyboard() {
       case 'r':
         if (e.shiftKey && !ws) {
           e.preventDefault();
-          duplicateVoice(appState.activeVoiceId, { afterEnd: true });
+          duplicateVoices(appState.selectedVoiceIds, { afterEnd: true });
         }
         break;
       case 'Delete':
@@ -552,21 +701,34 @@ function boot() {
   initManagerPanel({ requestRender, showToast, fitAll: fitAllViewport });
   initCanvases({ requestRender, showToast });
   initStudioMonitors({ showToast, renderNow });
+  initResultMonitors();
   initRackLayout();
   initShortcutHelp();
   initTrajectoryUi({ showToast, requestRender });
   initSendRouter({ showToast }); // ⇄ Sends: send / receive order tool / 보내기 순서 도구
   initStudioTempoUi(); // ⏱ studio tempo on the header transport / 스튜디오 템포
+  initCueEdit(); // two-finger click on the cue chip = type a start position / 큐 칩 두 손가락 클릭 = 시작 위치 입력
   initMidiWindow({ showToast }); // 🎹 MIDI: .mid export / import, input + Learn / MIDI 창
   initScreenshotModeChip(); // Full / Axes + lines / SVG in every studio / 스크린샷 모드
+  initLineImport({ showToast });
+  initCommandPalette();
+  initShell({ showToast });
+  initStudioStack({ showToast }); // after the shell: the rail exists / 셸 다음 (레일이 있어야 함)
+  initErrorSurface({ showToast });
+  initSettingsWindow({ showToast, requestRender }); // Settings window under the ⋯ button / ⋯ 버튼 아래 설정 창
+  initStartScreen({ showToast }); // top bar menus, output fold, level switch (after the modules that add header buttons) / 상단 바 메뉴·출력 접기·표시 단계
   initPanels({ showToast, fitAll: fitAllViewport, requestRender });
   bindHeader();
   bindKeyboard();
   initReloadGuard({ showToast });
+  initSaveShortcut({ showToast }); // Cmd/Ctrl+S = Overwrite, Shift = Save As / 덮어쓰기 단축키
   subscribe((event) => requestRender([...event.scope]));
   StudioRegistry.activate(StudioRegistry.resolveStudioId());
   fitAllViewport();
   requestRender(['all']);
+  // `?selfcheck`: unattended run on a new project — the autosave is neither read nor written (ui/selfcheck-page.js)
+  // `?selfcheck`: 새 프로젝트에서 무인 자가진단 — 자동 저장본을 읽지도 쓰지도 않음
+  if (isSelfCheckPage()) { runSelfCheckPage(); return; }
   restoreSession();
 }
 
@@ -574,6 +736,8 @@ function boot() {
 async function restoreSession() {
   const res = await initAutosave();
   initFileNameChip(); // loaded file name at the right of the header / 헤더 오른쪽의 파일 이름
+  initProjectFileHandle(); // Overwrite target after a reload / 새로고침 후 덮어쓰기 대상
+  adoptLegacyFlows(); // Signal flow patches stored in this browser before 0.105.0 move into the project / 옛 패치를 프로젝트로
   if (!res.restored) { setProjectFileName(''); return; }
   ensureManager();
   StudioRegistry.activate(StudioRegistry.resolveStudioId());

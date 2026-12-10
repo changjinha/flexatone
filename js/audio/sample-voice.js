@@ -181,6 +181,7 @@ class SampleTone {
     this.silent = !region;
     this.started = false;
     this.rendered = false;
+    this.grainSlot = null; // { done, buffer } shared by the windows of one render plan / 렌더 계획의 창들이 공유
     if (this.pitchOnly) {
       // Recorded; turned into grains at stop() / 기록 후 stop()에서 그레인으로 렌더
       this.frequency = recordedParam(midiToFreq(spec.root));
@@ -217,7 +218,14 @@ class SampleTone {
     if (!this.started) return;
     if (this.pitchOnly && !this.rendered) {
       this.rendered = true;
-      this.renderGrains(this.startT, t);
+      // grainSlot (windowed offline render): the same read rendered for another window of the same plan —
+      // an AudioBuffer is not tied to a context / 같은 계획의 다른 창에서 이미 렌더한 그레인 버퍼 재사용
+      const slot = this.grainSlot;
+      if (slot && slot.done) { if (slot.buffer) this.node.buffer = slot.buffer; }
+      else {
+        this.renderGrains(this.startT, t);
+        if (slot) { slot.done = true; slot.buffer = this.node.buffer; }
+      }
       this.node.start(this.startT);
     }
     this.node.stop(t);

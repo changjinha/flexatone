@@ -6,6 +6,9 @@
  * MediaRecorder (MP4 where the browser can, else WebM). Layers — grid, axes, curves / graphics,
  * ranges & shapes, cycle markers, playhead, legend, spectrum — can each be left out.
  * Recording runs in real time (one cycle takes one cycle length).
+ * Background: dark / black / white or any colour. Time window: the Master View's as set while working — zoomed in,
+ * the video shows the same span and follows the playhead as set in Settings; the playhead's dots follow
+ * Settings → Playback too. Only the playhead is drawn (no cue).
  * 계층 4 (ui): 매니저 마스터 뷰 "동영상 내보내기". 실시간 마스터 뷰와 같은 장면을 지정 크기로 그리고,
  * 사이클 WAV와 같은 믹스를 함께 MediaRecorder로 녹화 (가능하면 MP4, 아니면 WebM). 격자·축·그래픽·구간·
  * 사이클 표시·플레이헤드·범례·스펙트럼을 각각 끄고 켤 수 있음. 실시간 녹화 (사이클 길이만큼 걸림).
@@ -13,25 +16,21 @@
 
 import { t } from '../core/i18n.js';
 import { clamp } from '../core/math-utils.js';
-import { listInstances, getInstanceDoc, isInstanceAudible, channelRates } from '../core/manager-state.js';
+import { listInstances, getInstanceDoc, isInstanceAudible, trackRates } from '../core/manager-state.js';
 import { tapeSemitones } from '../core/tempo.js';
 import { runtimeStepScale } from '../modules/tempo-manager.js';
 import { createRissetRuntime, stepRuntime, phaseToMidi, voiceAmplitude } from '../studios/risset/risset-core.js';
 import { resolveRissetDoc } from '../studios/risset/risset-audio.js';
 import * as mixer from '../audio/manager-mixer.js';
 import { ensureAudioCtx, triggerDownload } from '../audio/audio-engine.js';
-import { drawScene, viewMapDims, masterGeometry, masterCurvedView } from './manager-panel.js';
+import { drawScene, viewMapDims, masterGeometry, masterCurvedView, masterWindow, customSceneTheme } from './manager-panel.js';
+import { followTimeWindow } from './view-nav.js';
+import { isLightColor, shadeColor } from './monitor-bg.js';
 import { showVideoProgress, hideVideoProgress } from './studio-video.js';
-import { renderVideoOffline, offlineVideoAvailable, pickSaveTarget, saveBlob } from './video-encode.js';
+import { renderVideoOffline, offlineVideoAvailable, pickSaveTarget, saveBlob, soundForVideo, videoSoundKey, confirmVideoStop, videoSizeOf, videoSizeOptions } from './video-encode.js';
 import { getProjectFileName } from './file-name-chip.js';
+import { restoreOpts, persistOpts } from './persist-opts.js';
 
-const SIZES = [
-  { id: '720p', w: 1280, h: 720 },
-  { id: '1080p', w: 1920, h: 1080 },
-  { id: 'square', w: 1080, h: 1080 },
-  { id: 'vertical', w: 1080, h: 1920 },
-  { id: '4k', w: 3840, h: 2160 },
-];
 
 const FORMATS = [
   { id: 'mp4', ext: 'mp4', label: 'MP4 (H.264 / AAC)', mimes: ['video/mp4;codecs=avc1.640033,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4'] },
@@ -50,10 +49,11 @@ const LAYERS = [
   ['spectrum', 'mgrVid.spectrum'],
 ];
 
-// Settings persist for the session / 세션 동안 유지되는 설정
+// Settings persist across reloads (localStorage — ui/persist-opts.js) / 새로고침 후에도 유지되는 설정
 const opts = {
   layers: { grid: true, axes: true, graphics: true, regions: true, markers: true, playhead: true, legend: false, spectrum: false },
   theme: 'dark',
+  bgColor: '#1e293b', // the 'custom' theme's colour / 직접 고른 배경색
   size: '1080p',
   fps: 30,
   format: null,
@@ -63,6 +63,8 @@ const opts = {
   lineScale: 1,
   view: null, // 'cartesian' | 'curved'; null = follow the Master View when the dialog opens / 보기 (처음엔 마스터 뷰를 따름)
 };
+restoreOpts('managerVideo', opts);
+const saveOpts = persistOpts('managerVideo', () => opts);
 
 let dlg = null;
 let job = null; // running recording / 진행 중 녹화
@@ -96,7 +98,7 @@ export function openMasterVideoDialog({ hooks } = {}) {
   const C = mixer.cycleLength();
   dlg.innerHTML = `
     <div class="mgr-vid" role="dialog" aria-label="${esc(t('mgrVid.title'))}">
-      <div class="mgr-vid-head"><b>🎬 ${esc(t('mgrVid.title'))}</b><span class="mgr-muted">${esc(t('mgrVid.sub'))}</span><span style="flex:1"></span><button class="mgr-btn" data-v="close">✕</button></div>
+      <div class="mgr-vid-head"><b>${esc(t('mgrVid.title'))}</b><span class="mgr-muted">${esc(t('mgrVid.sub'))}</span><span style="flex:1"></span><button class="mgr-btn" data-v="close">✕</button></div>
       <div class="mgr-vid-body">
         <div class="mgr-vid-preview"><canvas id="mgrVidCanvas"></canvas></div>
         <div class="mgr-vid-opts">
@@ -105,12 +107,12 @@ export function openMasterVideoDialog({ hooks } = {}) {
             <div class="mgr-vid-row"><button class="mgr-btn tiny" data-v="all">${esc(t('mgrVid.all'))}</button><button class="mgr-btn tiny" data-v="clean">${esc(t('mgrVid.curvesOnly'))}</button></div>
           </fieldset>
           <fieldset><legend>${esc(t('mgrVid.look'))}</legend>
-            <label>${esc(t('mgrVid.background'))} <select data-o="theme">${['dark', 'black', 'white'].map((k) => `<option value="${k}" ${opts.theme === k ? 'selected' : ''}>${esc(t(`mgrVid.bg.${k}`))}</option>`).join('')}</select></label>
+            <label>${esc(t('mgrVid.background'))} <select data-o="theme">${['dark', 'black', 'white', 'custom'].map((k) => `<option value="${k}" ${opts.theme === k ? 'selected' : ''}>${esc(t(`mgrVid.bg.${k}`))}</option>`).join('')}</select> <input type="color" value="${esc(opts.bgColor)}" data-o="bgColor" style="width:40px;height:22px;padding:0;vertical-align:middle" ${opts.theme === 'custom' ? '' : 'hidden'}></label>
             <label title="${esc(t(mixer.getMasterViewWarp() ? 'mgrVid.viewTip' : 'mgr.warpGridNone'))}">${esc(t('mgrVid.view'))} <select data-o="view">${['cartesian', 'curved'].map((k) => `<option value="${k}" ${opts.view === k ? 'selected' : ''}>${esc(t(`mgrVid.view.${k}`))}</option>`).join('')}</select></label>
             <label>${esc(t('mgrVid.lineWidth'))} <select data-o="lineScale">${[1, 1.5, 2, 3].map((k) => `<option value="${k}" ${opts.lineScale === k ? 'selected' : ''}>${k}×</option>`).join('')}</select></label>
           </fieldset>
           <fieldset><legend>${esc(t('mgrVid.output'))}</legend>
-            <label>${esc(t('mgrVid.size'))} <select data-o="size">${SIZES.map((z) => `<option value="${z.id}" ${opts.size === z.id ? 'selected' : ''}>${z.w} × ${z.h}</option>`).join('')}</select></label>
+            <label>${esc(t('mgrVid.size'))} <select data-o="size">${videoSizeOptions(opts.size)}</select></label>
             <label>${esc(t('mgrVid.fps'))} <select data-o="fps">${[24, 30, 60].map((k) => `<option value="${k}" ${opts.fps === k ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
             <label>${esc(t('mgrVid.format'))} <select data-o="format">${formats.map((f) => `<option value="${f.id}" ${opts.format === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>
             <label>${esc(t('mgrVid.cycles'))} <input type="number" min="1" max="32" step="1" value="${opts.cycles}" data-o="cycles" style="width:56px"></label>
@@ -130,14 +132,16 @@ export function openMasterVideoDialog({ hooks } = {}) {
     </div>`;
   document.body.appendChild(dlg);
   dlg.addEventListener('change', onChange);
+  dlg.addEventListener('input', (e) => { if (e.target.dataset.o === 'bgColor') { opts.bgColor = e.target.value; drawPreview(); } });
   dlg.addEventListener('click', (e) => onClick(e, hooks));
-  dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } });
+  dlg.addEventListener('keydown', async (e) => { if (e.key === 'Escape') { e.stopPropagation(); if (!job || await confirmVideoStop()) close(); } });
   dlg.focus();
   updateNote(C);
   drawPreview();
 }
 
 function close() {
+  saveOpts();
   if (job) cancelJob();
   dlg?.remove();
   dlg = null;
@@ -151,6 +155,7 @@ function onChange(e) {
   else if (k === 'fps' || k === 'lineScale') opts[k] = Number(el.value);
   else if (k === 'cycles') opts.cycles = clamp(Math.round(Number(el.value) || 1), 1, 32);
   else if (k) opts[k] = el.value;
+  if (k === 'theme') { const c = dlg.querySelector('input[data-o="bgColor"]'); if (c) c.hidden = opts.theme !== 'custom'; }
   updateNote(mixer.cycleLength());
   drawPreview();
 }
@@ -166,8 +171,8 @@ async function onClick(e, hooks) {
   if (!el && e.target === dlg && !job) { close(); return; }
   if (!el) return;
   switch (el.dataset.v) {
-    case 'close': close(); break;
-    case 'cancel': if (job) cancelJob(); else close(); break;
+    case 'close': if (!job || await confirmVideoStop()) close(); break;
+    case 'cancel': if (job) askCancel(); else close(); break;
     case 'all': setLayers(LAYERS.map(([id]) => id)); break;
     case 'clean': setLayers(['graphics']); break;
     case 'record': if (!job) await record(hooks); break;
@@ -187,7 +192,7 @@ function updateNote(C) {
 // --------------------------------------------------------------------------
 
 function sizeOf() {
-  return SIZES.find((z) => z.id === opts.size) || SIZES[1];
+  return videoSizeOf(opts.size);
 }
 
 /**
@@ -198,10 +203,28 @@ function drawFrame(ctx, W, H, { pos, risset = [], analyser = null }) {
   const g = masterGeometry();
   const scale = Math.max(1, Math.min(W, H) / 360); // label size relative to the frame / 프레임 대비 글자 크기
   const specH = opts.layers.spectrum ? Math.round(H * 0.18) : 0;
-  const v = viewMapDims(W, H - specH, scale, g, { axes: opts.layers.axes, viewLen: viewLenFor(), lineScale: opts.lineScale });
+  const win = frameWindow(pos);
+  const v = viewMapDims(W, H - specH, scale, g, { axes: opts.layers.axes, viewLen: win.span, t0: win.t0, lineScale: opts.lineScale });
   // Curved view: notes as written, grid bent (as with ⌇ Curved grid on) / 곡률 보기: 쓰인 음, 휜 격자
-  drawScene(ctx, v, g, { pos, cue: null, risset, layers: opts.layers, theme: opts.theme, export: true, viewWarp: mixer.getMasterViewWarp(), warpGrid: opts.view === 'curved' });
+  drawScene(ctx, v, g, { pos, cue: null, risset, layers: opts.layers, theme: opts.theme, themeColors: opts.theme === 'custom' ? customSceneTheme(bgHex()) : null, export: true, viewWarp: mixer.getMasterViewWarp(), warpGrid: opts.view === 'curved' });
   if (specH) drawSpectrumStrip(ctx, 0, H - specH, W, specH, scale, analyser);
+}
+
+const bgHex = () => (/^#[0-9a-f]{6}$/i.test(opts.bgColor || '') ? opts.bgColor.toLowerCase() : '#0b0d11');
+
+// The time window of the video: the whole cycle, or — when the Master View is zoomed in — its span, moved
+// along with the playhead as Settings → Follow playhead says. Reset at the start of each recording.
+// 동영상 시간 창: 사이클 전체, 또는 (마스터 뷰를 확대한 경우) 같은 폭으로 플레이헤드를 따라감 (설정대로)
+let vidWin = null;
+function resetFrameWindow() { vidWin = null; }
+function frameWindow(pos) {
+  const mw = masterWindow();
+  if (!mw.zoomed) return { t0: 0, span: viewLenFor() };
+  if (!vidWin) vidWin = { t0: mw.t0, span: mw.span };
+  const end = Math.max(viewLenFor(), mw.viewLen);
+  const f = followTimeWindow(vidWin.t0, vidWin.t0 + vidWin.span, pos, { ceil: end });
+  if (f) vidWin.t0 = f[0];
+  return vidWin;
 }
 
 /** The video shows the cycle (plus a little air), not the panel's rounded view length. / 사이클 길이 기준 */
@@ -211,14 +234,19 @@ function viewLenFor() {
 }
 
 const SPEC_THEME = {
-  dark: { bg: '#050a16', grid: '#111c30', text: '#334155', line: 'rgba(248,250,252,.45)' },
+  dark: { bg: '#0b0d11', grid: '#12151b', text: '#2f3641', line: 'rgba(248,250,252,.45)' },
   black: { bg: '#000000', grid: '#141414', text: '#404040', line: 'rgba(255,255,255,.45)' },
-  white: { bg: '#f8fafc', grid: '#e2e8f0', text: '#94a3b8', line: 'rgba(15,23,42,.45)' },
+  white: { bg: '#f5f6f8', grid: '#d6dae1', text: '#939ba8', line: 'rgba(18,21,27,.45)' },
 };
+
+function specCustom(bg) {
+  const light = isLightColor(bg);
+  return { bg, grid: shadeColor(bg, light ? -0.1 : 0.08), text: light ? '#6b7482' : '#6b7482', line: light ? 'rgba(18,21,27,.45)' : 'rgba(248,250,252,.45)' };
+}
 
 let specBuf = null;
 function drawSpectrumStrip(ctx, x0, y0, w, h, dpr, analyser) {
-  const th = SPEC_THEME[opts.theme] || SPEC_THEME.dark;
+  const th = opts.theme === 'custom' ? specCustom(bgHex()) : SPEC_THEME[opts.theme] || SPEC_THEME.dark;
   ctx.save();
   ctx.translate(x0, y0);
   ctx.fillStyle = th.bg;
@@ -272,6 +300,7 @@ function drawPreview() {
   const ctx = c.getContext('2d');
   ctx.save();
   ctx.scale(k, k);
+  resetFrameWindow();
   drawFrame(ctx, w, h, { pos: mixer.getCycleCue() });
   ctx.restore();
 }
@@ -286,7 +315,7 @@ function createRissetSims() {
   for (const inst of listInstances()) {
     if (inst.studio !== 'risset' || !inst.inCycle || !isInstanceAudible(inst)) continue;
     const params = resolveRissetDoc(getInstanceDoc(inst));
-    sims.push({ inst, params, rt: null, last: null, trail: [], semis: tapeSemitones(channelRates(inst).tape) });
+    sims.push({ inst, params, rt: null, last: null, trail: [], semis: tapeSemitones(trackRates(inst).tape) });
   }
   return sims;
 }
@@ -299,7 +328,7 @@ function stepRissetSims(sims, pos) {
     if (pos < a || pos >= a + L) { s.rt = null; s.last = null; s.trail = []; continue; }
     if (!s.rt || s.last === null || pos < s.last) { s.rt = createRissetRuntime(s.params); s.last = a; s.trail = []; }
     let dt = pos - s.last;
-    const rate = channelRates(s.inst).rate;
+    const rate = trackRates(s.inst).rate;
     while (dt > 1e-6) { const d = Math.min(0.025, dt); stepRuntime(s.params, s.rt, runtimeStepScale(d, rate), { running: true }); dt -= d; }
     s.last = pos;
     const N = s.params.voiceCount;
@@ -308,7 +337,7 @@ function stepRissetSims(sims, pos) {
     for (let i = 0; i < N; i++) { ms[i] = phaseToMidi(s.params, s.rt.phases[i]) + s.semis; as[i] = voiceAmplitude(s.params, s.rt, i); }
     s.trail.push({ t: pos, ms, as });
     if (s.trail.length > 900) s.trail.splice(0, s.trail.length - 900);
-    out.push({ inst: s.inst, tc: pos, ms, as, trail: s.trail, wf: s.inst.warp?.on ? null : mixer.getTrackWarp(s.inst.id), audible: true });
+    out.push({ inst: s.inst, tc: pos, ms, as, trail: s.trail, wf: s.inst.warp?.on ? mixer.getTrackChain(s.inst.id) : mixer.getTrackWarp(s.inst.id), audible: true });
   }
   return out;
 }
@@ -332,7 +361,7 @@ function status(text, frac = null, { badge = !!job || busyRender } = {}) {
   if (st) st.textContent = badge || frac === 1 ? `${pct}% · ${text}` : text;
   const bar = dlg?.querySelector('#mgrVidBar');
   if (bar && frac !== null) bar.style.width = `${lastFrac * 100}%`;
-  if (badge) showVideoProgress({ label: t('mgrVid.title'), frac: lastFrac, text, onStop: job ? () => cancelJob() : null });
+  if (badge) showVideoProgress({ label: t('mgrVid.title'), frac: lastFrac, text, onStop: job ? () => askCancel() : null });
 }
 let busyRender = false;
 
@@ -394,6 +423,7 @@ async function record(hooks) {
   rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
 
   const sims = createRissetSims();
+  resetFrameWindow();
   const lead = 0.25;
   job = { rec, src, nodes, raf: null, cancelled: false, tracks };
   drawFrame(ctx, W, H, { pos: 0, risset: stepRissetSims(sims, 0), analyser });
@@ -439,6 +469,12 @@ function cleanup(j) {
   for (const tr of j.tracks) { try { tr.stop(); } catch { /* ignore */ } }
 }
 
+/** Stop asked from a button: every stop here throws the video away, so ask first. / 정지는 버림이므로 먼저 확인 */
+async function askCancel() {
+  if (!job || job.cancelled) return;
+  if (await confirmVideoStop()) cancelJob();
+}
+
 function cancelJob() {
   if (!job) return;
   job.cancelled = true;
@@ -467,7 +503,15 @@ async function recordOffline(hooks, C) {
   try {
     let audio = null;
     if (opts.audio) {
-      const res = await mixer.exportCycleWav({ download: false });
+      // Sound first, saved as a WAV and kept for the next render of the same document / 소리 먼저 — WAV로 저장, 다음 렌더에 재사용
+      const key = await videoSoundKey({ cycle: true });
+      const got = await soundForVideo({
+        key,
+        wavName: `${base}.wav`,
+        render: async () => { const r = await mixer.exportCycleWav({ download: false }); return r.ok ? r.buffer : null; },
+        onStatus: (s) => status(s, 0.03),
+      });
+      const res = { ok: !!got.buffer, buffer: got.buffer };
       if (res.ok) {
         const b = res.buffer;
         const n = Math.round(total * b.sampleRate);
@@ -482,6 +526,7 @@ async function recordOffline(hooks, C) {
     canvas.height = H;
     const ctx = canvas.getContext('2d');
     const sims = createRissetSims();
+    resetFrameWindow();
     const frames = Math.max(1, Math.round(total * opts.fps));
     const res = await renderVideoOffline({
       W, H, fps: opts.fps, duration: total, canvas, audio,

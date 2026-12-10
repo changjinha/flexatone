@@ -20,7 +20,7 @@
  */
 
 import { uid, deepClone, clamp } from './math-utils.js';
-import { appState, dispatch, createDefaultVoice, createInstanceDefaults, createDefaultManagerState, registerSelfCheck, withIsolatedState, VOICE_COLORS, MAX_TIME } from './state.js';
+import { appState, dispatch, createDefaultVoice, createInstanceDefaults, createDefaultManagerState, registerSelfCheck, withIsolatedState, withMutedNotify, withoutHistory, VOICE_COLORS, MAX_TIME } from './state.js';
 import { t } from './i18n.js';
 import { tempoRate, combineRates, patchTempo, normalizeTempoConfig, splitRates } from './tempo.js';
 import { normalizeTremolo } from './tremolo-config.js';
@@ -170,6 +170,47 @@ export function getInstanceDoc(inst) {
   return inst.doc;
 }
 
+/**
+ * Run `fn` as if the instance `id` were in its studio's editor, then put everything back: the editor
+ * slot holds this instance's document while `fn` runs (the instance that really is in the editor keeps
+ * its live objects and is read as a stored one), no state event is delivered and no undo step is made.
+ * What `fn` wrote becomes the instance's stored document. For an instance that is in the editor — or
+ * unknown — `fn` simply runs. The caller sends the state event (scope 'manager') afterwards.
+ * 인스턴스 `id`가 에디터에 있는 것처럼 fn을 실행한 뒤 원래대로 되돌림 (이벤트·실행 취소 단계 없음).
+ * fn이 쓴 내용은 그 인스턴스의 저장 문서가 됨. 이후의 상태 이벤트(scope 'manager')는 호출자가 보냄.
+ */
+export function withInstanceInEditor(id, fn) {
+  const inst = getInstance(id);
+  if (!inst || isFocused(inst)) return fn();
+  const s = appState;
+  const m = mgr();
+  const studio = inst.studio;
+  const keep = { voices: s.voices, activeVoiceId: s.activeVoiceId, selectedVoiceIds: s.selectedVoiceIds, studioParams: s.studioParams, focus: m.focus[studio] };
+  const prev = m.instances.find((i) => i.id === keep.focus && i.studio === studio) || null;
+  const prevDoc = prev ? prev.doc : null;
+  let out;
+  let result;
+  withMutedNotify(() => withoutHistory(() => {
+    try {
+      // the same objects, not a copy: nothing that holds a voice or a document loses it / 사본이 아닌 같은 객체
+      if (prev) prev.doc = studio === 'glissando' ? { voices: keep.voices, activeVoiceId: keep.activeVoiceId, params: keep.studioParams?.glissando ?? null } : keep.studioParams?.[studio] ?? null;
+      applyLiveDoc(s, studio, inst.doc);
+      m.focus[studio] = inst.id;
+      result = fn();
+      out = captureLiveDoc(studio, s);
+    } finally {
+      s.voices = keep.voices;
+      s.activeVoiceId = keep.activeVoiceId;
+      s.selectedVoiceIds = keep.selectedVoiceIds;
+      s.studioParams = keep.studioParams;
+      if (keep.focus) m.focus[studio] = keep.focus; else delete m.focus[studio];
+      if (prev) prev.doc = prevDoc;
+    }
+  }));
+  if (out !== undefined) inst.doc = out;
+  return result;
+}
+
 // --------------------------------------------------------------------------
 // Actions / 액션
 // --------------------------------------------------------------------------
@@ -211,33 +252,42 @@ export function ensureManager() {
  */
 export function addInstance(studio, { from = null } = {}) {
   if (!MANAGER_STUDIOS.includes(studio)) throw new RangeError(`addInstance: "${studio}"`);
-  const src = from ? getInstance(from) : null;
   let created = null;
   dispatch({
     type: 'manager/add',
     history: true,
     scope: ['manager'],
-    mutate: (s) => {
-      const m = s.manager;
-      const over = {};
-      if (src) {
-        over.doc = deepClone(getInstanceDoc(src));
-        for (const k of ['gainDb', 'start', 'length', 'loop', 'fadeIn', 'fadeOut', 'inCycle']) over[k] = src[k];
-        over.tempo = deepClone(src.tempo);
-        if (src.warp) over.warp = deepClone(src.warp);
-        if (src.take?.on) over.take = deepClone(src.take); // a duplicate of a take plays the same take / 테이크의 복제는 같은 테이크
-        over.name = nextName(studio, m.instances);
-      } else if (studio === 'glissando') {
-        over.doc = { voices: [createDefaultVoice(0)], activeVoiceId: null, params: null };
-      }
-      const first = !m.instances.some((i) => i.studio === studio);
-      if (first && !src) delete over.doc; // it shows the editor's live document / 에디터 문서를 그대로 사용
-      created = makeInstance(studio, m.instances, over);
-      const at = src ? m.instances.indexOf(src) + 1 : m.instances.length;
-      m.instances.splice(at, 0, created);
-      if (first) m.focus[studio] = created.id;
-    },
+    mutate: (s) => { created = insertInstance(s, studio, from); },
   });
+  return created;
+}
+
+/**
+ * The body of addInstance, for actions that add instances inside their own dispatch (one undo step for the
+ * whole action — core/studio-stack.js). `from` = instance id to duplicate. Returns the new instance.
+ * addInstance의 본문: 자기 dispatch 안에서 인스턴스를 추가하는 액션용 (액션 전체가 실행 취소 1단계).
+ */
+export function insertInstance(s, studio, from = null) {
+  if (!MANAGER_STUDIOS.includes(studio)) return null;
+  const m = s.manager;
+  const src = from ? m.instances.find((i) => i.id === from) || null : null;
+  const over = {};
+  if (src) {
+    over.doc = deepClone(getInstanceDoc(src));
+    for (const k of ['gainDb', 'start', 'length', 'loop', 'fadeIn', 'fadeOut', 'inCycle']) over[k] = src[k];
+    over.tempo = deepClone(src.tempo);
+    if (src.warp) over.warp = deepClone(src.warp);
+    if (src.take?.on) over.take = deepClone(src.take); // a duplicate of a take plays the same take / 테이크의 복제는 같은 테이크
+    over.name = nextName(studio, m.instances);
+  } else if (studio === 'glissando') {
+    over.doc = { voices: [createDefaultVoice(0)], activeVoiceId: null, params: null };
+  }
+  const first = !m.instances.some((i) => i.studio === studio);
+  if (first && !src) delete over.doc; // it shows the editor's live document / 에디터 문서를 그대로 사용
+  const created = makeInstance(studio, m.instances, over);
+  const at = src ? m.instances.indexOf(src) + 1 : m.instances.length;
+  m.instances.splice(at, 0, created);
+  if (first) m.focus[studio] = created.id;
   return created;
 }
 
@@ -315,6 +365,7 @@ export function setInstance(id, patch) {
         else if (k === 'tempo') inst.tempo = patchTempo(inst.tempo, v);
         else if (k === 'tremolo') inst.tremolo = normalizeTremolo({ ...inst.tremolo, ...(v && typeof v === 'object' ? v : {}) });
         else if (['mute', 'solo', 'loop', 'inCycle'].includes(k)) inst[k] = !!v;
+        else if (k === 'quant') { if (v && typeof v === 'object') inst.quant = JSON.parse(JSON.stringify(v)); else delete inst.quant; }
       }
     },
   });
@@ -340,7 +391,7 @@ export function contentRate(inst) {
 }
 
 /** { rate, tape, doc, glide } of a track: master × instance, split into tape and pitch-preserving parts. */
-export function channelRates(inst) {
+export function trackRates(inst) {
   return splitRates(mgr().tempo, inst?.tempo);
 }
 
@@ -582,6 +633,50 @@ export function warpSourcesFor(target, instances = listInstances()) {
   // A take made by Extend may keep only the bend of the Warp tracks that were checked (take.warps) / 테이크는 선택된 곡률만 유지할 수 있음
   const only = Array.isArray(target.warpOnly) ? new Set(target.warpOnly) : null;
   return instances.filter((i) => i.id !== target.id && isWarpSource(i) && i.inCycle && (!only || only.has(i.id)) && (!i.warp.targets.length || i.warp.targets.includes(target.id)));
+}
+
+/**
+ * Warp tracks that bend the WARP track `target` (a chain): on, not muted, in the cycle, and naming it in
+ * their `warp.chain`. "All tracks" (`targets = []`) never reaches a Warp track — a chain is always named.
+ * What it means is in audio/manager-mixer.js `warpOf`: the target of `target` hears `target` first, then
+ * these. / 곡률 트랙 `target`을 휘는 곡률 트랙들 (연쇄): `warp.chain`에 그 트랙을 적은 것. "모든 트랙"은 곡률 트랙에 닿지 않음.
+ */
+export function warpChainFor(target, instances = listInstances()) {
+  if (!target || !target.warp?.on) return [];
+  return instances.filter((i) => i.id !== target.id && isWarpSource(i) && i.inCycle && (i.warp.chain || []).includes(target.id));
+}
+
+/** Would `srcId` bending the Warp track `targetId` close a loop of chains? / 연쇄가 순환을 만드는가 */
+export function warpChainLoops(srcId, targetId, instances = listInstances()) {
+  if (srcId === targetId) return true;
+  const seen = new Set();
+  const stack = [targetId]; // does the target (already) bend the source, directly or not? / 대상이 이미 출처를 휘는가
+  while (stack.length) {
+    const x = stack.pop();
+    if (seen.has(x)) continue;
+    seen.add(x);
+    for (const y of instances.find((i) => i.id === x)?.warp?.chain || []) { if (y === srcId) return true; stack.push(y); }
+  }
+  return false;
+}
+
+/**
+ * Every Warp track whose bend reaches `target`, directly or through a chain (for "what does this track's
+ * heard line depend on"). / 직접 또는 연쇄로 이 트랙에 닿는 모든 곡률 트랙
+ */
+export function warpClosureFor(target, instances = listInstances()) {
+  const out = [];
+  const seen = new Set();
+  const visit = (t) => {
+    for (const s of t?.warp?.on ? warpChainFor(t, instances) : warpSourcesFor(t, instances)) {
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      out.push(s);
+      visit(s);
+    }
+  };
+  visit(target);
+  return out;
 }
 
 /**

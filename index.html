@@ -6,24 +6,36 @@
   <title>Flexatone</title>
 
   <!-- Tailwind CSS (CDN, zero-build) / 빌드 없는 Tailwind CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Tailwind Play build, kept in the project so the app works offline (vendor/README.md) / 오프라인용으로 프로젝트에 보관 -->
+  <script src="vendor/tailwind-3.4.17.js"></script>
   <script>
+    // Palette = the design tokens of shell.css: slate → neutrals, every decorative hue → the one accent.
+    // Amber (warning) and rose (danger) keep their meaning. / 팔레트 = shell.css 토큰. 꾸밈 색은 모두 강조색 하나로.
+    const fxN = { 50: 'rgb(var(--n-50) / <alpha-value>)', 100: 'rgb(var(--n-100) / <alpha-value>)', 200: 'rgb(var(--n-200) / <alpha-value>)', 300: 'rgb(var(--n-300) / <alpha-value>)', 400: 'rgb(var(--n-400) / <alpha-value>)', 500: 'rgb(var(--n-500) / <alpha-value>)', 600: 'rgb(var(--n-600) / <alpha-value>)', 700: 'rgb(var(--n-700) / <alpha-value>)', 800: 'rgb(var(--n-800) / <alpha-value>)', 900: 'rgb(var(--n-900) / <alpha-value>)', 950: 'rgb(var(--n-950) / <alpha-value>)' };
+    const fxA = { 50: 'rgb(var(--a-50) / <alpha-value>)', 100: 'rgb(var(--a-100) / <alpha-value>)', 200: 'rgb(var(--a-200) / <alpha-value>)', 300: 'rgb(var(--a-300) / <alpha-value>)', 400: 'rgb(var(--a-400) / <alpha-value>)', 500: 'rgb(var(--a-500) / <alpha-value>)', 600: 'rgb(var(--a-600) / <alpha-value>)', 700: 'rgb(var(--a-700) / <alpha-value>)', 800: 'rgb(var(--a-800) / <alpha-value>)', 900: 'rgb(var(--a-900) / <alpha-value>)', 950: 'rgb(var(--a-950) / <alpha-value>)' };
+    const fxScale = (n) => Object.fromEntries([50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950].map((k) => [k, `rgb(var(--${n}-${k}) / <alpha-value>)`]));
+    // theme before the first paint (view preference, ui/shell.js) / 첫 화면 전에 테마 적용
+    try { const th = localStorage.getItem('flexatone.theme.v1'); if (th === 'light' || th === 'gray' || th === 'navy') document.documentElement.dataset.fxTheme = th; } catch (e) { /* default */ }
+    // custom colours of that theme (Settings → Colors, ui/theme-colors.js) / 그 테마의 사용자 색
+    try { const th = document.documentElement.dataset.fxTheme || 'dark'; const v = (JSON.parse(localStorage.getItem('flexatone.themeColors.v1') || '{}')[th] || {}).vars || {}; for (const k in v) document.documentElement.style.setProperty(k, v[k]); } catch (e) { /* default */ }
     tailwind.config = {
       darkMode: 'class',
       theme: {
         extend: {
           fontFamily: {
-            sans: ['Inter', 'system-ui', 'sans-serif'],
-            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+            sans: ['Flexatone Icons', 'IBM Plex Sans KR', 'Apple SD Gothic Neo', 'system-ui', 'sans-serif'],
+            mono: ['Flexatone Icons', 'IBM Plex Mono', 'ui-monospace', 'monospace'],
           },
+          colors: { slate: fxN, sky: fxA, indigo: fxA, violet: fxA, emerald: fxA, fuchsia: fxA, cyan: fxA, teal: fxA, amber: fxScale('amber'), yellow: fxScale('amber'), orange: fxScale('amber'), rose: fxScale('rose'), pink: fxScale('pink'), white: 'rgb(var(--fx-white) / <alpha-value>)' },
+          borderRadius: { md: '3px', lg: '3px', xl: '4px', '2xl': '4px' },
         },
       },
     };
   </script>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <!-- IBM Plex Mono / Sans KR, local copies (fonts/plex.css) / 로컬 글꼴 -->
+  <link href="fonts/plex.css" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./shell.css" />
 </head>
 
 <!--
@@ -37,151 +49,116 @@
   <div id="appRoot" class="w-full min-h-screen flex flex-col">
 
     <!-- ===================================================================
-         HEADER & TRANSPORT / 상단 헤더 & 트랜스포트 바
+         TOP BAR (shell.css, js/ui/shell.js) / 상단 바
+         One row: brand · transport · file name · output · level · file · export · more · manager.
+         한 줄: 이름 · 트랜스포트 · 파일 이름 · 출력 · 표시 단계 · 파일 · 내보내기 · 더 보기 · 매니저.
          =================================================================== -->
-    <header id="appHeader" class="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-3 py-2 sm:px-5">
-      <div class="max-w-[1800px] mx-auto flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-
-        <!-- Brand + Studio Tabs / 로고 + 스튜디오 탭 -->
-        <div class="flex flex-wrap items-center gap-3">
-          <div class="flex items-center gap-2.5">
-            <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/20">
-              <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24" aria-hidden="true">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M3 17c4 0 5-10 9-10s5 10 9 10" />
-              </svg>
-            </div>
-            <div class="leading-tight">
-              <h1 id="appTitle" class="text-base font-bold tracking-tight text-white">Flexatone</h1>
-              <p id="appSubtitle" class="text-[10px] text-slate-400 hidden sm:block" data-i18n="app.subtitle">Modular Trajectory &amp; Sound-Field Workstation</p>
-            </div>
-          </div>
-
-          <nav id="studioTabs" class="flex items-center rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs" role="tablist" aria-label="Studios">
-            <button id="btnStudioGlissando" data-studio="glissando" role="tab" aria-selected="true" class="studio-tab is-active px-2.5 py-1 rounded-md font-semibold text-slate-300 hover:text-white transition">
-              <span data-i18n="studio.glissando">Glissando Studio</span>
-            </button>
-            <button id="btnStudioRisset" data-studio="risset" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.risset">Risset Studio</span>
-            </button>
-            <button id="btnStudioField" data-studio="field" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.field">Field Studio</span>
-            </button>
-            <button id="btnStudioDraw" data-studio="draw" data-help="app.studio.draw" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.draw">Draw Studio</span>
-            </button>
-            <button id="btnStudioCloud" data-studio="cloud" data-help="app.studio.cloud" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.cloud">Cloud Studio</span>
-            </button>
-            <button id="btnStudioSpace" data-studio="space" data-help="app.studio.space" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.space">Space Studio</span>
-            </button>
-            <button id="btnStudioTempo" data-studio="tempo" data-help="app.studio.tempo" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.tempo">Tempo Studio</span>
-            </button>
-            <button id="btnStudioChaos" data-studio="chaos" data-help="app.studio.chaos" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.chaos">Chaos Studio</span>
-            </button>
-            <button id="btnStudioFractal" data-studio="fractal" data-help="app.studio.fractal" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.fractal">Fractal Studio</span>
-            </button>
-            <button id="btnStudioWave" data-studio="wave" data-help="app.studio.wave" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.wave">Wave Studio</span>
-            </button>
-            <button id="btnStudioGrid" data-studio="grid" data-help="app.studio.grid" role="tab" aria-selected="false" class="studio-tab px-2.5 py-1 rounded-md font-medium text-slate-400 hover:text-white transition">
-              <span data-i18n="studio.grid">Grid Studio</span>
-            </button>
-          </nav>
-        </div>
+    <header id="appHeader" class="fx-top">
+      <div class="fx-top-row">
+        <h1 id="appTitle" class="fx-brand">Flexatone</h1>
+        <p id="appSubtitle" class="hidden" data-i18n="app.subtitle">Modular Trajectory &amp; Sound-Field Workstation</p>
 
         <!-- Transport / 트랜스포트 -->
-        <div id="transportBar" class="flex flex-wrap items-center gap-1.5">
-          <button id="btnPlay" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition" title="Play / Pause (Space)">
+        <div id="transportBar" class="fx-top-group">
+          <button id="btnPlay" class="fx-btn is-primary" title="Play / Pause (Space)">
             <span id="icoPlay" aria-hidden="true">▶</span> <span id="lblPlay" data-i18n="transport.play">Play</span>
           </button>
-          <button id="btnLoop" class="fx-toggle px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium flex items-center gap-1 transition" aria-pressed="false" title="Loop (L)">
-            <span aria-hidden="true">↻</span> <span id="lblLoop" data-i18n="transport.loop">Loop</span>
-          </button>
-          <button id="btnStop" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-200 hover:text-white border border-slate-700 text-xs font-medium flex items-center gap-1 transition" title="Stop">
-            <span aria-hidden="true">■</span> <span data-i18n="transport.stop">Stop</span>
-          </button>
-          <button id="btnCueReset" class="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:bg-slate-800 text-xs font-mono text-amber-300 flex items-center gap-1 transition" title="Reset cue / playhead to 0">
-            <span aria-hidden="true">⏮</span> <span id="lblCueSec">0.00s</span>
-          </button>
+          <button id="btnStop" class="fx-btn" title="Stop"><span data-i18n="transport.stop">Stop</span></button>
+          <button id="btnLoop" class="fx-btn fx-toggle" aria-pressed="false" title="Loop (L)"><span id="lblLoop" data-i18n="transport.loop">Loop</span></button>
+          <button id="btnCueReset" class="fx-btn is-quiet fx-mono" title="Reset cue / playhead to 0"><span id="lblCueSec">0.00s</span></button>
+          <span class="fx-top-sep"></span>
+          <button id="btnUndo" disabled class="fx-btn is-quiet" title="Undo (Ctrl/⌘+Z)"><span data-i18n="edit.undo">Undo</span></button>
+          <button id="btnRedo" disabled class="fx-btn is-quiet" title="Redo (Ctrl/⌘+Shift+Z)"><span data-i18n="edit.redo">Redo</span></button>
+        </div>
 
-          <div class="h-5 w-px bg-slate-800 mx-0.5 hidden sm:block"></div>
+        <!-- Loaded project / preset file name (js/ui/file-name-chip.js) / 불러온 파일 이름 -->
+        <span id="lblProjectFile" class="hidden fx-file flex items-center gap-1 min-w-0" data-help="app.fileName">
+          <span data-file-name class="truncate"></span><span data-file-dirty class="hidden text-amber-400" aria-hidden="true">•</span>
+        </span>
 
-          <button id="btnUndo" disabled class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 border border-slate-700 text-xs font-medium transition" title="Undo (Ctrl/⌘+Z)">
-            ↶ <span class="hidden md:inline" data-i18n="edit.undo">Undo</span>
-          </button>
-          <button id="btnRedo" disabled class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 border border-slate-700 text-xs font-medium transition" title="Redo (Ctrl/⌘+Shift+Z)">
-            ↷ <span class="hidden md:inline" data-i18n="edit.redo">Redo</span>
-          </button>
+        <div class="fx-top-group fx-top-right">
+          <!-- Manager render status (js/ui/shell.js ← audio/manager-mixer.js getRenderStatus) / 매니저 렌더 상태 -->
+          <span id="shellRender" class="fx-status hidden" role="status" aria-live="polite"></span>
+          <!-- Loudness Manager, folded / 라우드니스 매니저 (접힘) -->
+          <button id="btnOutputPop" class="fx-btn" aria-expanded="false" aria-controls="outputPop" data-help="out.fader"><span data-i18n="shell.output">Output</span> <span aria-hidden="true" class="fx-caret">▾</span></button>
 
-          <div class="h-5 w-px bg-slate-800 mx-0.5 hidden sm:block"></div>
+          <!-- How much of the studio is shown / 표시 단계 -->
+          <div id="shellLevel" class="fx-seg" role="group" aria-label="Level" data-help="app.viewLevel">
+            <button id="btnLevel1" data-level="1" aria-pressed="true"><span data-i18n="shell.level.basic">Basic</span></button>
+            <button id="btnLevel2" data-level="2" aria-pressed="false"><span data-i18n="shell.level.ext">Extended</span></button>
+            <button id="btnLevel3" data-level="3" aria-pressed="false"><span data-i18n="shell.level.all">All</span></button>
+          </div>
 
-          <button id="btnScreenshot" class="px-2.5 py-1.5 rounded-lg bg-violet-600/90 hover:bg-violet-500 active:scale-95 text-white text-xs font-semibold flex items-center gap-1 transition">
-            <span aria-hidden="true">📸</span> <span data-i18n="io.screenshot">Screenshot</span>
-          </button>
-          <button id="btnNewProject" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition" title="New project">
-            📄 <span data-i18n="io.new">New</span>
-          </button>
-          <button id="btnSaveProject" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition" title="Save project (.json)">
-            💾 <span data-i18n="io.save">Save</span>
-          </button>
-          <button id="btnLoadProject" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition" title="Load project (.json)">
-            📂 <span data-i18n="io.load">Load</span>
-          </button>
- <button id="btnPrevWork" disabled class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition disabled:opacity-40 disabled:cursor-not-allowed" title="Take studios of the work you had before the last load back">
-            ↩ <span data-i18n="io.prev">Previous</span>
-          </button>
-          <input id="fileLoadProject" type="file" accept=".json,application/json" class="hidden" />
-          <!-- Export: one button, format chosen below it (WAV / MP4 video) / 내보내기: 버튼 하나, 아래에서 형식 선택 -->
-          <div id="exportMenuWrap" class="relative">
-            <button id="btnExport" aria-haspopup="true" aria-expanded="false" data-help="app.exportMenu" class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 active:scale-95 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-sky-600/20 transition" title="Export">
-              <span aria-hidden="true">⬇</span> <span data-i18n="io.export">Export</span> <span aria-hidden="true" class="text-[9px] opacity-80">▾</span>
-            </button>
-            <div id="exportMenu" role="menu" class="hidden absolute left-0 top-full mt-1 z-50 w-max min-w-full p-1.5 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl flex flex-col gap-1">
-              <span class="px-1 text-[10px] uppercase tracking-wider text-slate-500" data-i18n="io.exportFormat">Format</span>
-              <div class="flex gap-1">
-                <button id="btnExportWav" role="menuitem" class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition" title="Export 48 kHz / 16-bit WAV">🔊 WAV</button>
-                <button id="btnExportTracks" role="menuitem" data-help="app.trackExport" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition" title="Every track as its own WAV">🎚 <span data-i18n="io.exportTracks">Tracks</span></button>
-                <button id="btnExportVideo" role="menuitem" data-help="app.studioVideo" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition" title="Video of the monitors with sound">🎬 MP4</button>
-              </div>
+          <!-- File / 파일 -->
+          <div class="fx-pop-wrap">
+            <button id="btnFileMenu" class="fx-btn" aria-haspopup="true" aria-expanded="false" data-pop="fileMenu"><span data-i18n="shell.file">File</span> <span aria-hidden="true" class="fx-caret">▾</span></button>
+            <div id="fileMenu" role="menu" class="fx-menu hidden">
+              <button id="btnNewProject" class="fx-btn" title="New project"><span data-i18n="io.new">New</span></button>
+              <button id="btnLoadProject" class="fx-btn" title="Load project (.json)"><span data-i18n="io.load">Load</span></button>
+              <button id="btnSaveProject" class="fx-btn" title="Save project (.json)"><span data-i18n="io.save">Save</span></button>
+              <button id="btnOverwriteProject" class="fx-btn" disabled title="Save over the loaded project file (Cmd/Ctrl+S)"><span data-i18n="io.overwrite">Overwrite</span></button>
+              <button id="btnSaveStudios" class="fx-btn" data-help="app.saveStudios" title="Save chosen studios on their own (.json)"><span data-i18n="io.saveStudios">Save studios…</span></button>
+              <button id="btnPrevWork" disabled class="fx-btn" title="Take studios of the work you had before the last load back"><span data-i18n="io.prev">Previous</span></button>
+              <button id="btnImportLines" class="fx-btn" data-help="app.lineImport" title="MIDI file, table of numbers (CSV) or a recording → strokes in the Draw Studio"><span data-i18n="limp.button">Import lines…</span></button>
+              <input id="fileImportLines" type="file" accept=".mid,.midi,.csv,.tsv,.txt,audio/*" class="hidden" />
+              <div class="fx-menu-line"></div>
+              <button id="btnScreenshot" class="fx-btn"><span data-i18n="io.screenshot">Screenshot</span></button>
+              <input id="fileLoadProject" type="file" accept=".json,application/json" class="hidden" />
             </div>
           </div>
-        </div>
 
-        <!-- View prefs: language, layout, UI zoom / 언어 · 레이아웃 · UI 배율 -->
-        <div id="viewPrefsBar" class="flex flex-wrap items-center gap-1.5">
-          <button id="btnLangToggle" class="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:bg-slate-800 text-[11px] font-semibold text-slate-200 transition" title="Language / 언어">
-            <span id="lblLang">EN</span><span class="text-slate-500"> / </span><span class="text-slate-400">한국어</span>
-          </button>
-          <button id="btnLayoutToggle" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-medium transition" title="Toggle Landscape / Portrait">
-            ⇄ <span id="lblLayout" data-i18n="view.landscape">Landscape</span>
-          </button>
-          <button id="btnLayoutReset" data-help="app.layoutReset" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs font-medium transition" title="Put every moved block back (positions only)">
-            ▦ <span data-i18n="view.layoutReset">Default layout</span>
-          </button>
-          <div class="flex items-center rounded-lg bg-slate-950 border border-slate-800 px-1 py-0.5 text-xs" title="UI Zoom (%)">
-            <button id="btnZoomOut" class="w-6 h-6 rounded text-slate-400 hover:text-white hover:bg-slate-800 font-bold transition" aria-label="UI zoom out">−</button>
-            <input id="inputUiZoom" type="number" min="40" max="200" step="10" value="100" class="w-14 bg-transparent text-center font-mono text-[11px] text-slate-200 focus:outline-none" aria-label="UI zoom percent" />
-            <span class="text-[10px] text-slate-500 pr-0.5">%</span>
-            <button id="btnZoomIn" class="w-6 h-6 rounded text-slate-400 hover:text-white hover:bg-slate-800 font-bold transition" aria-label="UI zoom in">+</button>
+          <!-- Export: one button, format chosen below it (WAV / tracks / MP4) / 내보내기 -->
+          <div id="exportMenuWrap" class="fx-pop-wrap">
+            <button id="btnExport" aria-haspopup="true" aria-expanded="false" data-help="app.exportMenu" class="fx-btn is-strong" title="Export"><span data-i18n="io.export">Export</span> <span aria-hidden="true" class="fx-caret">▾</span></button>
+            <div id="exportMenu" role="menu" class="fx-menu hidden">
+              <span class="fx-menu-h" data-i18n="io.exportFormat">Format</span>
+              <button id="btnExportWav" role="menuitem" class="fx-btn" title="Export 48 kHz / 16-bit WAV">WAV</button>
+              <button id="btnExportTracks" role="menuitem" data-help="app.trackExport" class="fx-btn" title="Every track as its own WAV"><span data-i18n="io.exportTracks">Tracks</span></button>
+              <button id="btnExportVideo" role="menuitem" data-help="app.studioVideo" class="fx-btn" title="Video of the monitors with sound">MP4</button>
+            </div>
           </div>
-          <button id="btnHelpMode" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-violet-200 border border-slate-700 text-xs font-semibold transition" aria-pressed="false" title="Help (H)">
-            <span aria-hidden="true">?</span> <span data-i18n="help.button">Help</span>
-          </button>
-          <button id="btnManager" class="mgr-launch-btn" aria-pressed="false" title="Manager (M)">
-            <span aria-hidden="true">⧉</span> <span data-i18n="mgr.button">Manager</span> <span id="mgrBadge" class="mgr-badge hidden"></span>
-          </button>
+
+          <!-- More: view preferences, help, and the tools other modules add (Keys, MIDI, Sends) / 더 보기 -->
+          <div class="fx-pop-wrap">
+            <button id="btnMoreMenu" class="fx-btn is-icon" aria-haspopup="true" aria-expanded="false" data-pop="moreMenu" title="View, help, tools"><span aria-hidden="true">⋯</span></button>
+            <div id="moreMenu" class="fx-menu hidden">
+              <span class="fx-menu-h" data-i18n="shell.tools">Tools</span>
+              <div id="shellTools" class="flex flex-col"></div>
+              <button id="btnHelpMode" class="fx-btn" aria-pressed="false" title="Help (H)"><span data-i18n="help.button">Help</span></button>
+              <div class="fx-menu-line"></div>
+              <span class="fx-menu-h" data-i18n="shell.view">View</span>
+              <div id="viewPrefsBar" class="flex flex-col">
+                <button id="btnLangToggle" class="fx-btn" title="Language / 언어"><span id="lblLang">EN</span><span class="text-slate-500"> / </span><span class="text-slate-400">한국어</span></button>
+                <button id="btnLayoutToggle" class="fx-btn" title="Toggle Landscape / Portrait"><span id="lblLayout" data-i18n="view.landscape">Landscape</span></button>
+                <button id="btnLayoutReset" data-help="app.layoutReset" class="fx-btn" title="Put every moved block back (positions only)"><span data-i18n="view.layoutReset">Default layout</span></button>
+                <button id="btnCommands" class="fx-btn" data-help="app.commands" title="Command palette (⌘K / Ctrl+K)"><span data-i18n="cmd.menu">Commands…</span> <span class="fx-kbd">⌘K</span></button>
+                <button id="btnStartScreen" class="fx-btn" data-help="app.startScreen"><span data-i18n="start.menu">Start screen</span></button>
+                <div class="fx-menu-row" data-help="app.theme">
+                  <span data-i18n="shell.theme">Theme</span>
+                  <span id="shellTheme" class="fx-seg">
+                    <button type="button" data-theme="dark" aria-pressed="true" data-i18n="shell.theme.dark">Dark</button>
+                    <button type="button" data-theme="light" aria-pressed="false" data-i18n="shell.theme.light">Light</button>
+                    <button type="button" data-theme="navy" aria-pressed="false" data-i18n="shell.theme.navy">Navy</button>
+                  </span>
+                </div>
+                <div class="fx-menu-row" title="UI Zoom (%)">
+                  <span data-i18n="shell.zoom">Zoom</span>
+                  <span class="fx-zoom">
+                    <button id="btnZoomOut" aria-label="UI zoom out">−</button>
+                    <input id="inputUiZoom" type="number" min="40" max="200" step="10" value="100" aria-label="UI zoom percent" />
+                    <button id="btnZoomIn" aria-label="UI zoom in">+</button>
+                  </span>
+                </div>
+              </div>
+              <div class="fx-menu-line"></div>
+              <button id="btnSettings" class="fx-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsWin" data-help="app.settings" title="Settings"><span data-i18n="set.menu">Settings…</span></button>
+            </div>
+          </div>
+
         </div>
-        <!-- Loaded project / preset file name (js/ui/file-name-chip.js) / 불러온 파일 이름 -->
-        <span id="lblProjectFile" class="hidden ml-auto max-w-[320px] px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 flex items-center gap-1 min-w-0" data-help="app.fileName">
-          <span aria-hidden="true">📄</span><span data-file-name class="truncate"></span><span data-file-dirty class="hidden text-amber-400" aria-hidden="true">•</span>
-        </span>
       </div>
-      <!-- Output stage strip (filled by js/ui/output-panel.js) / 출력 단계 -->
-      <div id="outputStrip" class="max-w-[1800px] mx-auto mt-2"></div>
+      <!-- Output stage strip (filled by js/ui/output-panel.js), shown by the Output button / 출력 단계 -->
+      <div id="outputPop" class="hidden"><div id="outputStrip"></div></div>
     </header>
 
     <!-- Toast / 알림 배너 -->
@@ -190,6 +167,80 @@
     <!-- ===================================================================
          WORKSPACE / 작업 영역
          =================================================================== -->
+    <div id="shellBody">
+      <!-- Studio rail: the studios in use, then “Add studio” (its list is divided into Trajectory design · Law / Distribution ·
+           Space design · Stage; filled by js/ui/shell.js), then the Stage. / 스튜디오 레일: 쓰는 스튜디오 + “스튜디오 추가” + 무대 -->
+      <nav id="studioTabs" class="fx-rail" role="tablist" aria-label="Studios">
+        <button id="btnStudioGlissando" data-studio="glissando" role="tab" aria-selected="true" class="studio-tab is-active">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 10C8 10 8 2 21 2"/></svg>
+          <span data-i18n="studio.glissando">Glissando Studio</span>
+        </button>
+        <button id="btnStudioDraw" data-studio="draw" data-help="app.studio.draw" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 8q3-6 6-2t5 1 4-3 4 2"/></svg>
+          <span data-i18n="studio.draw">Draw Studio</span>
+        </button>
+        <button id="btnStudioField" data-studio="field" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 4q5-4 10 0t10 0M1 9q5-4 10 0t10 0"/></svg>
+          <span data-i18n="studio.field">Field Studio</span>
+        </button>
+        <button id="btnStudioChaos" data-studio="chaos" data-help="app.studio.chaos" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 6h7M8 6Q14 5 21 1M8 6Q14 7 21 11M8 6h13"/></svg>
+          <span data-i18n="studio.chaos">Chaos Studio</span>
+        </button>
+        <button id="btnStudioWave" data-studio="wave" data-help="app.studio.wave" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 6q2.5-6 5 0t5 0 5 0 5 0"/></svg>
+          <span data-i18n="studio.wave">Wave Studio</span>
+        </button>
+        <button id="btnStudioFractal" data-studio="fractal" data-help="app.studio.fractal" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 10l5-6 3 3 3-5 3 4 3-3 3 5"/></svg>
+          <span data-i18n="studio.fractal">Fractal Studio</span>
+        </button>
+        <button id="btnStudioCloud" data-studio="cloud" data-help="app.studio.cloud" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8l3-1M7 4l3 1M11 9l3-2M14 3h3M17 7l3-1M5 11l2-1"/></svg>
+          <span data-i18n="studio.cloud">Cloud Studio</span>
+        </button>
+        <button id="btnStudioRisset" data-studio="risset" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 11L8 1M8 11l7-10M15 11l6-8"/></svg>
+          <span data-i18n="studio.risset">Risset Studio</span>
+        </button>
+        <button id="btnStudioGrid" data-studio="grid" data-help="app.studio.grid" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 3Q11 7 21 3M1 9Q11 5 21 9M6 1Q8 6 6 11M16 1q-2 5 0 10"/></svg>
+          <span data-i18n="studio.grid">Grid Studio</span>
+        </button>
+        <button id="btnStudioTempo" data-studio="tempo" data-help="app.studio.tempo" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 2l20 4M1 6h20M1 10l20-4"/></svg>
+          <span data-i18n="studio.tempo">Tempo Studio</span>
+        </button>
+        <button id="btnStudioSpace" data-studio="space" data-help="app.studio.space" role="tab" aria-selected="false" class="studio-tab">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 3C9 3 12 9 21 9"/></svg>
+          <span data-i18n="studio.space">Space Studio</span>
+        </button>
+        <button id="btnAddStudio" type="button" class="studio-tab fx-rail-add" aria-expanded="false" aria-controls="railAddList" data-help="app.addStudio">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v8M7 6h8"/></svg>
+          <span data-i18n="shell.addStudio">Add studio</span>
+        </button>
+        <div id="railAddList" class="fx-rail-addlist" role="menu" hidden></div>
+        <button id="btnDelStudio" type="button" class="studio-tab fx-rail-add fx-rail-del" aria-expanded="false" aria-controls="railDelList" data-help="app.delStudio">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 6h8"/></svg>
+          <span data-i18n="shell.delStudio">Delete studio</span>
+        </button>
+        <div id="railDelList" class="fx-rail-addlist fx-rail-dellist" role="menu" hidden></div>
+        <button id="btnDupStudio" type="button" class="studio-tab fx-rail-add fx-rail-del" aria-expanded="false" aria-controls="railDupList" data-help="app.dupStudio">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h8v7H5zM9 1h8v7"/></svg>
+          <span data-i18n="shell.dupStudio">Duplicate studio</span>
+        </button>
+        <div id="railDupList" class="fx-rail-addlist fx-rail-dellist fx-rail-duplist" role="menu" hidden></div>
+        <button id="btnRenStudio" type="button" class="studio-tab fx-rail-add fx-rail-del" aria-expanded="false" aria-controls="railRenList" data-help="app.renStudio">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10l1-3 7-6 2 2-7 6zM14 11h5"/></svg>
+          <span data-i18n="shell.renStudio">Rename studio</span>
+        </button>
+        <div id="railRenList" class="fx-rail-addlist fx-rail-dellist fx-rail-renlist" role="menu" hidden></div>
+        <span class="fx-rail-h fx-rail-stage" data-i18n="shell.g.stage">Stage</span>
+        <button id="btnManager" class="studio-tab fx-rail-mgr" aria-pressed="false" title="Manager (M)">
+          <svg width="22" height="12" viewBox="0 0 22 12" fill="none" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 2h9M4 6h13M9 10h12"/></svg>
+          <span data-i18n="mgr.button">Manager</span> <span id="mgrBadge" class="mgr-badge hidden"></span>
+        </button>
+      </nav>
     <main id="workspaceContainer" class="flex-1 max-w-[1800px] w-full mx-auto p-3 sm:p-4 flex flex-col gap-3">
 
       <!-- Studio mount for non-Glissando studios (filled by js/studios/*)
@@ -207,10 +258,10 @@
             <span id="voiceCountBadge" class="px-2 py-0.5 rounded-full bg-slate-800 text-[11px] font-mono text-slate-300">1</span>
             <span id="voiceSelBadge" class="hidden px-2 py-0.5 rounded-full bg-sky-900/60 border border-sky-700/60 text-[11px] font-mono text-sky-200"></span>
             <!-- Select all + group edit mode (per-voice selection = card checkboxes) / 모두 선택 · 그룹 편집 방식 (선택 = 카드 체크박스) -->
-            <button id="btnSelectAllVoices" data-help="gliss.multiSelect" class="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-[11px] font-medium transition">
+            <button id="btnSelectAllVoices" data-lvl="2" data-help="gliss.multiSelect" class="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-[11px] font-medium transition">
               <span data-i18n="grapher.selectAll">Select all</span>
             </button>
-            <div id="groupEditSeg" data-help="gliss.groupEdit" class="flex items-center gap-1">
+            <div id="groupEditSeg" data-lvl="3" data-help="gliss.groupEdit" class="flex items-center gap-1">
               <span class="text-[11px] text-slate-400" data-i18n="grapher.groupEdit">Group edit</span>
               <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Group edit mode">
                 <button id="btnGroupEditOff" data-mode="off" class="px-2 py-0.5 rounded transition"><span data-i18n="grapher.edit.off">Active only</span></button>
@@ -230,27 +281,24 @@
             <button id="btnDelVoice" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-200 hover:text-white border border-slate-700 text-xs font-medium transition">
               ✕ <span data-i18n="grapher.delete">Delete</span>
             </button>
-            <button id="btnToggleMatrix" class="fx-toggle px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 text-xs font-semibold transition" aria-expanded="false" aria-controls="unifiedMatrixPanel">
+            <button id="btnToggleMatrix" data-lvl="2" class="fx-toggle px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 text-xs font-semibold transition" aria-expanded="false" aria-controls="unifiedMatrixPanel">
               ▦ <span data-i18n="grapher.matrix">Unified Matrix</span>
             </button>
-            <button id="btnLegatoJoin" class="fx-toggle is-active px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition" aria-pressed="true" title="Back-to-back voices share one phase-continuous oscillator (removes the click at the junction)">
-              🔗 <span data-i18n="legato.join">Legato Join</span>
-            </button>
             <!-- Play range: split at cue, unplayed parts faint / hidden, extension mode (core/line-clip.js) / 재생 구간 -->
-            <button id="btnSplitVoice" data-help="gliss.clip" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition">
+            <button id="btnSplitVoice" data-lvl="2" data-help="gliss.clip" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition">
               ✂ <span data-i18n="clip.split">Split</span>
             </button>
-            <button id="btnClipGhost" data-help="gliss.clip" class="fx-toggle is-active px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition" aria-pressed="true">
+            <button id="btnClipGhost" data-lvl="3" data-help="gliss.clip" class="fx-toggle is-active px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition" aria-pressed="true">
               ◌ <span data-i18n="clip.ghost">Unplayed parts</span>
             </button>
-            <label class="flex items-center gap-1 text-[11px] text-slate-400" data-help="gliss.clip">
+            <label class="flex items-center gap-1 text-[11px] text-slate-400" data-help="gliss.clip" data-lvl="3">
               <span data-i18n="clip.ext">Extend</span>
               <select id="selectClipExt" class="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200">
                 <option value="shape" data-i18n="clip.ext.shape">Shape</option>
                 <option value="tangent" data-i18n="clip.ext.tangent">Straight</option>
               </select>
             </label>
-            <label class="flex items-center gap-1 text-[11px] text-slate-400" data-help="gliss.sampleJoin">
+            <label class="flex items-center gap-1 text-[11px] text-slate-400" data-help="gliss.sampleJoin" data-lvl="3">
               <span data-i18n="sjoin.label">Sampler join</span>
               <select id="selectSampleJoin" class="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200">
                 <option value="restart" data-i18n="sjoin.restart">Restart each voice</option>
@@ -258,10 +306,8 @@
                 <option value="always" data-i18n="sjoin.always">Always continue</option>
               </select>
             </label>
-            <label class="flex items-center gap-1 text-[11px] text-slate-400">
-              <span data-i18n="legato.glide">Junction glide (ms)</span>
-              <input id="inputJoinGlide" type="number" min="0" max="200" step="1" value="12" class="w-14 px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 text-right font-mono text-[11px] text-slate-200" />
-            </label>
+            <!-- Legato Join block (ui/legato-rack.js, studioParams.glissando.legato), the same block as in every studio / 레가토 연결 블록 -->
+            <div id="glissLegatoHost" data-lvl="2" class="basis-full w-full"></div>
           </div>
         </div>
 
@@ -299,7 +345,7 @@
             <!-- Toolbar / 툴바 -->
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
-                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs" role="group" aria-label="View">
+                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs" role="group" aria-label="View" data-lvl="2">
                   <button id="btnViewPiano" class="px-2.5 py-1 rounded-md bg-sky-600 text-white font-semibold transition" aria-pressed="true">
                     🎹 <span data-i18n="view.piano">Piano-Roll</span>
                   </button>
@@ -308,7 +354,7 @@
                   </button>
                 </div>
 
-                <label class="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs">
+                <label class="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs" data-lvl="2">
                   <span class="text-slate-400 text-[11px]" data-i18n="view.grid">Grid</span>
                   <select id="selectGridSub" class="bg-transparent text-slate-200 font-mono text-xs focus:outline-none">
                     <option value="0">Off</option>
@@ -324,33 +370,37 @@
                 <button id="btnLocateMode" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="false" title="Drag curve body / endpoints to move & stretch">
                   ✥ <span data-i18n="view.locate">Locate</span>
                 </button>
-                <button id="btnSelectMode" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="false" title="Select a local time range of the active voice (drag on the canvas)">
+                <button id="btnSelectMode" data-lvl="2" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="false" title="Select a local time range of the active voice (drag on the canvas)">
                   ⬚ <span data-i18n="view.select">Select</span>
                 </button>
-                <button id="btnLocateSnap" class="fx-toggle is-active px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="true" title="Snap to semitone / 0.1 s">
+                <button id="btnLocateSnap" data-lvl="2" class="fx-toggle is-active px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="true" title="Snap to semitone / 0.1 s">
                   🧲 <span data-i18n="view.snap">Snap</span>
                 </button>
-                <button id="btnScrubAudio" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="false" title="Audition while dragging the playhead">
+                <select id="selectSnapMode" data-lvl="2" class="bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-xs text-slate-200" title="Snap mode">
+                  <option value="grid" data-i18n="view.snap.grid">Grid snap</option>
+                  <option value="curve" data-i18n="view.snap.curve">Curve snap</option>
+                </select>
+                <button id="btnScrubAudio" data-lvl="2" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="false" title="Audition while dragging the playhead">
                   🔊 <span data-i18n="view.scrub">Scrub</span>
                 </button>
-                <button id="btnShowDeriv" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="false" title="Overlay derivative f′(t)">
+                <button id="btnShowDeriv" data-lvl="3" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium transition" aria-pressed="false" title="Overlay derivative f′(t)">
                   📈 <span data-i18n="view.deriv">f′(t)</span>
                 </button>
               </div>
 
               <!-- Axis / proportional zoom / 축별 · 비례 줌 -->
               <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                <div class="flex items-center rounded-lg bg-slate-950 border border-slate-800 px-1.5 py-0.5 gap-1">
+                <div class="flex items-center rounded-lg bg-slate-950 border border-slate-800 px-1.5 py-0.5 gap-1" data-lvl="2">
                   <span class="text-[10px] font-semibold text-sky-400" data-i18n="zoom.pitch">Pitch</span>
                   <button id="btnPitchZoomOut" class="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold leading-none transition" title="Zoom out pitch (Y)">−</button>
                   <button id="btnPitchZoomIn" class="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold leading-none transition" title="Zoom in pitch (Y)">+</button>
                 </div>
-                <div class="flex items-center rounded-lg bg-slate-950 border border-slate-800 px-1.5 py-0.5 gap-1">
+                <div class="flex items-center rounded-lg bg-slate-950 border border-slate-800 px-1.5 py-0.5 gap-1" data-lvl="2">
                   <span class="text-[10px] font-semibold text-emerald-400" data-i18n="zoom.time">Time</span>
                   <button id="btnTimeZoomOut" class="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold leading-none transition" title="Zoom out time (X)">−</button>
                   <button id="btnTimeZoomIn" class="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold leading-none transition" title="Zoom in time (X)">+</button>
                 </div>
-                <div class="flex items-center rounded-lg bg-slate-950 border border-slate-800 px-1.5 py-0.5 gap-1">
+                <div class="flex items-center rounded-lg bg-slate-950 border border-slate-800 px-1.5 py-0.5 gap-1" data-lvl="3">
                   <span class="text-[10px] font-semibold text-violet-400" data-i18n="zoom.both">X+Y</span>
                   <button id="btnCornerZoomOut" class="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold leading-none transition" title="Proportional zoom out">−</button>
                   <button id="btnCornerZoomIn" class="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold leading-none transition" title="Proportional zoom in">+</button>
@@ -394,11 +444,11 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
                 <span class="text-xs font-bold text-emerald-400" data-i18n="gain.title">[function] Gain Envelope</span>
-                <div class="flex rounded-md bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group">
+                <div class="flex rounded-md bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" data-lvl="2">
                   <button id="btnGainModePoints" class="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold transition" aria-pressed="true"><span data-i18n="gain.points">Points</span></button>
                   <button id="btnGainModeEngine" class="px-2 py-0.5 rounded text-slate-400 hover:text-white font-medium transition" aria-pressed="false"><span data-i18n="gain.engine">Engine</span></button>
                 </div>
-                <div id="gainUnitGroup" class="flex items-center rounded-md bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Envelope unit">
+                <div id="gainUnitGroup" data-lvl="2" class="flex items-center rounded-md bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Envelope unit">
                   <button id="btnGainUnitAmp" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-white font-medium transition" aria-pressed="false"><span data-i18n="gain.unit.amp">Amp</span></button>
                   <button id="btnGainUnitDb" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-white font-medium transition" aria-pressed="false">dB</button>
                   <button id="btnGainUnitSone" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-white font-medium transition" aria-pressed="false">Sone</button>
@@ -440,16 +490,16 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
                 <span class="text-xs font-bold uppercase tracking-wider text-sky-400" data-i18n="engine.title">Curve Engine</span>
-                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Engine target">
+                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Engine target" data-lvl="2">
                   <button id="btnTargetCurve" class="px-2 py-0.5 rounded bg-sky-600 text-white font-semibold transition" aria-pressed="true"><span data-i18n="engine.targetCurve">Pitch</span></button>
                   <button id="btnTargetAmp" class="px-2 py-0.5 rounded text-slate-400 hover:text-white font-medium transition" aria-pressed="false"><span data-i18n="engine.targetAmp">Amplitude</span></button>
                 </div>
               </div>
               <div class="flex items-center gap-1.5">
-                <button id="btnReverse" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-xs font-medium transition" aria-pressed="false" title="f(1 − t)">
+                <button id="btnReverse" data-lvl="2" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-xs font-medium transition" aria-pressed="false" title="f(1 − t)">
                   ⇄ <span data-i18n="engine.reverse">Reverse</span>
                 </button>
-                <button id="btnInverse" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-xs font-medium transition" aria-pressed="false" title="1 − f(t)">
+                <button id="btnInverse" data-lvl="2" class="fx-toggle px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-xs font-medium transition" aria-pressed="false" title="1 − f(t)">
                   ⇅ <span data-i18n="engine.inverse">Inverse</span>
                 </button>
               </div>
@@ -480,14 +530,14 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-xs font-bold uppercase tracking-wider text-amber-400" data-i18n="pitch.title">Pitch &amp; Timing</span>
               <div class="flex flex-wrap items-center gap-1.5">
-                <button id="btnGroupApply" class="fx-toggle px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 text-[11px] font-medium transition" aria-pressed="false" title="Apply edits to all selected voices">
+                <button id="btnGroupApply" data-lvl="3" class="fx-toggle px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 text-[11px] font-medium transition" aria-pressed="false" title="Apply edits to all selected voices">
                   👥 <span data-i18n="pitch.groupApply">Group Apply</span>
                 </button>
-                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Frequency scale">
+                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Frequency scale" data-lvl="2">
                   <button id="btnScaleLog" class="px-2 py-0.5 rounded bg-amber-600 text-white font-semibold transition" aria-pressed="true"><span data-i18n="pitch.log">Log</span></button>
                   <button id="btnScaleLin" class="px-2 py-0.5 rounded text-slate-400 hover:text-white transition" aria-pressed="false"><span data-i18n="pitch.lin">Linear Hz</span></button>
                 </div>
-                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Audio target">
+                <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Audio target" data-lvl="3">
                   <button id="btnAudioPos" class="px-2 py-0.5 rounded bg-sky-600 text-white font-semibold transition" aria-pressed="true">f(t)</button>
                   <button id="btnAudioVel" class="px-2 py-0.5 rounded text-slate-400 hover:text-white transition" aria-pressed="false">f′(t)</button>
                 </div>
@@ -503,11 +553,11 @@
                 </div>
                 <input id="sliderF0Midi" type="range" min="21" max="108" step="1" value="48" class="w-full" aria-label="F0 MIDI" />
                 <div class="grid grid-cols-2 gap-1.5">
-                  <label class="flex flex-col gap-0.5">
+                  <label class="flex flex-col gap-0.5" data-lvl="2">
                     <span class="text-slate-400 text-[10px]">Hz</span>
                     <input id="inputF0Hz" type="number" step="0.01" min="15" max="16000" value="130.81" class="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-mono text-xs" />
                   </label>
-                  <label class="flex flex-col gap-0.5">
+                  <label class="flex flex-col gap-0.5" data-lvl="2">
                     <span class="text-slate-400 text-[10px]" data-i18n="pitch.fine">Fine (¢)</span>
                     <input id="inputF0Fine" type="number" step="1" min="-100" max="100" value="0" class="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-mono text-xs" />
                   </label>
@@ -521,11 +571,11 @@
                 </div>
                 <input id="sliderF1Midi" type="range" min="21" max="108" step="1" value="72" class="w-full accent-emerald" aria-label="F1 MIDI" />
                 <div class="grid grid-cols-2 gap-1.5">
-                  <label class="flex flex-col gap-0.5">
+                  <label class="flex flex-col gap-0.5" data-lvl="2">
                     <span class="text-slate-400 text-[10px]">Hz</span>
                     <input id="inputF1Hz" type="number" step="0.01" min="15" max="16000" value="523.25" class="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-mono text-xs" />
                   </label>
-                  <label class="flex flex-col gap-0.5">
+                  <label class="flex flex-col gap-0.5" data-lvl="2">
                     <span class="text-slate-400 text-[10px]" data-i18n="pitch.fine">Fine (¢)</span>
                     <input id="inputF1Fine" type="number" step="1" min="-100" max="100" value="0" class="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-mono text-xs" />
                   </label>
@@ -567,15 +617,18 @@
           <section id="timbreSection" class="bg-slate-900/90 border border-slate-800 rounded-xl p-3 flex flex-col gap-2.5">
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-bold uppercase tracking-wider text-violet-400" data-i18n="timbre.title">Additive Timbre</span>
-              <button id="btnTimbreGroup" data-help="gliss.timbreGroup" class="ml-auto px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-[11px] font-medium transition">
+              <button id="btnTimbreGroup" data-lvl="3" data-help="gliss.timbreGroup" class="ml-auto px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white text-[11px] font-medium transition">
                 👥 <span data-i18n="pitch.groupApply">Group Apply</span>
               </button>
               <div class="flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[11px]" role="group" aria-label="Timbre mode">
                 <button id="btnTimbreMix" class="px-2 py-0.5 rounded bg-violet-600 text-white font-semibold transition" aria-pressed="true"><span data-i18n="timbre.mix">Mix</span></button>
-                <button id="btnTimbreFunc" class="px-2 py-0.5 rounded text-slate-400 hover:text-white transition" aria-pressed="false">f(x)</button>
-                <button id="btnTimbreSample" class="px-2 py-0.5 rounded text-slate-400 hover:text-white transition" aria-pressed="false"><span data-i18n="timbre.sample">Sample</span></button>
+                <button id="btnTimbreFunc" data-lvl="2" class="px-2 py-0.5 rounded text-slate-400 hover:text-white transition" aria-pressed="false">f(x)</button>
+                <button id="btnTimbreSample" data-lvl="2" class="px-2 py-0.5 rounded text-slate-400 hover:text-white transition" aria-pressed="false"><span data-i18n="timbre.sample">Sample</span></button>
               </div>
             </div>
+
+            <!-- Mix presets (modules/timbre-spec.js TIMBRE_PRESETS, built in ui/panels.js) / 믹스 프리셋 -->
+            <div id="timbrePresetRow" data-help="gliss.timbrePreset" class="flex flex-wrap items-center gap-1"></div>
 
             <!-- 5-wave mixer / 5파형 슬라이더 -->
             <div id="timbreMixPanel" class="grid grid-cols-5 gap-2">
@@ -629,7 +682,7 @@
             <div id="timbreSamplePanel" class="hidden"></div>
 
             <!-- ADSR envelope (core/adsr.js) / ADSR 엔벨로프 -->
-            <div id="timbreAdsrPanel" data-help="gliss.adsr" class="flex flex-col gap-1.5 border-t border-slate-800 pt-2">
+            <div id="timbreAdsrPanel" data-lvl="2" data-help="gliss.adsr" class="flex flex-col gap-1.5 border-t border-slate-800 pt-2">
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <label class="flex items-center gap-1.5 text-[11px] font-semibold text-violet-300 cursor-pointer">
                   <input id="chkAdsrOn" type="checkbox" class="accent-violet-500 w-3.5 h-3.5" />
@@ -676,6 +729,7 @@
         </div>
       </section>
     </main>
+    </div>
   </div>
 
   <!-- App entry (ES module, zero-build) / 앱 진입점 -->

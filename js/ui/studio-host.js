@@ -98,6 +98,19 @@ export function activeTransport() {
   return id ? workspaces.get(id).transport : GLISS_TRANSPORT;
 }
 
+/**
+ * Move the cue (play start) to `sec`; a studio that is playing goes on from there. One rule for the time rulers of
+ * every timeline and the header's cue chip. / 큐(재생 시작점) 이동 — 재생 중이면 그 자리부터 계속
+ */
+export function seekCue(sec) {
+  const s = Math.max(0, Math.round((Number(sec) || 0) * 100) / 100);
+  const tp = activeTransport();
+  if (tp === GLISS_TRANSPORT) { gliss.setCueSec(s); return s; } // restarts its own pass when playing / 재생 중이면 자체 재시작
+  setTransport({ cueSec: s });
+  if (tp.isPlaying() && tp.playFrom) Promise.resolve(tp.playFrom(s)).catch((err) => console.error(err));
+  return s;
+}
+
 /** Stop every studio's audio (used on tab switch, Stop, Escape, project load). / 전체 정지 */
 export function stopAllAudio() {
   for (const w of workspaces.values()) { try { if (w.transport.isPlaying()) w.transport.stop(); } catch (err) { console.error(err); } }
@@ -136,6 +149,17 @@ export function isWorkspaceActive() {
 /** Render the mounted workspace. / 작업 공간 렌더링 */
 export function renderWorkspace(scopes) {
   mounted?.instance.render(scopes);
+}
+
+/**
+ * A live view frame (ui/live-view.js): only the studio's monitors. False = the studio has no renderLive (the caller
+ * then renders in full). / 라이브 보기 프레임: 스튜디오 모니터만 (renderLive가 없으면 false → 전체 렌더)
+ */
+export function renderWorkspaceLive() {
+  const inst = mounted?.instance;
+  if (typeof inst?.renderLive !== 'function') return false;
+  inst.renderLive();
+  return true;
 }
 
 /** Fit the workspace view (F key / Fit All). / 보기 맞춤 */

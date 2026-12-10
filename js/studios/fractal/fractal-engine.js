@@ -10,20 +10,38 @@
  *   cantor      generalised devil's staircase (m-adic, removal ratio gap)
  *   lsystem     string rewriting → pitch turtle, one voice per branch
  *   canon       Nørgård infinity series as a scale (prolation) canon, one voice per layer
+ *   seedSum     self-similar sum Σ aᵏ·g(bᵏx) of any Curve Engine curve g (Weierstrass: g = cos, Takagi: g = a straight line)
  *
  * bakeFractal(params) turns the document into dense MIDI / gain arrays at `bake.bakeRate`
  * points per second. The result is memoised by a signature of every shape-affecting field,
  * so playback and redraws only read the cache (getFractalBakeCount() exposes misses).
  * bakeFractal은 문서를 조밀한 MIDI/게인 배열로 굽고 시그니처로 캐시 — 재생·그리기는 조회만.
  *
+ * Generators are a registry (registerFractalGenerator): the bake, the lens, the signature and the racks ask the
+ * definition instead of branching on the mode, so a new generator is one registration.
+ * 생성기는 레지스트리 — 베이킹·렌즈·시그니처·랙이 모드 분기 대신 정의에 물어봄. 새 생성기 = 등록 한 번.
+ *
+ * Parameter envelopes: doc.env[id] is a lane of ui/envelope-window.js (the same lane as Chaos). A moving parameter
+ * θ(x) is read pointwise — y(x) = f(x; θ(x)) — with x the position along the line (0 … length s); the level
+ * envelope runs on the time of the piece.
+ * 파라미터 엔벨로프: doc.env[id] = 엔벨로프 레인 (카오스와 같은 레인). 움직이는 파라미터는 점마다 읽음 — y(x) = f(x; θ(x)).
+ *
  * No DOM, no Web Audio, no ui/* or audio/* imports.
  */
 
 import { clamp, createSeededRandom, rdpSimplify, roundTo, deepClone } from '../../core/math-utils.js';
+import { createDefaultCurveParams } from '../../core/state.js';
+import { evaluateCurveObjectY } from '../../modules/curve-engine.js';
+import { compileLane } from '../space/space-lanes.js'; // pure lane maths (curve → value) / 레인 계산 (순수)
+import { snapEdo, sanitizeEdo } from '../../modules/pitch-grid.js'; // N-TET (1–72 steps per octave) / N평균율
+import { widenDef, isWide, normalizeWideMap } from '../../core/wide-range.js'; // ×15 range / ×15 범위
+import { normalizeEnvLane, createEnvLane } from '../chaos/chaos-engine.js'; // the shared parameter-envelope lane / 공용 파라미터 엔벨로프 레인
 
-export const FRACTAL_MODES = Object.freeze(['fif', 'fbm', 'weierstrass', 'cantor', 'lsystem', 'canon']);
-export const CURVE_MODES = Object.freeze(['fif', 'fbm', 'weierstrass', 'cantor']);
-export const QUANTIZE_MODES = Object.freeze(['off', '12tet', 'scale']);
+// Filled by registerFractalGenerator (live lists: a generator registered later appears in them).
+// registerFractalGenerator가 채움 (나중에 등록한 생성기도 나타남)
+export const FRACTAL_MODES = [];
+export const CURVE_MODES = [];
+export const QUANTIZE_MODES = Object.freeze(['off', '12tet', 'edo', 'scale']); // edo = N-TET, `edo` steps per octave / N평균율
 export const SCALES = Object.freeze({
   major: [0, 2, 4, 5, 7, 9, 11],
   minor: [0, 2, 3, 5, 7, 8, 10],
@@ -33,6 +51,8 @@ export const SCALES = Object.freeze({
 });
 export const GAIN_SOURCES = Object.freeze(['fixed', 'slope']);
 export const FBM_METHODS = Object.freeze(['spectral', 'midpoint']);
+export const SEED_WRAPS = Object.freeze(['mirror', 'repeat']);
+export const FIF_BASES = Object.freeze(['points', 'curve']);
 
 export const MAX_LSYS_LENGTH = 200000; // symbols / 기호 수 상한
 export const MAX_LSYS_ITER = 8;
@@ -57,12 +77,17 @@ export function createDefaultFractalParams() {
     lo: 36,
     hi: 84,
     quantize: 'off',
+    edo: 24, // steps per octave when quantize = 'edo' (1–72) / 옥타브당 음 수
     scale: 'major',
     scaleRoot: 0,
     fif: {
       points: [{ x: 0, y: 0.2 }, { x: 0.3, y: 0.78 }, { x: 0.55, y: 0.35 }, { x: 0.8, y: 0.88 }, { x: 1, y: 0.45 }],
       d: [0.5, -0.4, 0.45, -0.35],
       depth: 6,
+      // base line: 'points' = the polyline through the points; 'curve' = the curve below, made fractal between the
+      // points' x positions (the default curve is the same polyline) / 기준선: 점들의 꺾은선, 또는 아래 곡선
+      base: 'points',
+      curve: { engine: 'custom', reverse: false, inverse: false, customPoints: [{ x: 0, y: 0.2, handles: [] }, { x: 0.3, y: 0.78, handles: [] }, { x: 0.55, y: 0.35, handles: [] }, { x: 0.8, y: 0.88, handles: [] }, { x: 1, y: 0.45, handles: [] }] },
     },
     fbm: { H: 0.5, octaves: 8, method: 'spectral' },
     weier: { a: 0.5, b: 3, terms: 10, takagi: false },
@@ -74,6 +99,9 @@ export function createDefaultFractalParams() {
     timbre: { sine: 0.7, tri: 0.3, saw: 0.1, sqr: 0, rich: 0.15 },
     voicesMax: 16,
     bake: { bakeRate: 200, tolerance: 0.004 },
+    // envelope of a parameter along the line: env[id] = lane (see fractalEnvDefs) / 파라미터 엔벨로프
+    env: {},
+    ...Object.fromEntries([...FRACTAL_GENERATORS.values()].filter((g) => g.defaults).map((g) => [g.section, g.defaults()])),
   };
 }
 
@@ -96,6 +124,7 @@ export function normalizeFractalParams(raw = {}) {
   p.lo = clamp(num(p.lo, 36), 12, 115);
   p.hi = clamp(num(p.hi, 84), p.lo + 1, 120);
   p.quantize = pick(p.quantize, QUANTIZE_MODES, 'off');
+  p.edo = sanitizeEdo(p.edo, 24);
   p.scale = Object.prototype.hasOwnProperty.call(SCALES, p.scale) ? p.scale : 'major';
   p.scaleRoot = Math.round(clamp(num(p.scaleRoot, 0), 0, 11));
 
@@ -110,6 +139,9 @@ export function normalizeFractalParams(raw = {}) {
   const dd = Array.isArray(p.fif.d) ? p.fif.d : [];
   p.fif.d = Array.from({ length: pts.length - 1 }, (_, i) => clamp(num(dd[i], 0), -0.95, 0.95));
   p.fif.depth = Math.round(clamp(num(p.fif.depth, 6), 0, 14));
+  p.fif.base = pick(p.fif.base, FIF_BASES, 'points');
+  const fc = p.fif.curve;
+  if (!(fc && typeof fc === 'object' && typeof fc.engine === 'string' && (fc.engine !== 'custom' || (Array.isArray(fc.customPoints) && fc.customPoints.length >= 2)))) p.fif.curve = deepClone(d.fif.curve);
 
   p.fbm.H = clamp(num(p.fbm.H, 0.5), 0.05, 0.95);
   p.fbm.octaves = Math.round(clamp(num(p.fbm.octaves, 8), 1, 12));
@@ -139,7 +171,7 @@ export function normalizeFractalParams(raw = {}) {
 
   p.canon.layers = Math.round(clamp(num(p.canon.layers, 5), 1, 8));
   p.canon.ratio = clamp(num(p.canon.ratio, 0.5), 0.2, 0.95);
-  p.canon.subject = pick(p.canon.subject, ['norgard', 'custom'], 'norgard');
+  p.canon.subject = pick(p.canon.subject, CANON_SUBJECTS, 'norgard');
   p.canon.customIntervals = (Array.isArray(p.canon.customIntervals) ? p.canon.customIntervals : [0]).map((x) => clamp(num(x, 0), -24, 24)).slice(0, 64);
   if (!p.canon.customIntervals.length) p.canon.customIntervals = [0];
   p.canon.baseNote = clamp(num(p.canon.baseNote, 55), 12, 115);
@@ -160,6 +192,33 @@ export function normalizeFractalParams(raw = {}) {
   p.voicesMax = Math.round(clamp(num(p.voicesMax, 16), 1, MAX_FRACTAL_VOICES));
   p.bake.bakeRate = Math.round(clamp(num(p.bake.bakeRate, 200), 50, 800));
   p.bake.tolerance = clamp(num(p.bake.tolerance, 0.004), 0.0005, 0.05);
+  // generators that bring their own part of the document / 문서의 자기 부분을 가져오는 생성기
+  for (const g of FRACTAL_GENERATORS.values()) {
+    if (!g.defaults) continue;
+    const merged = { ...g.defaults(), ...(src[g.section] && typeof src[g.section] === 'object' ? deepClone(src[g.section]) : {}) };
+    p[g.section] = g.normalize ? g.normalize(merged) : merged;
+  }
+  // ×15 ranges: a ticked parameter takes its stored value back within the wide range (the clamps above use the
+  // slider's range) / ×15: 체크한 파라미터는 저장 값을 넓은 범위 안에서 되찾음 (위의 정리는 슬라이더 범위)
+  const wide = normalizeWideMap(src.wide);
+  if (Object.keys(wide).length) p.wide = wide; else delete p.wide;
+  if (p.wide) {
+    for (const def of fractalEnvDefs(p)) {
+      if (!p.wide[def.id]) continue;
+      let v = src;
+      for (const k of def.path) v = v?.[k];
+      if (v !== null && v !== '' && Number.isFinite(Number(v))) setParamValue(p, def, clamp(Number(v), def.min, def.max));
+    }
+  }
+  // parameter envelopes: only lanes of parameters that exist are kept / 존재하는 파라미터의 레인만 유지
+  const env = {};
+  if (src.env && typeof src.env === 'object') {
+    for (const def of allEnvDefs(p)) {
+      const raw = src.env[def.id];
+      if (raw && typeof raw === 'object') env[def.id] = normalizeEnvLane(def, raw);
+    }
+  }
+  p.env = env;
   return p;
 }
 
@@ -219,6 +278,39 @@ export function fifEval(points, maps, x, depth) {
   const m = maps[k];
   const u = clamp((x - m.e) / m.a, points[0].x, points[points.length - 1].x);
   return m.c * u + m.d * fifEval(points, maps, u, depth - 1) + m.f;
+}
+
+/**
+ * FIF on a base curve (the α-fractal function of f): between the nodes xs the curve f is perturbed by scaled copies
+ * of the whole line minus the chord b through f's two ends,
+ *   g_n(x) = f(x) + dₖ·(g_{n−1}(u) − b(u)),  u = (x − x_{k−1}) / (x_k − x_{k−1}),  g₀ = f.
+ * Every iterate meets f at the nodes; d = 0 is f itself; with f = the polyline through the points this is fifEval.
+ * 기준 곡선 위의 FIF (f의 α-프랙탈 함수): 노드 사이에서 f에 전체 선(현 b를 뺀 것)의 축소 사본을 더함. 노드에서는 항상 f와 만남.
+ * @param {(x: number) => number} f  base curve on [0, 1]
+ * @param {number[]} xs  nodes, xs[0] = 0 … xs[N] = 1
+ * @param {number[]} d   vertical factors, |dₖ| < 1
+ * @param {number} f0    f(0)
+ * @param {number} f1    f(1)
+ */
+export function fifCurveEval(f, xs, d, x, depth, f0 = f(0), f1 = f(1)) {
+  if (depth <= 0) return f(x);
+  const N = xs.length - 1;
+  let k = N - 1;
+  for (let i = 0; i < N; i++) if (x <= xs[i + 1]) { k = i; break; }
+  const u = clamp((x - xs[k]) / Math.max(1e-12, xs[k + 1] - xs[k]), 0, 1);
+  return f(x) + (d[k] || 0) * (fifCurveEval(f, xs, d, u, depth - 1, f0, f1) - (f0 + u * (f1 - f0)));
+}
+
+let baseMemo = { key: '', fn: null };
+/** The FIF base curve of a document as f(x), x ∈ [0, 1] (tabulated; the last one is remembered). / 문서의 FIF 기준 곡선 */
+export function fifBaseFn(p) {
+  const key = JSON.stringify(p.fif.curve);
+  if (baseMemo.key !== key) {
+    const tab = seedTable(p.fif.curve);
+    const N = tab.length - 1;
+    baseMemo = { key, fn: (x) => { const s = clamp(x, 0, 1) * N; const i = Math.min(N - 1, Math.floor(s)); return tab[i] + (tab[i + 1] - tab[i]) * (s - i); } };
+  }
+  return baseMemo.fn;
 }
 
 /** Box dimension of a FIF graph: D solves Σ|dₖ|aₖ^(D−1) = 1 when Σ|dₖ| > 1, else 1. */
@@ -285,11 +377,62 @@ export function fbmSpectralLevels(H, levels, seed, n, x0 = 0, x1 = 1) {
 }
 
 /**
+ * Spectral fBm with a Hurst exponent that moves along the line (multifractional): the same phases as
+ * fbmSpectralLevels, the amplitude of harmonic k read pointwise, Aₖ(x) = k^−(H(x)+½). The amplitude is worked
+ * out at ≤ 513 knots and joined by straight lines (H(x) is an envelope: it has no finer detail).
+ * 선을 따라 움직이는 H (다중 분수): 위상은 같고, 배음 k의 진폭을 점마다 Aₖ(x) = k^−(H(x)+½)로.
+ * @param {(x: number) => number} Hfn  H at x ∈ [0, 1]
+ */
+export function fbmSpectralLevelsVar(Hfn, levels, seed, n, x0 = 0, x1 = 1) {
+  const rng = createSeededRandom((seed * 2654435761) >>> 0 || 1);
+  const kMax = 2 ** levels - 1;
+  const phase = new Float64Array(kMax + 1);
+  for (let k = 1; k <= kMax; k++) phase[k] = 2 * Math.PI * rng();
+  const K = Math.min(n, 513);
+  const Hk = new Float64Array(K);
+  for (let q = 0; q < K; q++) Hk[q] = Hfn(x0 + ((x1 - x0) * q) / (K - 1));
+  const idx = new Int32Array(n);
+  const fr = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const u = (i / (n - 1)) * (K - 1);
+    const q = Math.min(K - 2, Math.floor(u));
+    idx[i] = q;
+    fr[i] = u - q;
+  }
+  const Ak = new Float64Array(K);
+  const acc = new Float64Array(n);
+  const out = [];
+  for (let j = 0; j < levels; j++) {
+    for (let k = 2 ** j; k < 2 ** (j + 1); k++) {
+      const lk = Math.log(k);
+      for (let q = 0; q < K; q++) Ak[q] = Math.exp(-(Hk[q] + 0.5) * lk);
+      const w = 2 * Math.PI * k;
+      const dth = (w * (x1 - x0)) / (n - 1);
+      const cd = Math.cos(dth);
+      const sd = Math.sin(dth);
+      let c = Math.cos(w * x0 + phase[k]);
+      let s = Math.sin(w * x0 + phase[k]);
+      for (let i = 0; i < n; i++) {
+        const q = idx[i];
+        acc[i] += (Ak[q] + fr[i] * (Ak[q + 1] - Ak[q])) * c;
+        const c2 = c * cd - s * sd;
+        s = s * cd + c * sd;
+        c = c2;
+      }
+    }
+    out.push(Float64Array.from(acc));
+  }
+  return out;
+}
+
+/**
  * Midpoint displacement fBm: level j has 2^(j+1) + 1 knots, each new midpoint displaced by
  * σⱼ = 2^(−(j+1)H)·√(1 − 2^(2H−2)). The gaussian stream is consumed in order, so level j+1
  * keeps every knot of level j. / 중점 변위: 레벨 j+1은 레벨 j의 모든 매듭을 유지
+ * `Hfn` (optional): H at x ∈ [0, 1] — each midpoint is displaced with the H of its own place.
+ * The arrays cover x ∈ [x0, x1] of the line. / Hfn: 중점마다 그 자리의 H로 변위. 배열은 선의 [x0, x1] 구간.
  */
-export function fbmMidpointLevels(H, levels, seed, n) {
+export function fbmMidpointLevels(H, levels, seed, n, x0 = 0, x1 = 1, Hfn = null) {
   const rng = createSeededRandom((seed * 2246822519) >>> 0 || 1);
   let knots = [0, gaussian(rng)];
   const out = [];
@@ -299,14 +442,16 @@ export function fbmMidpointLevels(H, levels, seed, n) {
     const next = new Array(knots.length * 2 - 1);
     for (let i = 0; i < knots.length - 1; i++) {
       next[2 * i] = knots[i];
-      next[2 * i + 1] = 0.5 * (knots[i] + knots[i + 1]) + sigma * gaussian(rng);
+      let sg = sigma;
+      if (Hfn) { const h = Hfn((2 * i + 1) / (next.length - 1)); sg = Math.pow(2, -(j + 1) * h) * Math.sqrt(Math.max(1e-9, 1 - Math.pow(2, 2 * h - 2))); }
+      next[2 * i + 1] = 0.5 * (knots[i] + knots[i + 1]) + sg * gaussian(rng);
     }
     next[next.length - 1] = knots[knots.length - 1];
     knots = next;
     const arr = new Float64Array(n);
     const segs = knots.length - 1;
     for (let i = 0; i < n; i++) {
-      const u = (i / (n - 1)) * segs;
+      const u = (x0 + ((x1 - x0) * i) / (n - 1)) * segs;
       const s = Math.min(segs - 1, Math.floor(u));
       arr[i] = knots[s] + (u - s) * (knots[s + 1] - knots[s]);
     }
@@ -371,6 +516,17 @@ export function weierLevels(a, b, takagi, levels, n, x0 = 0, x1 = 1) {
   const out = [];
   for (let k = 0; k < levels; k++) {
     for (let i = 0; i < n; i++) acc[i] += weierTerm(k, x0 + ((x1 - x0) * i) / (n - 1), a, b, takagi);
+    out.push(Float64Array.from(acc));
+  }
+  return out;
+}
+
+/** The same partial sums with a and b read pointwise (one value per sample). / a, b를 표본마다 읽는 부분합 */
+export function weierLevelsVar(aArr, bArr, takagi, levels, n, x0 = 0, x1 = 1) {
+  const acc = new Float64Array(n);
+  const out = [];
+  for (let k = 0; k < levels; k++) {
+    for (let i = 0; i < n; i++) acc[i] += weierTerm(k, x0 + ((x1 - x0) * i) / (n - 1), aArr[i], bArr[i], takagi);
     out.push(Float64Array.from(acc));
   }
   return out;
@@ -479,7 +635,10 @@ export function reflectInto(m, lo, hi) {
  * Voices beyond `cap` are counted (branches) but not recorded.
  * 음고 거북이: 전진 문자는 시간 전진·음고 이동, +/−는 기울기 변경, [ ]는 분기 → 새 보이스.
  */
-export function interpretLSystem(str, { stepSec = 0.6, angle = 3, glide = true, startNote = 60, lo = 36, hi = 84, cap = MAX_FRACTAL_VOICES } = {}) {
+export function interpretLSystem(str, { stepSec = 0.6, angle = 3, glide = true, startNote = 60, lo = 36, hi = 84, cap = MAX_FRACTAL_VOICES, at = null } = {}) {
+  // `at` (optional): { step, angle, lo, hi } — each null or (t in s) => value, a setting that follows an envelope over
+  // the piece; read at the turtle's time when it moves / turns. / 엔벨로프를 따르는 설정: 거북이의 시각에서 읽음
+  const val = (fn, c, tt) => (fn ? fn(tt) : c);
   const voices = [{ pts: [{ t: 0, m: startNote }], depth: 0, forward: 0 }];
   const branchPoints = [];
   let st = { t: 0, m: startNote, h: 0, v: 0 };
@@ -489,19 +648,20 @@ export function interpretLSystem(str, { stepSec = 0.6, angle = 3, glide = true, 
   const rec = (vi) => vi >= 0 && vi < cap;
   for (const ch of str) {
     if (isForward(ch)) {
-      const target = reflectInto(st.m + st.h, lo, hi);
-      const t1 = st.t + stepSec;
+      const step = val(at?.step, stepSec, st.t);
+      const target = reflectInto(st.m + st.h, val(at?.lo, lo, st.t), val(at?.hi, hi, st.t));
+      const t1 = st.t + step;
       if (rec(st.v)) {
         const pts = voices[st.v].pts;
-        if (!glide) pts.push({ t: st.t + Math.min(STEP_GLIDE_SEC, stepSec * 0.5), m: target });
+        if (!glide) pts.push({ t: st.t + Math.min(STEP_GLIDE_SEC, step * 0.5), m: target });
         pts.push({ t: t1, m: target });
         voices[st.v].forward++;
       }
       st.t = t1;
       st.m = target;
       if (t1 > maxT) maxT = t1;
-    } else if (ch === '+') st.h += angle;
-    else if (ch === '-') st.h -= angle;
+    } else if (ch === '+') st.h += val(at?.angle, angle, st.t);
+    else if (ch === '-') st.h -= val(at?.angle, angle, st.t);
     else if (ch === '|') st.h = -st.h;
     else if (ch === '[') {
       stack.push(st);
@@ -535,13 +695,38 @@ export function norgardSeries(count) {
  * transposed by k·layerTranspose. Each layer fills `length` seconds.
  * 층 k: 시간 ×r^k, 음정 ×r^k, k·layerTranspose 이조. 각 층은 length초를 채움.
  */
-export function buildCanonLayers(c, length) {
+export const CANON_SUBJECTS = Object.freeze(['norgard', 'thueMorse', 'ruler', 'custom']);
+
+/** Thue–Morse: t(n) = parity of the 1-bits of n → 0, 1, 1, 0, 1, 0, 0, 1, … (every 2nd term is the series itself). / 투에–모스 */
+export function thueMorseSeries(count) {
+  const a = new Array(Math.max(0, count)).fill(0);
+  for (let i = 1; i < count; i++) a[i] = a[i >> 1] ^ (i & 1);
+  return a;
+}
+
+/** Ruler series: how often n + 1 divides by 2 → 0, 1, 0, 2, 0, 1, 0, 3, … (every 2nd term is the series + 1). / 눈금자 급수 */
+export function rulerSeries(count) {
+  const a = new Array(Math.max(0, count)).fill(0);
+  for (let i = 0; i < count; i++) { let n = i + 1; let v = 0; while (n % 2 === 0) { n /= 2; v++; } a[i] = v; }
+  return a;
+}
+
+/** The interval series of a canon subject. / 캐논 주제의 음정 급수 */
+export function canonSeries(c, count) {
+  if (c.subject === 'custom') return Array.from({ length: count }, (_, i) => c.customIntervals[i % c.customIntervals.length]);
+  if (c.subject === 'thueMorse') return thueMorseSeries(count).map((v) => v * 2); // two steps apart, so the layers stay audible / 층이 들리도록 두 단계
+  if (c.subject === 'ruler') return rulerSeries(count);
+  return norgardSeries(count);
+}
+
+export function buildCanonLayers(c, length, at = null) {
+  if (at && Object.values(at).some(Boolean)) return buildMovingCanonLayers(c, length, at);
   const layers = [];
   for (let k = 0; k < c.layers; k++) {
     const rk = Math.pow(c.ratio, k);
     const dur = c.noteSec * rk;
     const count = Math.max(1, Math.min(MAX_CANON_NOTES, Math.ceil(length / dur)));
-    const series = c.subject === 'custom' ? Array.from({ length: count }, (_, i) => c.customIntervals[i % c.customIntervals.length]) : norgardSeries(count);
+    const series = canonSeries(c, count);
     const base = c.baseNote + k * c.layerTranspose;
     const pts = [];
     for (let i = 0; i < count; i++) {
@@ -558,13 +743,46 @@ export function buildCanonLayers(c, length) {
   return layers;
 }
 
+/**
+ * The canon with settings that follow envelopes over the piece: `at` = { ratio, baseNote, step, noteSec, transpose },
+ * each null or (t in s) => value. Note i of layer k starts at t₀ and reads every setting there:
+ * dur = noteSec(t₀)·ratio(t₀)^k, m = baseNote(t₀) + k·transpose(t₀) + step(t₀)·ratio(t₀)^k·series[i].
+ * 엔벨로프를 따르는 캐논: 층 k의 음 i는 시작 시각 t₀에서 모든 설정을 읽음.
+ */
+function buildMovingCanonLayers(c, length, at) {
+  const v = (fn, d, tt) => (fn ? fn(tt) : d);
+  const layers = [];
+  for (let k = 0; k < c.layers; k++) {
+    const series = canonSeries(c, MAX_CANON_NOTES);
+    const pts = [];
+    let t0 = 0;
+    let i = 0;
+    let durSum = 0;
+    while (i < MAX_CANON_NOTES && t0 < length - 1e-9) {
+      const rk = Math.pow(v(at.ratio, c.ratio, t0), k);
+      const dur = Math.max(0.005, v(at.noteSec, c.noteSec, t0) * rk);
+      const t1 = Math.min(length, t0 + dur);
+      const m = v(at.baseNote, c.baseNote, t0) + k * v(at.transpose, c.layerTranspose, t0) + v(at.step, c.stepSemitones, t0) * rk * series[i];
+      if (i === 0) pts.push({ t: 0, m });
+      else pts.push({ t: Math.min(t1, t0 + Math.min(STEP_GLIDE_SEC, dur * 0.25)), m });
+      pts.push({ t: t1, m });
+      durSum += t1 - t0;
+      t0 = t1;
+      i++;
+    }
+    layers.push({ pts, layer: k, notes: i, noteSec: i ? durSum / i : c.noteSec });
+  }
+  return layers;
+}
+
 // --------------------------------------------------------------------------
 // Pitch / gain mapping & analysis / 음고·게인 매핑과 분석
 // --------------------------------------------------------------------------
 
 /** Nearest pitch for the quantizer. / 양자화 */
-export function quantizeMidi(m, mode, scale = 'major', root = 0) {
+export function quantizeMidi(m, mode, scale = 'major', root = 0, edo = 24) {
   if (mode === '12tet') return Math.round(m);
+  if (mode === 'edo') return snapEdo(m, edo, root); // N-TET from the root / 으뜸음 기준 N평균율
   if (mode !== 'scale') return m;
   const pcs = SCALES[scale] || SCALES.major;
   let best = Math.round(m);
@@ -625,13 +843,8 @@ export function rmsDiff(a, b) {
 
 /** Maximum refinement level of the current mode (fif depth, fBm octaves−1, terms−1, cantor depth). */
 export function maxLevelFor(p) {
-  switch (p.mode) {
-    case 'fif': return p.fif.depth;
-    case 'fbm': return p.fbm.octaves - 1;
-    case 'weierstrass': return p.weier.terms - 1;
-    case 'cantor': return p.cantor.depth;
-    default: return 0;
-  }
+  const g = FRACTAL_GENERATORS.get(p.mode);
+  return g?.kind === 'curve' ? g.maxLevel(p) : 0;
 }
 
 /** Refinement levels actually used (clamped, unique, ≤ 12, ≤ voicesMax). / 실제 사용 레벨 */
@@ -660,49 +873,448 @@ function hslHex(h, s, l) {
 const VOICE_PALETTE = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#f472b6', '#f87171', '#22d3ee', '#a3e635'];
 
 // --------------------------------------------------------------------------
+// Generator registry / 생성기 레지스트리 — adding a generator = one registerFractalGenerator() call
+// --------------------------------------------------------------------------
+
+/**
+ * @typedef {object} FractalGenerator
+ * @property {string} id            mode id (document field `mode`)
+ * @property {'curve'|'voices'} kind  curve: one function y(x) with refinement levels; voices: builds its own voices
+ * @property {string} section       key of its part of the document (p[section])
+ * @property {string} short         short voice name
+ * @property {(p) => Array<{id, min, max, step}>} params  continuous parameters that can follow an envelope
+ *                                  (id = dotted path into the document, e.g. 'fbm.H')
+ * curve:  maxLevel(p), sample(p, levels, n, x0, x1, at) → { arrays, used } (raw values; at(id) → null | (x) => value),
+ *         norm: 'range' (scaled by the full curve's lowest / highest) | 'unit' (already 0 … 1),
+ *         theoryDimension(p) → number | null, optional boxJMax(p, used), analyse(p, yFull, used, n, analysis)
+ * voices: bake(p, ctx) → { branchPoints? } (pushes ctx.voices; ctx = { info, voices, analysis, rate0, finishMidi, at };
+ *         at(id) → null | (x ∈ [0, 1] of the length) => value, as for the curves), optional usesRange: true = the
+ *         pitch range (lo / hi) shapes its voices, so it can follow an envelope too
+ * optional: defaults() / normalize(section) for a generator that brings its own part of the document.
+ */
+export const FRACTAL_GENERATORS = new Map();
+const RESERVED_SECTIONS = new Set(['mode', 'preset', 'seed', 'length', 'lo', 'hi', 'quantize', 'edo', 'scale', 'scaleRoot', 'fif', 'fbm', 'weier', 'cantor', 'lsys', 'canon', 'refine', 'gain', 'timbre', 'voicesMax', 'bake', 'env']);
+
+export function registerFractalGenerator(def) {
+  const errs = [];
+  if (!def || typeof def.id !== 'string' || !def.id) errs.push('id');
+  if (!['curve', 'voices'].includes(def?.kind)) errs.push('kind');
+  if (typeof def?.section !== 'string') errs.push('section');
+  if (typeof def?.params !== 'function') errs.push('params');
+  if (def?.kind === 'curve' && (typeof def.sample !== 'function' || typeof def.maxLevel !== 'function')) errs.push('sample / maxLevel');
+  if (def?.kind === 'voices' && typeof def.bake !== 'function') errs.push('bake');
+  // its own part of the document must not take the name of a shared field (seed, length, gain …) / 문서의 공용 필드 이름은 쓸 수 없음
+  if (def?.defaults && RESERVED_SECTIONS.has(def.section)) errs.push(`section "${def.section}" (reserved)`);
+  if (errs.length) throw new TypeError(`registerFractalGenerator: invalid ${errs.join(', ')}`);
+  const fresh = !FRACTAL_GENERATORS.has(def.id);
+  FRACTAL_GENERATORS.set(def.id, Object.freeze({ short: def.id, norm: 'unit', theoryDimension: () => null, ...def }));
+  if (fresh) {
+    FRACTAL_MODES.push(def.id);
+    if (def.kind === 'curve') CURVE_MODES.push(def.id);
+  }
+  return def.id;
+}
+
+export const getFractalGenerator = (id) => FRACTAL_GENERATORS.get(id) || null;
+
+/** Take a generator out again (documents that name it fall back to the first mode). / 생성기 등록 해제 */
+export function unregisterFractalGenerator(id) {
+  if (!FRACTAL_GENERATORS.delete(id)) return false;
+  for (const list of [FRACTAL_MODES, CURVE_MODES]) { const i = list.indexOf(id); if (i >= 0) list.splice(i, 1); }
+  return true;
+}
+
+/** x of sample i of n over [x0, x1]. / 표본 i의 x */
+const xAt = (i, n, x0, x1) => x0 + ((x1 - x0) * i) / (n - 1);
+/** A parameter per sample: the envelope's value, or the constant. / 표본마다의 파라미터 값 */
+function perSample(fn, constant, n, x0, x1) {
+  const a = new Float64Array(n);
+  if (!fn) { a.fill(constant); return a; }
+  for (let i = 0; i < n; i++) a[i] = fn(xAt(i, n, x0, x1));
+  return a;
+}
+
+registerFractalGenerator({
+  id: 'fif', kind: 'curve', section: 'fif', short: 'FIF', norm: 'unit',
+  params: (p) => p.fif.d.map((_, i) => ({ id: `fif.d.${i}`, min: -0.95, max: 0.95, step: 0.01 })),
+  maxLevel: (p) => p.fif.depth,
+  sample(p, levels, n, x0, x1, at) {
+    const pts = p.fif.points;
+    const dFns = p.fif.d.map((_, k) => at(`fif.d.${k}`));
+    const arrays = levels.map(() => new Float64Array(n));
+    if (p.fif.base === 'curve') {
+      // the curve made fractal between the points' x positions (their heights are not used) / 점의 x 위치 사이에서 곡선을 프랙탈화 (점 높이는 쓰지 않음)
+      const f = fifBaseFn(p);
+      const xs = pts.map((q) => q.x);
+      const f0 = f(0);
+      const f1 = f(1);
+      const d = p.fif.d.slice();
+      const moving = dFns.some(Boolean);
+      for (let i = 0; i < n; i++) {
+        const x = xAt(i, n, x0, x1);
+        if (moving) for (let k = 0; k < d.length; k++) if (dFns[k]) d[k] = dFns[k](x);
+        for (let q = 0; q < levels.length; q++) arrays[q][i] = fifCurveEval(f, xs, d, x, levels[q], f0, f1);
+      }
+    } else if (!dFns.some(Boolean)) {
+      const maps = fifMaps(pts, p.fif.d);
+      levels.forEach((L, q) => { const a = arrays[q]; for (let i = 0; i < n; i++) a[i] = fifEval(pts, maps, xAt(i, n, x0, x1), L); });
+    } else {
+      // the maps of the vertical factors at this x / 이 x에서의 수직 축척으로 만든 사상
+      const d = p.fif.d.slice();
+      for (let i = 0; i < n; i++) {
+        const x = xAt(i, n, x0, x1);
+        for (let k = 0; k < d.length; k++) if (dFns[k]) d[k] = dFns[k](x);
+        const maps = fifMaps(pts, d);
+        for (let q = 0; q < levels.length; q++) arrays[q][i] = fifEval(pts, maps, x, levels[q]);
+      }
+    }
+    return { arrays, used: Math.max(...levels) + 1 };
+  },
+  theoryDimension: (p) => fifTheoryDimension(p.fif.points, p.fif.d),
+});
+
+registerFractalGenerator({
+  id: 'fbm', kind: 'curve', section: 'fbm', short: 'fBm', norm: 'range',
+  params: () => [{ id: 'fbm.H', min: 0.05, max: 0.95, step: 0.01 }],
+  maxLevel: (p) => p.fbm.octaves - 1,
+  sample(p, levels, n, x0, x1, at) {
+    const maxLevel = Math.max(...levels);
+    const Hfn = at('fbm.H');
+    if (p.fbm.method === 'midpoint') {
+      const all = fbmMidpointLevels(p.fbm.H, maxLevel + 1, p.seed, n, x0, x1, Hfn);
+      return { arrays: levels.map((L) => all[L]), used: maxLevel + 1 };
+    }
+    // highest harmonic 2^(L+1) − 1 must fit the resolution / 최고 배음은 해상도 안에
+    const spu = (n - 1) / Math.max(1e-9, x1 - x0);
+    let usable = maxLevel + 1;
+    while (usable > 1 && 2 ** usable > spu / 3) usable--;
+    const all = Hfn ? fbmSpectralLevelsVar(Hfn, usable, p.seed, n, x0, x1) : fbmSpectralLevels(p.fbm.H, usable, p.seed, n, x0, x1);
+    return { arrays: levels.map((L) => all[Math.min(L, usable - 1)]), used: usable };
+  },
+  theoryDimension: (p) => 2 - p.fbm.H,
+  boxJMax: (p, used) => used + 1,
+  analyse(p, yFull, used, n, analysis) { analysis.H = estimateHurst(yFull, [2, 4, 8, 16].map((k) => Math.max(1, Math.round((k * (n - 1)) / 2 ** (used + 2))))); },
+  resolutionWarning: true,
+});
+
+registerFractalGenerator({
+  id: 'weierstrass', kind: 'curve', section: 'weier', short: 'Weierstrass', norm: 'range',
+  params: () => [{ id: 'weier.a', min: 0.05, max: 0.95, step: 0.01 }, { id: 'weier.b', min: 1.1, max: 9, step: 0.1 }],
+  maxLevel: (p) => p.weier.terms - 1,
+  sample(p, levels, n, x0, x1, at) {
+    const maxLevel = Math.max(...levels);
+    const spu = (n - 1) / Math.max(1e-9, x1 - x0);
+    const aFn = at('weier.a');
+    const bFn = p.weier.takagi ? null : at('weier.b'); // the Takagi sum has no b / 다카기 합에는 b가 없음
+    if (!aFn && !bFn) {
+      const usable = weierUsableTerms(maxLevel + 1, p.weier.b, p.weier.takagi, spu);
+      const all = weierLevels(p.weier.a, p.weier.b, p.weier.takagi, usable, n, x0, x1);
+      return { arrays: levels.map((L) => all[Math.min(L, usable - 1)]), used: usable };
+    }
+    const aArr = perSample(aFn, p.weier.a, n, x0, x1);
+    const bArr = perSample(bFn, p.weier.b, n, x0, x1);
+    let bMax = 0;
+    for (const v of bArr) if (v > bMax) bMax = v;
+    const usable = weierUsableTerms(maxLevel + 1, bMax, p.weier.takagi, spu); // the fastest b sets the limit / 가장 빠른 b가 한계
+    const all = weierLevelsVar(aArr, bArr, p.weier.takagi, usable, n, x0, x1);
+    return { arrays: levels.map((L) => all[Math.min(L, usable - 1)]), used: usable };
+  },
+  theoryDimension: (p) => weierTheoryDimension(p.weier.a, p.weier.b, p.weier.takagi),
+  boxJMax: (p, used) => Math.ceil(Math.log2(Math.pow(p.weier.takagi ? 2 : p.weier.b, used))) + 1,
+  resolutionWarning: true,
+});
+
+registerFractalGenerator({
+  id: 'cantor', kind: 'curve', section: 'cantor', short: 'Cantor', norm: 'unit',
+  params: () => [{ id: 'cantor.gap', min: 0.02, max: 0.9, step: 0.01 }],
+  maxLevel: (p) => p.cantor.depth,
+  sample(p, levels, n, x0, x1, at) {
+    const gFn = at('cantor.gap');
+    const arrays = levels.map((L) => {
+      const a = new Float64Array(n);
+      for (let i = 0; i < n; i++) { const x = xAt(i, n, x0, x1); a[i] = cantorF(x, p.cantor.div, gFn ? gFn(x) : p.cantor.gap, L); }
+      return a;
+    });
+    return { arrays, used: Math.max(...levels) + 1 };
+  },
+  theoryDimension: () => 1,
+});
+
+// --------------------------------------------------------------------------
+// Seed sum / 씨앗 합: y(x) = Σₖ aᵏ·g(bᵏx), g = any Curve Engine curve on [0, 1] made periodic
+// --------------------------------------------------------------------------
+
+const SEED_N = 4096;
+const CURVE_DEFAULTS = createDefaultCurveParams();
+
+/** The default seed: a skewed bump (up fast, down slowly). / 기본 씨앗: 기울어진 봉우리 */
+const defaultSeedCurve = () => ({ engine: 'custom', reverse: false, inverse: false, customPoints: [{ x: 0, y: 0, handles: [] }, { x: 0.3, y: 1, handles: [] }, { x: 1, y: 0.15, handles: [] }] });
+
+/** g(u), u ∈ [0, 1], of a curve-engine object as a table of SEED_N + 1 values. / 곡선 엔진 객체의 g(u) 표 */
+export function seedTable(curve) {
+  const obj = { ...CURVE_DEFAULTS, engine: 'custom', reverse: false, inverse: false, ...(curve || {}) };
+  const tab = new Float64Array(SEED_N + 1);
+  for (let i = 0; i <= SEED_N; i++) {
+    const y = evaluateCurveObjectY(obj, i / SEED_N, { regions: false });
+    tab[i] = Number.isFinite(y) ? y : 0;
+  }
+  return tab;
+}
+
+/**
+ * The seed made periodic. 'repeat': g runs once per unit of u and starts again (a jump where g(1) ≠ g(0)).
+ * 'mirror': forward over one unit, backward over the next (period 2) — continuous for every g.
+ * 씨앗의 주기화. repeat: 단위마다 처음부터 (g(1) ≠ g(0)이면 도약). mirror: 한 단위 앞으로, 다음 단위 뒤로 (주기 2) — 항상 연속.
+ * @param {(v: number) => number} g  the seed on [0, 1]
+ */
+export function seedPeriodic(g, wrap) {
+  if (wrap === 'repeat') return (u) => g(u - Math.floor(u));
+  return (u) => { const w = u - 2 * Math.floor(u / 2); return g(w <= 1 ? w : 2 - w); };
+}
+
+/**
+ * Cumulative partial sums Σₖ₌₀^L a(x)ᵏ·G(b(x)ᵏ·x), one Float64Array per level; G = the periodic seed.
+ * aArr / bArr hold one value per sample (constant, or read from an envelope).
+ * 누적 부분합 (레벨마다 배열 하나). aArr / bArr = 표본마다의 값.
+ */
+export function seedLevels(G, aArr, bArr, levels, n, x0 = 0, x1 = 1) {
+  const acc = new Float64Array(n);
+  const out = [];
+  for (let k = 0; k < levels; k++) {
+    for (let i = 0; i < n; i++) {
+      const x = x0 + ((x1 - x0) * i) / (n - 1);
+      acc[i] += Math.pow(aArr[i], k) * G(Math.pow(bArr[i], k) * x);
+    }
+    out.push(Float64Array.from(acc));
+  }
+  return out;
+}
+
+registerFractalGenerator({
+  id: 'seedSum', kind: 'curve', section: 'seedSum', short: 'Seed', norm: 'range',
+  defaults: () => ({ a: 0.6, b: 2, terms: 10, wrap: 'mirror', curve: defaultSeedCurve() }), // a·b > 1: a rough line (D ≈ 1.26) / 거친 선
+  normalize(sec) {
+    const c = sec.curve && typeof sec.curve === 'object' && typeof sec.curve.engine === 'string' && (sec.curve.engine !== 'custom' || (Array.isArray(sec.curve.customPoints) && sec.curve.customPoints.length >= 2)) ? sec.curve : defaultSeedCurve();
+    return {
+      a: clamp(num(sec.a, 0.6), 0.05, 0.95),
+      b: clamp(num(sec.b, 2), 1.1, 9),
+      terms: Math.round(clamp(num(sec.terms, 10), 1, 24)),
+      wrap: pick(sec.wrap, SEED_WRAPS, 'mirror'),
+      curve: c,
+    };
+  },
+  params: () => [{ id: 'seedSum.a', min: 0.05, max: 0.95, step: 0.01 }, { id: 'seedSum.b', min: 1.1, max: 9, step: 0.1 }],
+  maxLevel: (p) => p.seedSum.terms - 1,
+  sample(p, levels, n, x0, x1, at) {
+    const maxLevel = Math.max(...levels);
+    const spu = (n - 1) / Math.max(1e-9, x1 - x0);
+    const aArr = perSample(at('seedSum.a'), p.seedSum.a, n, x0, x1);
+    const bArr = perSample(at('seedSum.b'), p.seedSum.b, n, x0, x1);
+    let bMax = 0;
+    for (const v of bArr) if (v > bMax) bMax = v;
+    const usable = weierUsableTerms(maxLevel + 1, bMax, false, spu); // the finest copy of g still has ≥ 3 samples per unit / 가장 가는 사본도 단위당 3표본 이상
+    const tab = seedTable(p.seedSum.curve);
+    const g = (v) => { const s = v * SEED_N; const i = Math.min(SEED_N - 1, Math.floor(s)); return tab[i] + (tab[i + 1] - tab[i]) * (s - i); };
+    const all = seedLevels(seedPeriodic(g, p.seedSum.wrap), aArr, bArr, usable, n, x0, x1);
+    return { arrays: levels.map((L) => all[Math.min(L, usable - 1)]), used: usable };
+  },
+  // the Weierstrass-type value: holds for a typical seed that is not flat / 바이어슈트라스형 값: 평평하지 않은 보통의 씨앗에서 성립
+  theoryDimension: (p) => weierTheoryDimension(p.seedSum.a, p.seedSum.b, false),
+  boxJMax: (p, used) => Math.ceil(Math.log2(Math.pow(p.seedSum.b, used))) + 1,
+  resolutionWarning: true,
+});
+
+registerFractalGenerator({
+  id: 'lsystem', kind: 'voices', section: 'lsys', short: 'L-system', usesRange: true, // lo / hi reflect the turtle / 음역이 거북이를 반사
+  // the turn and the step follow envelopes over the piece (read at the turtle's time) / 회전·보폭은 곡 시간의 엔벨로프를 따름
+  params: () => [{ id: 'lsys.angleSemitones', min: -12, max: 12, step: 0.5 }, { id: 'lsys.stepSec', min: 0.02, max: 2, step: 0.01, unit: 's' }],
+  bake(p, { info, voices, analysis, rate0, finishMidi, at }) {
+    const L = p.lsys;
+    const ex = expandLSystem(L.axiom, L.rules, L.iterations);
+    info.stringLength = ex.str.length;
+    info.iterationsDone = ex.iterationsDone;
+    info.balanced = bracketsBalanced(ex.str);
+    if (ex.truncated) info.warnings.push({ key: 'fractal.warn.lsysLength', args: [ex.iterationsDone, MAX_LSYS_LENGTH] });
+    if (!info.balanced) info.warnings.push({ key: 'fractal.warn.brackets', args: [] });
+    const cap = p.voicesMax;
+    const onTime = (id) => { const f = at?.(id); return f ? (tt) => f(tt / p.length) : null; }; // x = seconds / length / x = 초 / 길이
+    const tur = interpretLSystem(ex.str, { stepSec: L.stepSec, angle: L.angleSemitones, glide: L.glide, startNote: L.startNote, lo: p.lo, hi: p.hi, cap,
+      at: { step: onTime('lsys.stepSec'), angle: onTime('lsys.angleSemitones'), lo: onTime('map.lo'), hi: onTime('map.hi') } });
+    info.branches = tur.branches;
+    info.voiceCount = tur.voiceCount;
+    if (tur.voiceCount > cap) info.warnings.push({ key: tur.voiceCount > MAX_FRACTAL_VOICES ? 'fractal.warn.lsysVoices64' : 'fractal.warn.lsysVoices', args: [tur.voiceCount, cap] });
+    const sounding = tur.voices.filter((v) => v.forward > 0);
+    info.sounding = sounding.length;
+    const totalDur = sounding.reduce((s, v) => s + (v.pts[v.pts.length - 1].t - v.pts[0].t), 0);
+    const rate = Math.min(rate0, MAX_TOTAL_SAMPLES / Math.max(1, totalDur));
+    info.rate = rate;
+    sounding.forEach((v, i) => {
+      const startSec = v.pts[0].t;
+      const rs = resamplePolyline(v.pts, rate, startSec);
+      const fin = finishMidi(rs.midi, p);
+      voices.push({ name: i === 0 ? 'Trunk' : `B${i}`, level: v.depth, color: levelColor(Math.min(v.depth, 6), 7), startSec, durSec: rs.dur, rate: (rs.midi.length - 1) / Math.max(1e-9, rs.dur), ...fin, gainRate: rate });
+    });
+    if (voices[0]) analysis.D = boxCountDimension(voices[0].midi).D;
+    return { branchPoints: tur.branchPoints };
+  },
+});
+
+registerFractalGenerator({
+  id: 'canon', kind: 'voices', section: 'canon', short: 'Canon',
+  // every continuous setting follows an envelope over the piece (read at each note's start) / 연속 설정 모두 곡 시간 엔벨로프 (음 시작에서 읽음)
+  params: () => [
+    { id: 'canon.ratio', min: 0.2, max: 0.95, step: 0.01 },
+    { id: 'canon.baseNote', min: 24, max: 100, step: 1, unit: 'MIDI' },
+    { id: 'canon.stepSemitones', min: 0.1, max: 12, step: 0.1, unit: 'st' },
+    { id: 'canon.noteSec', min: 0.05, max: 8, step: 0.05, unit: 's' },
+    { id: 'canon.layerTranspose', min: -24, max: 24, step: 1, unit: 'st' },
+  ],
+  bake(p, { info, voices, analysis, rate0, finishMidi, at }) {
+    const onTime = (id) => { const f = at?.(id); return f ? (tt) => f(tt / p.length) : null; };
+    const layers = buildCanonLayers(p.canon, p.length, { ratio: onTime('canon.ratio'), baseNote: onTime('canon.baseNote'), step: onTime('canon.stepSemitones'), noteSec: onTime('canon.noteSec'), transpose: onTime('canon.layerTranspose') }).slice(0, p.voicesMax);
+    info.layers = layers.length;
+    const rate = Math.min(rate0, MAX_TOTAL_SAMPLES / Math.max(1, layers.length * p.length));
+    info.rate = rate;
+    layers.forEach((ly, i) => {
+      const rs = resamplePolyline(ly.pts, rate, 0);
+      const fin = finishMidi(rs.midi, p);
+      voices.push({ name: `Layer ${i + 1}`, level: i, color: levelColor(i, layers.length), startSec: 0, durSec: rs.dur, rate: (rs.midi.length - 1) / Math.max(1e-9, rs.dur), notes: ly.notes, noteSec: ly.noteSec, ...fin, gainRate: rate });
+    });
+    if (voices[0]) analysis.D = boxCountDimension(voices[0].midi).D;
+    return {};
+  },
+});
+
+// --------------------------------------------------------------------------
+// Parameter envelopes / 파라미터 엔벨로프
+// --------------------------------------------------------------------------
+
+// Mapping and level: 'map.lo' / 'map.hi' are the pitch range of the curve generators, 'gain.level' the level.
+// 사상과 레벨: 'map.lo' / 'map.hi' = 곡선 생성기의 음역, 'gain.level' = 레벨
+const MAP_DEFS = Object.freeze([
+  Object.freeze({ id: 'map.lo', group: 'map', path: ['lo'], min: 12, max: 115, step: 1, unit: 'MIDI' }),
+  Object.freeze({ id: 'map.hi', group: 'map', path: ['hi'], min: 13, max: 120, step: 1, unit: 'MIDI' }),
+]);
+const GAIN_DEF = Object.freeze({ id: 'gain.level', group: 'gain', path: ['gain', 'level'], min: 0, max: 1.5, step: 0.01, unit: '' });
+
+const withPath = (d) => ({ group: 'gen', unit: '', path: d.id.split('.'), ...d });
+/**
+ * Limits the ×15 range (core/wide-range.js) never crosses: values a parameter cannot take.
+ * ×15 범위에서도 넘지 않는 한계: 파라미터가 가질 수 없는 값.
+ */
+const FRACTAL_HARD = Object.freeze({
+  'cantor.gap': [0.001, 0.999], 'lsys.stepSec': [0.005, Infinity], 'canon.noteSec': [0.01, Infinity], 'canon.ratio': [0.01, Infinity],
+  'map.lo': [0, 140], 'map.hi': [1, 141], 'gain.level': [0, Infinity],
+});
+/** A definition with its ×15 range when p.wide[id] is on. / p.wide[id]이면 ×15 범위의 정의 */
+const widen = (p) => (d) => widenDef(FRACTAL_HARD[d.id] ? { ...d, hard: FRACTAL_HARD[d.id] } : d, isWide(p, d.id));
+
+/**
+ * The parameters of the document that can follow an envelope now: the generator's own, the pitch range (curve
+ * generators) and the level. Each: { id, group: 'gen' | 'map' | 'gain', path, min, max, step, unit }.
+ * 지금 엔벨로프를 따를 수 있는 파라미터: 생성기 자체, 음역(곡선 생성기), 레벨.
+ */
+export function fractalEnvDefs(p) {
+  const g = FRACTAL_GENERATORS.get(p.mode);
+  if (!g) return [widen(p)(GAIN_DEF)];
+  return [...g.params(p).map(withPath), ...(g.kind === 'curve' || g.usesRange ? MAP_DEFS : []), GAIN_DEF].map(widen(p));
+}
+
+/** Every definition a stored lane may belong to (all generators, not only the chosen one). / 저장된 레인이 속할 수 있는 모든 정의 */
+function allEnvDefs(p) {
+  const out = [];
+  for (const g of FRACTAL_GENERATORS.values()) out.push(...g.params(p).map(withPath));
+  out.push(...MAP_DEFS, GAIN_DEF);
+  return out.map(widen(p));
+}
+
+export const findFractalEnvDef = (p, id) => fractalEnvDefs(p).find((d) => d.id === id) || null;
+
+/** The fixed value of a parameter (the slider). / 파라미터의 고정 값 (슬라이더) */
+export function fractalParamValue(p, def) {
+  let v = p;
+  for (const k of def.path) v = v?.[k];
+  return Number(v);
+}
+function setParamValue(p, def, value) {
+  let o = p;
+  for (let i = 0; i < def.path.length - 1; i++) o = o[def.path[i]];
+  o[def.path[def.path.length - 1]] = value;
+}
+
+/** A new lane that holds the parameter's value (switching it on changes nothing yet). / 값을 그대로 유지하는 새 레인 */
+export const createFractalEnvLane = (p, def) => createEnvLane(def, fractalParamValue(p, def));
+
+/**
+ * What moves over the line. → { ids, key, at(id) → null | (x ∈ [0, 1]) => value, level(endSec) → null | (sec) => level }
+ * `key` (JSON, or null when nothing moves) goes into the bake signature.
+ * 선을 따라 움직이는 것. key는 베이킹 시그니처에 들어감.
+ */
+export function fractalMotion(p) {
+  const lanes = fractalEnvDefs(p).filter((d) => p.env?.[d.id]?.on).map((d) => [d, p.env[d.id]]);
+  const fns = new Map();
+  const at = (id) => {
+    if (fns.has(id)) return fns.get(id);
+    const hit = lanes.find(([d]) => d.id === id && d.group !== 'gain');
+    let fn = null;
+    if (hit) {
+      const [def, lane] = hit;
+      const f = compileLane(lane, [0, p.length]); // x of the lane = seconds along the line / 레인의 x = 선을 따른 초
+      fn = (x) => clamp(f(clamp(x, 0, 1) * p.length), def.min, def.max);
+    }
+    fns.set(id, fn);
+    return fn;
+  };
+  const gainLane = lanes.find(([d]) => d.group === 'gain');
+  const level = (endSec) => {
+    if (!gainLane) return null;
+    const f = compileLane(gainLane[1], [0, Math.max(1e-6, endSec)]); // x = time of the piece / x = 곡 시간
+    const gd = gainLane[0]; // GAIN_DEF, ×15 when ticked / 체크하면 ×15
+    return (sec) => clamp(f(sec), gd.min, gd.max);
+  };
+  return { ids: lanes.map(([d]) => d.id), key: lanes.length ? JSON.stringify(lanes.map(([d, l]) => [d.id, l])) : null, at, level };
+}
+
+/**
+ * The document with every moving shape / range parameter set to its value at x ∈ [0, 1] of the line (the level
+ * envelope runs on piece time and is not applied). Returns `p` itself when nothing moves.
+ * 선의 x에서의 값으로 채운 문서 (레벨 엔벨로프는 곡 시간이라 제외). 움직이는 것이 없으면 p 그대로.
+ */
+export function fractalParamsAt(p, x, motion = fractalMotion(p)) {
+  const defs = fractalEnvDefs(p).filter((d) => d.group !== 'gain' && motion.ids.includes(d.id));
+  if (!defs.length) return p;
+  const g = FRACTAL_GENERATORS.get(p.mode);
+  const q = { ...p, [g.section]: deepClone(p[g.section]) };
+  for (const d of defs) setParamValue(q, d, motion.at(d.id)(x));
+  return q;
+}
+
+// --------------------------------------------------------------------------
 // Curve sampling (shared by bake and the zoom lens) / 곡선 샘플링 (베이킹·줌 렌즈 공용)
 // --------------------------------------------------------------------------
 
 /**
- * Raw curve values (before normalisation) of `levels` over x ∈ [x0, x1], n samples each.
- * `samplesPerUnit` caps the Weierstrass/fBm detail to what the resolution can show.
+ * Raw curve values (before normalisation) of `levels` over x ∈ [x0, x1], n samples each. The generator caps its
+ * detail to what the resolution can show; moving parameters are read at each x.
  * @returns {{ arrays: Float64Array[], used: number }}
  */
-export function sampleCurveLevels(p, levels, n, x0 = 0, x1 = 1) {
-  const spu = (n - 1) / Math.max(1e-9, x1 - x0);
-  const maxLevel = Math.max(...levels);
-  if (p.mode === 'fif') {
-    const maps = fifMaps(p.fif.points, p.fif.d);
-    const arrays = levels.map((L) => {
-      const a = new Float64Array(n);
-      for (let i = 0; i < n; i++) a[i] = fifEval(p.fif.points, maps, x0 + ((x1 - x0) * i) / (n - 1), L);
-      return a;
-    });
-    return { arrays, used: maxLevel + 1 };
-  }
-  if (p.mode === 'cantor') {
-    const arrays = levels.map((L) => {
-      const a = new Float64Array(n);
-      for (let i = 0; i < n; i++) a[i] = cantorF(x0 + ((x1 - x0) * i) / (n - 1), p.cantor.div, p.cantor.gap, L);
-      return a;
-    });
-    return { arrays, used: maxLevel + 1 };
-  }
-  if (p.mode === 'fbm') {
-    if (p.fbm.method === 'midpoint') {
-      const all = fbmMidpointLevels(p.fbm.H, maxLevel + 1, p.seed, n);
-      return { arrays: levels.map((L) => all[L]), used: maxLevel + 1 };
-    }
-    // highest harmonic 2^(L+1) − 1 must fit the resolution / 최고 배음은 해상도 안에
-    let usable = maxLevel + 1;
-    while (usable > 1 && 2 ** usable > spu / 3) usable--;
-    const all = fbmSpectralLevels(p.fbm.H, usable, p.seed, n, x0, x1);
-    return { arrays: levels.map((L) => all[Math.min(L, usable - 1)]), used: usable };
-  }
-  // weierstrass / takagi
-  const usable = weierUsableTerms(maxLevel + 1, p.weier.b, p.weier.takagi, spu);
-  const all = weierLevels(p.weier.a, p.weier.b, p.weier.takagi, usable, n, x0, x1);
-  return { arrays: levels.map((L) => all[Math.min(L, usable - 1)]), used: usable };
+export function sampleCurveLevels(p, levels, n, x0 = 0, x1 = 1, motion = fractalMotion(p)) {
+  const g = FRACTAL_GENERATORS.get(p.mode);
+  if (!g || g.kind !== 'curve') throw new TypeError(`sampleCurveLevels: "${p.mode}" is not a curve generator`);
+  return g.sample(p, levels, n, x0, x1, motion.at);
+}
+
+/**
+ * Pitch of normalised curve values: (i, y) → MIDI for sample i of n over x ∈ [x0, x1] — lo + y·(hi − lo), with the
+ * range read at each x when it follows an envelope. / 정규화 값 → 음고 (음역이 엔벨로프를 따르면 x마다 읽음)
+ */
+export function curveMidiMapper(p, n, x0 = 0, x1 = 1, motion = fractalMotion(p)) {
+  const loFn = motion.at('map.lo');
+  const hiFn = motion.at('map.hi');
+  if (!loFn && !hiFn) return (i, y) => p.lo + y * (p.hi - p.lo);
+  const lo = perSample(loFn, p.lo, n, x0, x1);
+  const hi = perSample(hiFn, p.hi, n, x0, x1);
+  return (i, y) => lo[i] + y * (hi[i] - lo[i]);
 }
 
 // --------------------------------------------------------------------------
@@ -711,8 +1323,11 @@ export function sampleCurveLevels(p, levels, n, x0 = 0, x1 = 1) {
 
 /** Every field that changes what is baked (timbre and bake tolerance excluded). / 베이킹 시그니처 */
 export function fractalSignature(p) {
-  const sec = { fif: p.fif, fbm: p.fbm, weierstrass: p.weier, cantor: p.cantor, lsystem: p.lsys, canon: p.canon }[p.mode];
-  return JSON.stringify([p.mode, p.seed, p.length, p.lo, p.hi, p.quantize, p.scale, p.scaleRoot, sec, CURVE_MODES.includes(p.mode) ? p.refine : null, p.gain, p.voicesMax, p.bake.bakeRate]);
+  const g = FRACTAL_GENERATORS.get(p.mode);
+  const base = [p.mode, p.seed, p.length, p.lo, p.hi, p.quantize, p.edo, p.scale, p.scaleRoot, g ? p[g.section] : null, g?.kind === 'curve' ? p.refine : null, p.gain, p.voicesMax, p.bake.bakeRate];
+  const mk = fractalMotion(p).key;
+  if (mk) base.push(mk); // nothing moving → the signature of before / 움직이는 것이 없으면 이전과 같은 시그니처
+  return JSON.stringify(base);
 }
 
 function resamplePolyline(pts, rate, startT) {
@@ -732,10 +1347,15 @@ function resamplePolyline(pts, rate, startT) {
   return { midi: out, dur };
 }
 
-function buildGain(midi, rate, g) {
+/** Gain array of a voice. `levelAt(i)` (optional) = the level at sample i when it follows an envelope. */
+function buildGain(midi, rate, g, levelAt = null) {
   const n = midi.length;
   const out = new Float32Array(n);
-  if (g.source !== 'slope' || n < 3) { out.fill(g.level); return out; }
+  if (g.source !== 'slope' || n < 3) {
+    if (levelAt) for (let i = 0; i < n; i++) out[i] = levelAt(i);
+    else out.fill(g.level);
+    return out;
+  }
   const sl = new Float64Array(n);
   for (let i = 1; i < n - 1; i++) sl[i] = Math.abs(midi[i + 1] - midi[i - 1]) * 0.5 * rate;
   sl[0] = sl[1];
@@ -750,7 +1370,7 @@ function buildGain(midi, rate, g) {
     const a = Math.max(0, i - win);
     const b = Math.min(n, i + win + 1);
     const s = (pre[b] - pre[a]) / (b - a);
-    out[i] = g.level * (1 - g.slopeAmount + g.slopeAmount * s);
+    out[i] = (levelAt ? levelAt(i) : g.level) * (1 - g.slopeAmount + g.slopeAmount * s);
   }
   return out;
 }
@@ -764,7 +1384,7 @@ export const getFractalBakeCount = () => bakeCount;
  * Bake the document into playable voices (memoised by signature).
  * 문서를 재생 가능한 보이스로 베이킹 (시그니처 캐시).
  * @returns {{ sig, mode, voices: Array<{name, level, color, startSec, durSec, rate, midi: Float32Array, gain: Float32Array, y?: Float64Array, minMidi, maxMidi}>,
- *            endSec, info: object, analysis: { D, Dtheory, H? }, branchPoints: Array }}
+ *            endSec, info: object, analysis: { D, Dtheory, DtheoryRange?, H? }, branchPoints: Array }}
  */
 export function bakeFractal(raw) {
   const p = normalizeFractalParams(raw);
@@ -787,7 +1407,7 @@ function finishMidi(arr, p) {
   let mn = Infinity;
   let mx = -Infinity;
   for (let i = 0; i < arr.length; i++) {
-    const m = clamp(quantizeMidi(arr[i], p.quantize, p.scale, p.scaleRoot), 0, 127);
+    const m = clamp(quantizeMidi(arr[i], p.quantize, p.scale, p.scaleRoot, p.edo), 0, 127);
     out[i] = m;
     if (m < mn) mn = m;
     if (m > mx) mx = m;
@@ -801,8 +1421,11 @@ function computeBake(p, sig) {
   let branchPoints = [];
   const analysis = { D: NaN, Dtheory: null };
   const rate0 = p.bake.bakeRate;
+  const gen = FRACTAL_GENERATORS.get(p.mode);
+  const motion = fractalMotion(p);
+  info.moving = motion.ids;
 
-  if (CURVE_MODES.includes(p.mode)) {
+  if (gen.kind === 'curve') {
     const levels = activeLevels(p);
     const maxL = maxLevelFor(p);
     const totalDur = levels.length * p.length;
@@ -811,11 +1434,11 @@ function computeBake(p, sig) {
     info.rate = (n - 1) / p.length;
     // the full-detail curve sets the shared normalisation / 전체 세부 곡선으로 공통 정규화
     const want = [...new Set([...levels, maxL])].sort((a, b) => a - b);
-    const { arrays, used } = sampleCurveLevels(p, want, n);
+    const { arrays, used } = sampleCurveLevels(p, want, n, 0, 1, motion);
     const full = arrays[want.indexOf(maxL)];
     let lo = 0;
     let hi = 1;
-    if (p.mode === 'fbm' || p.mode === 'weierstrass') {
+    if (gen.norm === 'range') {
       lo = Infinity; hi = -Infinity;
       for (const v of full) { if (v < lo) lo = v; if (v > hi) hi = v; }
       if (!(hi > lo)) { lo -= 0.5; hi += 0.5; }
@@ -823,19 +1446,20 @@ function computeBake(p, sig) {
     info.norm = { lo, hi };
     info.levelsUsed = used;
     info.maxLevel = maxL;
-    if ((p.mode === 'weierstrass' || p.mode === 'fbm') && used < maxL + 1) info.warnings.push({ key: 'fractal.warn.resolution', args: [used, maxL + 1] });
+    if (gen.resolutionWarning && used < maxL + 1) info.warnings.push({ key: 'fractal.warn.resolution', args: [used, maxL + 1] });
+    const toMidi = curveMidiMapper(p, n, 0, 1, motion);
     levels.forEach((L, idx) => {
       const raw = arrays[want.indexOf(L)];
       const y = new Float64Array(n);
       const mm = new Float64Array(n);
       for (let i = 0; i < n; i++) {
         y[i] = (raw[i] - lo) / (hi - lo);
-        mm[i] = p.lo + y[i] * (p.hi - p.lo);
+        mm[i] = toMidi(i, y[i]);
       }
       const fin = finishMidi(mm, p);
       const refine = p.refine.enabled;
       voices.push({
-        name: refine ? `L${L}` : modeShort(p.mode),
+        name: refine ? `L${L}` : gen.short,
         level: L,
         color: refine ? levelColor(idx, levels.length) : VOICE_PALETTE[0],
         startSec: refine ? idx * p.refine.staggerSec : 0,
@@ -843,62 +1467,36 @@ function computeBake(p, sig) {
         rate: info.rate,
         y,
         ...fin,
-        gain: buildGain(fin.midi, info.rate, p.gain),
+        gainRate: info.rate,
       });
     });
     const yFull = new Float64Array(n);
     for (let i = 0; i < n; i++) yFull[i] = (full[i] - lo) / (hi - lo);
-    const jMax = p.mode === 'fbm' ? used + 1 : p.mode === 'weierstrass' ? Math.ceil(Math.log2(Math.pow(p.weier.takagi ? 2 : p.weier.b, used))) + 1 : null;
+    const jMax = gen.boxJMax ? gen.boxJMax(p, used) : null;
     analysis.D = boxCountDimension(yFull, { jMax: jMax ? Math.max(4, jMax) : null }).D;
-    if (p.mode === 'fbm') { analysis.Dtheory = 2 - p.fbm.H; analysis.H = estimateHurst(yFull, [2, 4, 8, 16].map((k) => Math.max(1, Math.round((k * (n - 1)) / 2 ** (used + 2))))); }
-    else if (p.mode === 'weierstrass') analysis.Dtheory = weierTheoryDimension(p.weier.a, p.weier.b, p.weier.takagi);
-    else if (p.mode === 'cantor') analysis.Dtheory = 1;
-    else analysis.Dtheory = fifTheoryDimension(p.fif.points, p.fif.d);
-  } else if (p.mode === 'lsystem') {
-    const L = p.lsys;
-    const ex = expandLSystem(L.axiom, L.rules, L.iterations);
-    info.stringLength = ex.str.length;
-    info.iterationsDone = ex.iterationsDone;
-    info.balanced = bracketsBalanced(ex.str);
-    if (ex.truncated) info.warnings.push({ key: 'fractal.warn.lsysLength', args: [ex.iterationsDone, MAX_LSYS_LENGTH] });
-    if (!info.balanced) info.warnings.push({ key: 'fractal.warn.brackets', args: [] });
-    const cap = p.voicesMax;
-    const tur = interpretLSystem(ex.str, { stepSec: L.stepSec, angle: L.angleSemitones, glide: L.glide, startNote: L.startNote, lo: p.lo, hi: p.hi, cap });
-    info.branches = tur.branches;
-    info.voiceCount = tur.voiceCount;
-    if (tur.voiceCount > cap) info.warnings.push({ key: tur.voiceCount > MAX_FRACTAL_VOICES ? 'fractal.warn.lsysVoices64' : 'fractal.warn.lsysVoices', args: [tur.voiceCount, cap] });
-    branchPoints = tur.branchPoints;
-    const sounding = tur.voices.filter((v) => v.forward > 0);
-    info.sounding = sounding.length;
-    const totalDur = sounding.reduce((s, v) => s + (v.pts[v.pts.length - 1].t - v.pts[0].t), 0);
-    const rate = Math.min(rate0, MAX_TOTAL_SAMPLES / Math.max(1, totalDur));
-    info.rate = rate;
-    sounding.forEach((v, i) => {
-      const startSec = v.pts[0].t;
-      const rs = resamplePolyline(v.pts, rate, startSec);
-      const fin = finishMidi(rs.midi, p);
-      voices.push({ name: i === 0 ? 'Trunk' : `B${i}`, level: v.depth, color: levelColor(Math.min(v.depth, 6), 7), startSec, durSec: rs.dur, rate: (rs.midi.length - 1) / Math.max(1e-9, rs.dur), ...fin, gain: buildGain(fin.midi, rate, p.gain) });
-    });
-    if (voices[0]) analysis.D = boxCountDimension(voices[0].midi).D;
+    gen.analyse?.(p, yFull, used, n, analysis);
+    analysis.Dtheory = gen.theoryDimension(p);
+    // moving shape parameters: the dimension is a value per place — lowest … highest over the line
+    // 움직이는 모양 파라미터: 차원은 자리마다의 값 — 선 전체에서 최저 … 최고
+    if (analysis.Dtheory != null && fractalEnvDefs(p).some((d) => d.group === 'gen' && motion.ids.includes(d.id))) {
+      let dLo = Infinity;
+      let dHi = -Infinity;
+      for (let k = 0; k <= 32; k++) { const D = gen.theoryDimension(fractalParamsAt(p, k / 32, motion)); if (D < dLo) dLo = D; if (D > dHi) dHi = D; }
+      analysis.DtheoryRange = [dLo, dHi];
+    }
   } else {
-    const layers = buildCanonLayers(p.canon, p.length).slice(0, p.voicesMax);
-    info.layers = layers.length;
-    const rate = Math.min(rate0, MAX_TOTAL_SAMPLES / Math.max(1, layers.length * p.length));
-    info.rate = rate;
-    layers.forEach((ly, i) => {
-      const rs = resamplePolyline(ly.pts, rate, 0);
-      const fin = finishMidi(rs.midi, p);
-      voices.push({ name: `Layer ${i + 1}`, level: i, color: levelColor(i, layers.length), startSec: 0, durSec: rs.dur, rate: (rs.midi.length - 1) / Math.max(1e-9, rs.dur), notes: ly.notes, noteSec: ly.noteSec, ...fin, gain: buildGain(fin.midi, rate, p.gain) });
-    });
-    if (voices[0]) analysis.D = boxCountDimension(voices[0].midi).D;
+    branchPoints = gen.bake(p, { info, voices, analysis, rate0, finishMidi, at: motion.at }).branchPoints || [];
   }
 
+  const endSec = voices.reduce((m, v) => Math.max(m, v.startSec + v.durSec), 0);
+  const levelFn = motion.level(endSec);
   for (const v of voices) {
+    v.gain = buildGain(v.midi, v.gainRate, p.gain, levelFn ? (i) => levelFn(v.startSec + i / v.rate) : null);
+    delete v.gainRate;
     const hz = new Float32Array(v.midi.length);
     for (let i = 0; i < hz.length; i++) hz[i] = 440 * Math.pow(2, (v.midi[i] - 69) / 12);
     v.hz = hz;
   }
-  const endSec = voices.reduce((m, v) => Math.max(m, v.startSec + v.durSec), 0);
   const maxConcurrent = maxOverlap(voices);
   let gainMax = 0;
   for (const v of voices) for (let i = 0; i < v.gain.length; i++) if (v.gain[i] > gainMax) gainMax = v.gain[i];
@@ -922,10 +1520,6 @@ export function retimeFractalBake(bake, rate) {
     timeScale: r,
     voices: bake.voices.map((v) => ({ ...v, startSec: v.startSec / r, durSec: v.durSec / r, rate: v.rate * r, timeScale: r })),
   });
-}
-
-function modeShort(mode) {
-  return { fif: 'FIF', fbm: 'fBm', weierstrass: 'Weierstrass', cantor: 'Cantor' }[mode] || mode;
 }
 
 /** Largest number of simultaneously sounding voices. / 최대 동시 발음 수 */

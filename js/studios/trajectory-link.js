@@ -25,9 +25,29 @@
  *        add     → the source's contour (its pitch minus its first pitch) is added on top of the line so far
  *      Reordering sends inside a receiver = moving them in the list (`moveInbound`).
  *
- * Instances / 인스턴스: a send reads its source from the instance chosen when it was made (`from.inst`,
- * stored document if that instance is not in the editor) and writes only into the instance of the receiving
- * studio that was in the editor when it first received (`bound`). A send never overwrites another instance.
+ * Instances / 인스턴스: the nodes of the routing are INSTANCES, not studios. A send reads its source from the
+ * instance chosen when it was made (`from.inst`) and writes into the instance it is bound to (`bound[studio]`:
+ * the one chosen in the Send window, else the one that was in the editor) — whether or not that instance is in
+ * the editor (a stored document is written through core/manager-state.js `withInstanceInEditor`). So
+ * Glissando 1 → Grid 1 → Glissando 3 is a chain, not a loop, and a studio may send to another instance of
+ * itself. A send never overwrites another instance; when its receiving instance was removed it waits ("away").
+ * Node key: `<studio>` = the document in that studio's editor, `<studio>@<instance id>` = any other instance
+ * (`nodeKey`, `nodeStudio`, `nodeInst`).
+ * 라우팅의 노드는 스튜디오가 아니라 인스턴스. 보내기는 만들 때 고른 인스턴스(`from.inst`)에서 읽고, 묶인 인스턴스
+ * (`bound[studio]`)에 씀 — 그 인스턴스가 에디터에 없어도 저장 문서에 씀. 그래서 글리산도 1 → 그리드 1 → 글리산도 3은
+ * 순환이 아니라 사슬. 노드 키: `<studio>` = 에디터의 문서, `<studio>@<인스턴스 id>` = 그 밖의 인스턴스.
+ *
+ * As heard / 들리는 대로: a send with `from.heard` reads the lines of its source instance as that track sounds
+ * in the Manager — bent by the Warp tracks aimed at it (and their chains) and stepped by its own discretization
+ * (audio/manager-mixer.js `heardLineMap`, registered with `setHeardLineProvider`); default = the lines as they
+ * are written in the document. The Warp tracks such a line depends on count as its sources too: they are
+ * evaluated first and a loop through them is cut like any other (`edge.deps`).
+ * `from.heard`가 켜진 보내기는 출처 인스턴스의 선을 매니저에서 들리는 대로 읽음 (그 트랙을 휘는 곡률·연쇄, 자체 이산화).
+ * 기본은 문서에 쓰인 그대로. 그 선이 의존하는 곡률 트랙도 출처로 취급 (먼저 평가, 순환은 잘림).
+ *
+ * Many lines / 여러 선: a studio that carries lines as they are (Grid, `multi`) is told which lines to read; a
+ * studio that keeps one voice per line (Glissando, `applySet`) receives every line of an "all lines" send as
+ * its own voice (send the "mean" line to get one); every other studio takes one line (all lines = their mean).
  *
  * Glissando sources keep their lock / guard (ui/trajectory-ui.js): locked → the voice's shape is protected,
  * `sig` = its trajectorySignature at lock time.
@@ -35,7 +55,7 @@
 
 import { clamp, deepClone, rdpSimplify } from '../core/math-utils.js';
 import { appState, dispatch, getVoiceById, registerSelfCheck, createDefaultVoice, withIsolatedState, createInitialState } from '../core/state.js';
-import { getFocusedId, getInstance, getInstanceDoc, isFocused } from '../core/manager-state.js';
+import { getFocusedId, getInstance, getInstanceDoc, isFocused, listInstances, withInstanceInEditor, warpClosureFor } from '../core/manager-state.js';
 import { getVoiceMidiAtNormT } from '../modules/curve-engine.js';
 import { StudioRegistry } from './registry.js';
 
@@ -43,15 +63,43 @@ export const SENDS_KEY = '_sends';
 export const MASTER = 'master';
 export const SEND_MODES = Object.freeze(['replace', 'add']);
 export const MEAN_LINE = 'mean';
+/** A send of every line of the source at once. A studio that carries many lines (Grid) takes them all; a studio
+ *  that takes one line reads it as the mean (or the only line). / 출처의 모든 선을 한 번에 보내기 */
+export const ALL_LINES = '*';
 /** Display / evaluation tie-break order (= header tabs). / 표시 순서 */
 export const SEND_STUDIO_ORDER = Object.freeze(['glissando', 'risset', 'field', 'draw', 'cloud', 'space', 'tempo', 'chaos', 'fractal', 'wave']);
 const TRAJ_SAMPLES = 128;
 
-const targets = new Map(); // studio id → { apply(traj, { history, link }) }
+const targets = new Map(); // studio id → { apply(traj, { history, link }), multi? + applyLines(spec, …), applySet?(set, …) }
 const sources = new Map(); // studio id → { lines(doc) → [{ key, name, color?, pts: [{ t, m }] }] }
 
-const orderOf = (id) => { const i = SEND_STUDIO_ORDER.indexOf(id); return i < 0 ? 99 : i; };
+/** Most lines one "all lines" send gives a studio that keeps a voice per line. / 선마다 보이스를 두는 스튜디오가 받는 최대 선 수 */
+export const SEND_SET_MAX = 64;
+export const NODE_SEP = '@';
+
+/** Studio of a routing node. / 노드의 스튜디오 */
+export const nodeStudio = (key) => { const k = String(key ?? ''); const i = k.indexOf(NODE_SEP); return i < 0 ? k : k.slice(0, i); };
+const orderOf = (id) => { const i = SEND_STUDIO_ORDER.indexOf(nodeStudio(id)); return i < 0 ? 99 : i; };
 const byOrder = (a, b) => orderOf(a) - orderOf(b) || String(a).localeCompare(String(b));
+/** The instance `id` when it exists and belongs to `studio`, else null. / 그 스튜디오의 실제 인스턴스 (없으면 null) */
+const liveInst = (studio, id) => { const i = id ? getInstance(id) : null; return i && i.studio === studio ? i : null; };
+
+/**
+ * Key of the routing node of an instance: `<studio>` for the document in the editor (also when the studio
+ * has no instance, or `inst` is unknown), `<studio>@<id>` for an instance that is not in the editor.
+ * 인스턴스의 노드 키: 에디터의 문서는 `<studio>`, 에디터에 없는 인스턴스는 `<studio>@<id>`.
+ */
+export function nodeKey(studio, inst = null) {
+  const i = liveInst(studio, inst);
+  return !i || isFocused(i) ? studio : `${studio}${NODE_SEP}${i.id}`;
+}
+
+/** Instance id of a node (the one in the editor for `<studio>`; null when the studio has none). / 노드의 인스턴스 id */
+export function nodeInst(key) {
+  const k = String(key ?? '');
+  const i = k.indexOf(NODE_SEP);
+  return i < 0 ? getFocusedId(k) || null : k.slice(i + 1);
+}
 const uid = () => `sd_${Math.random().toString(36).slice(2, 8)}`;
 
 /**
@@ -257,13 +305,35 @@ export function sourceDoc(studio, instId = null, state = appState) {
   return state.studioParams?.[studio] ?? null;
 }
 
-/** Pitch lines a studio offers (plus "mean" when it has two or more). / 스튜디오가 내보낼 수 있는 선 */
-export function listSourceLines(studio, instId = null) {
+let heardProvider = null;
+/**
+ * Register what makes a track's lines "as heard": (instance id) → { key, map(docSec, midi) → midi } | null
+ * (the audio layer knows the Warps; this layer must not import it). / "들리는 대로"를 만드는 함수 등록 (오디오 계층이 제공)
+ */
+export function setHeardLineProvider(fn) { heardProvider = typeof fn === 'function' ? fn : null; }
+
+/** The instance whose track a source reads as heard (the named one, else the one in the editor). */
+const heardInst = (studio, instId) => liveInst(studio, instId)?.id || getFocusedId(studio) || null;
+
+/** Identity of the "as heard" bend of an instance ('' = nothing bends it): for caches. / 들리는 선의 휨 식별값 (캐시용) */
+export function heardKey(studio, instId = null) {
+  const id = heardInst(studio, instId);
+  try { return (id && heardProvider?.(id)?.key) || ''; } catch { return ''; }
+}
+
+/**
+ * Pitch lines a studio offers (plus "mean" when it has two or more). `heard` = as the instance's track sounds
+ * in the Manager (see the header). / 스튜디오가 내보낼 수 있는 선 (heard = 매니저에서 들리는 대로)
+ */
+export function listSourceLines(studio, instId = null, { heard = false } = {}) {
   const src = sources.get(studio);
   if (!src) return [];
   let lines = [];
   try {
     lines = (src.lines(sourceDoc(studio, instId)) || []).filter((l) => l && l.key != null && Array.isArray(l.pts) && l.pts.length >= 2);
+    const id = heard ? heardInst(studio, instId) : null;
+    const h = id ? heardProvider?.(id) : null;
+    if (h) lines = lines.map((l) => ({ ...l, pts: l.pts.map((q) => (Number.isFinite(q.t) && Number.isFinite(q.m) ? { ...q, m: h.map(q.t, q.m) } : q)) }));
   } catch (err) {
     console.error(`[Flexatone] send source ${studio} failed:`, err);
     return [];
@@ -275,10 +345,32 @@ export function listSourceLines(studio, instId = null) {
   return lines;
 }
 
+/**
+ * The real lines (no mean) an "all lines" send takes: every line, or only `from.keys` when it names some
+ * (the lines ticked in the Send window). / "모든 선" 보내기가 가져가는 선: 전부, 또는 from.keys로 고른 선만
+ */
+export function pickedLines(all, from) {
+  const real = (all || []).filter((l) => l.key !== MEAN_LINE);
+  if (!Array.isArray(from?.keys) || !from.keys.length) return real;
+  const want = new Set(from.keys.map(String));
+  return real.filter((l) => want.has(String(l.key)));
+}
+
+/** The line a one-line studio takes from an "all lines" send: the mean of the picked lines (or the only one). */
+function pickedMean(all, from) {
+  if (!Array.isArray(from?.keys) || !from.keys.length) return all.find((l) => l.key === MEAN_LINE) || all.find((l) => l.key !== MEAN_LINE) || null;
+  const sel = pickedLines(all, from);
+  if (sel.length <= 1) return sel[0] || null;
+  const m = meanLine(sel);
+  return m && m.pts.length >= 2 ? m : sel[0];
+}
+
 /** Trajectory of one source line, or null when it no longer exists. / 원본 선의 궤적 (없으면 null) */
 export function sourceTrajectory(from) {
   if (!from) return null;
-  const line = listSourceLines(from.studio, from.inst).find((l) => String(l.key) === String(from.line));
+  const all = listSourceLines(from.studio, from.inst, { heard: !!from.heard });
+  // "all lines" into a one-line studio = their mean (or the only line) / 선 하나만 받는 스튜디오에는 평균
+  const line = from.line === ALL_LINES ? pickedMean(all, from) : all.find((l) => String(l.key) === String(from.line));
   return line ? lineToTrajectory(line) : null;
 }
 
@@ -298,15 +390,19 @@ function normalizeSend(raw) {
   if (!raw || typeof raw !== 'object' || !raw.from || typeof raw.from.studio !== 'string') return null;
   const to = raw.to === MASTER || typeof raw.to === 'string' ? raw.to : null;
   if (!to) return null;
+  const line = raw.from.line == null ? '' : String(raw.from.line);
+  // "all lines" may name the lines it takes (ticked in the Send window); none = every line, also lines added later
+  // "모든 선"은 가져갈 선을 지정할 수 있음 (보내기 창의 체크). 없으면 모든 선 (나중에 생긴 선 포함)
+  const keys = line === ALL_LINES && Array.isArray(raw.from.keys) ? [...new Set(raw.from.keys.filter((k) => k != null).map(String))] : [];
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : uid(),
-    from: { studio: raw.from.studio, line: raw.from.line == null ? '' : String(raw.from.line), name: String(raw.from.name ?? ''), inst: typeof raw.from.inst === 'string' ? raw.from.inst : null },
+    from: { studio: raw.from.studio, line, name: String(raw.from.name ?? ''), inst: typeof raw.from.inst === 'string' ? raw.from.inst : null, ...(keys.length ? { keys } : {}), ...(raw.from.heard ? { heard: true } : {}) },
     to,
     mode: SEND_MODES.includes(raw.mode) ? raw.mode : 'replace',
     on: raw.on !== false,
     except: Array.isArray(raw.except) ? raw.except.filter((x) => typeof x === 'string') : [],
     bound: raw.bound && typeof raw.bound === 'object' ? { ...raw.bound } : {},
-    locked: raw.from.studio === 'glissando' ? !!raw.locked : false,
+    locked: raw.from.studio === 'glissando' && line !== ALL_LINES && line !== MEAN_LINE ? !!raw.locked : false, // a lock protects one voice / 잠금은 보이스 하나를 보호
     sig: typeof raw.sig === 'string' ? raw.sig : '',
   };
 }
@@ -346,15 +442,28 @@ export function sendReceivers(send) {
   return targets.has(send.to) ? [send.to] : [];
 }
 
+/** The instance of `to` a send writes: the bound one; unbound = the one in the editor. / 보내기가 쓰는 인스턴스 */
+function receiverOf(send, to) {
+  const bound = send.bound[to];
+  if (!bound) return { inst: receiverInst(to) || null, gone: false };
+  if (liveInst(to, bound)) return { inst: bound, gone: false };
+  // its instance was removed: nothing else is overwritten in its place (a studio without any instance = its editor)
+  // 묶인 인스턴스가 삭제됨: 다른 인스턴스를 대신 덮어쓰지 않음
+  return listInstances().some((i) => i.studio === to) ? { inst: bound, gone: true } : { inst: null, gone: false };
+}
+
 /**
- * The routing plan: every edge with its status, the stage of every studio and the evaluation order.
- * edge.status: 'ok' | 'loop' (would close a cycle) | 'off' (send switched off) | 'self' | 'away'
- * ('away' = the receiving instance bound to this send is not in the editor).
- * 라우팅 계획: 간선과 상태, 스튜디오별 단계, 평가 순서.
+ * The routing plan: every edge with its status, the stage of every node and the evaluation order.
+ * Nodes are instances (see the header): `edge.fromNode` / `edge.toNode` are node keys, `edge.from` / `edge.to`
+ * their studios, `edge.fromInst` / `edge.toInst` their instance ids; `stage`, `order`, `inbound` are keyed by
+ * node, `nodes` maps a key to { studio, inst }.
+ * edge.status: 'ok' | 'loop' (would close a cycle) | 'off' (send switched off) | 'self' (source = receiver) |
+ * 'away' (the receiving instance bound to this send no longer exists).
+ * 라우팅 계획: 간선과 상태, 노드(인스턴스)별 단계, 평가 순서.
  */
 export function buildSendPlan(state = appState) {
   const sends = getSends(state);
-  const adj = new Map(); // applied edges: from → Set(to)
+  const adj = new Map(); // applied edges: from node → Set(to node)
   const reach = (a, b) => { // is b reachable from a? / a에서 b로 갈 수 있나
     const seen = new Set();
     const stack = [a];
@@ -368,32 +477,40 @@ export function buildSendPlan(state = appState) {
     return false;
   };
   const edges = [];
+  const nodes = new Map();
   sends.forEach((send, index) => {
     const from = send.from.studio;
+    const fromInst = liveInst(from, send.from.inst)?.id || receiverInst(from) || null;
+    const fromNode = nodeKey(from, fromInst);
+    // a line "as heard" also depends on the Warp tracks that bend its track (and their chains) / 들리는 선은 곡률 트랙에도 의존
+    const deps = send.from.heard && fromInst ? [...new Set(warpClosureFor(getInstance(fromInst)).map((w) => nodeKey(w.studio, w.id)))].filter((n) => n !== fromNode) : [];
     const list = send.to === MASTER ? listSendTargets().filter((s) => s !== from) : [send.to];
     for (const to of list) {
-      const e = { send, sendId: send.id, index, from, to, line: send.from.line, mode: send.mode, viaMaster: send.to === MASTER, status: 'ok', path: null };
       if (!targets.has(to)) continue;
-      if (to === from) e.status = 'self';
+      const r = receiverOf(send, to);
+      const toNode = r.gone ? `${to}${NODE_SEP}${r.inst}` : nodeKey(to, r.inst);
+      const e = { send, sendId: send.id, index, from, to, fromNode, toNode, fromInst, toInst: r.inst, line: send.from.line, mode: send.mode, viaMaster: send.to === MASTER, status: 'ok', path: null, deps };
+      const back = [fromNode, ...deps].find((n) => n === toNode || reach(toNode, n)); // what the receiver would feed / 받는 쪽이 되먹일 노드
+      if (toNode === fromNode) e.status = 'self';
       else if (send.except.includes(to)) continue;
       else if (!send.on) e.status = 'off';
-      else if (reach(to, from)) { e.status = 'loop'; e.path = loopPath(adj, to, from); }
+      else if (back) { e.status = 'loop'; e.path = back === toNode ? [toNode] : loopPath(adj, toNode, back); }
       else {
-        const bound = send.bound[to];
-        const focused = receiverInst(to);
-        if (bound && focused && bound !== focused) e.status = 'away';
-        if (!adj.has(from)) adj.set(from, new Set());
-        adj.get(from).add(to); // the edge still orders the studios / 단계 계산에는 포함
+        if (r.gone) e.status = 'away';
+        for (const n of [fromNode, ...deps]) { // the edge still orders the nodes / 단계 계산에는 포함
+          if (!adj.has(n)) adj.set(n, new Set());
+          adj.get(n).add(toNode);
+        }
       }
       edges.push(e);
+      if (!nodes.has(fromNode)) nodes.set(fromNode, { studio: from, inst: fromInst });
+      if (!nodes.has(toNode)) nodes.set(toNode, { studio: to, inst: r.inst, gone: r.gone });
     }
   });
   // stages: longest path over the applied edges / 단계: 적용된 간선 위의 최장 경로
-  const nodes = new Set();
-  for (const e of edges) { nodes.add(e.from); nodes.add(e.to); }
   const stage = new Map();
   const ins = new Map();
-  for (const e of edges) if (e.status === 'ok' || e.status === 'away') { if (!ins.has(e.to)) ins.set(e.to, new Set()); ins.get(e.to).add(e.from); }
+  for (const e of edges) if (e.status === 'ok' || e.status === 'away') { if (!ins.has(e.toNode)) ins.set(e.toNode, new Set()); for (const n of [e.fromNode, ...e.deps]) ins.get(e.toNode).add(n); }
   const level = (n, guard = 0) => {
     if (stage.has(n)) return stage.get(n);
     if (guard > 64) return 0;
@@ -402,14 +519,14 @@ export function buildSendPlan(state = appState) {
     stage.set(n, L);
     return L;
   };
-  for (const n of nodes) level(n);
-  const order = [...nodes].sort((a, b) => stage.get(a) - stage.get(b) || byOrder(a, b));
+  for (const n of nodes.keys()) level(n);
+  const order = [...nodes.keys()].sort((a, b) => stage.get(a) - stage.get(b) || byOrder(a, b));
   const inbound = new Map();
   for (const e of edges) {
-    if (!inbound.has(e.to)) inbound.set(e.to, []);
-    inbound.get(e.to).push(e);
+    if (!inbound.has(e.toNode)) inbound.set(e.toNode, []);
+    inbound.get(e.toNode).push(e);
   }
-  return { sends, edges, stage, order, inbound };
+  return { sends, edges, stage, order, inbound, nodes };
 }
 
 function loopPath(adj, a, b) {
@@ -432,9 +549,16 @@ function loopPath(adj, a, b) {
 // ==========================================================================
 
 /** The receive record stored in a studio's document, or null. / 스튜디오 문서의 받기 기록 */
+const asLink = (link) => (link && typeof link === 'object' && (Array.isArray(link.sends) || typeof link.voiceId === 'string') ? link : null);
 export function getTrajLink(studioId, state = appState) {
-  const link = state.studioParams?.[studioId]?.trajLink;
-  return link && typeof link === 'object' && (Array.isArray(link.sends) || typeof link.voiceId === 'string') ? link : null;
+  return asLink(state.studioParams?.[studioId]?.trajLink);
+}
+
+/** The receive record of an instance: the editor's document, or its stored one. / 인스턴스의 받기 기록 */
+export function getInstanceTrajLink(studio, inst = null) {
+  const i = liveInst(studio, inst);
+  if (!i || isFocused(i)) return getTrajLink(studio);
+  return asLink(studio === 'glissando' ? i.doc?.params?.trajLink : i.doc?.trajLink);
 }
 
 function writeLink(studioId, link) {
@@ -448,6 +572,16 @@ function writeLink(studioId, link) {
 /** Id of the Glissando voice that is written by sends (not protected by a lock). / 보내기가 쓰는 보이스 */
 export function receivedVoiceId(state = appState) {
   return getTrajLink('glissando', state)?.voiceId || null;
+}
+
+/** Ids of every Glissando voice of the editor that sends write (one per received line). / 보내기가 쓰는 모든 보이스 */
+export function receivedVoiceIds(state = appState) {
+  const link = getTrajLink('glissando', state);
+  const ids = new Set();
+  if (!link || !Array.isArray(link.sends)) return ids;
+  if (typeof link.voiceId === 'string') ids.add(link.voiceId);
+  for (const id of Object.values(link.voices && typeof link.voices === 'object' ? link.voices : {})) if (typeof id === 'string') ids.add(id);
+  return ids;
 }
 
 // ==========================================================================
@@ -489,48 +623,99 @@ function composeInbound(edges, missing) {
 }
 
 /**
- * Write every receiving studio whose combined line changed, in stage order. No undo step of its own
- * (`sig` makes it self-healing after undo / redo). Returns the studios written.
- * 단계 순서대로, 합성 선이 바뀐 받는 스튜디오를 다시 씀 (자체 실행 취소 단계 없음).
+ * The lines of a studio that keeps one voice per line: [{ key, traj }], key = "<send id>:<line key>".
+ * replace → the set becomes that send's lines (an "all lines" send = every line, at most SEND_SET_MAX);
+ * add → that send's contour (of its line, or of the mean for "all lines") is added to every line so far.
+ * 선마다 보이스를 두는 스튜디오가 받는 선 묶음. 교체 → 그 보내기의 선들, 더하기 → 그 윤곽을 지금까지의 모든 선에 더함.
+ */
+function composeInboundSet(edges, missing) {
+  let set = [];
+  for (const e of edges) {
+    const all = listSourceLines(e.send.from.studio, e.send.from.inst, { heard: !!e.send.from.heard });
+    const many = e.line === ALL_LINES;
+    const real = many ? pickedLines(all, e.send.from) : all.filter((l) => l.key !== MEAN_LINE);
+    const picked = many ? real : all.filter((l) => String(l.key) === String(e.line));
+    const src = picked.map((l) => ({ key: `${e.sendId}:${l.key}`, traj: lineToTrajectory(l) })).filter((x) => x.traj);
+    if (!src.length) { missing.add(`${e.sendId}>${e.to}`); continue; }
+    if (e.mode !== 'add' || !set.length) { set = src.slice(0, SEND_SET_MAX); continue; }
+    const contourLine = many ? pickedMean(all, e.send.from) : null;
+    const contour = many ? (contourLine ? lineToTrajectory(contourLine) : null) : src[0].traj;
+    if (contour) set = set.map((x) => ({ key: x.key, traj: composeTrajectory(x.traj, contour, 'add') }));
+  }
+  return set;
+}
+
+/**
+ * Write every receiving instance whose combined line changed, in stage order — the one in the editor directly,
+ * any other into its stored document. No undo step of its own (`sig` makes it self-healing after undo / redo).
+ * Returns the nodes written (`<studio>` for an editor document).
+ * 단계 순서대로, 합성 선이 바뀐 받는 인스턴스를 다시 씀 (에디터의 것은 바로, 그 밖의 것은 저장 문서에). 자체 실행 취소 단계 없음.
  */
 export function evaluateSends({ force = false } = {}) {
   if (evaluating) return [];
   evaluating = true;
   const done = [];
+  let stored = false;
   try {
     const adopted = migrateLegacyLinks();
     const plan = buildSendPlan();
     const missing = new Set();
     const bindings = [];
-    for (const to of plan.order) {
+    for (const key of plan.order) {
+      const node = plan.nodes.get(key);
+      const to = node.studio;
       const target = targets.get(to);
-      if (!target) continue;
-      const edges = (plan.inbound.get(to) || []).filter((e) => e.status === 'ok');
-      const link = getTrajLink(to);
-      if (!edges.length) {
-        const stillAway = (plan.inbound.get(to) || []).some((e) => e.status === 'away');
-        if (link && Array.isArray(link.sends) && !stillAway) { writeLink(to, null); done.push(to); }
+      if (!target || node.gone) continue;
+      const inst = liveInst(to, node.inst);
+      const away = !!inst && !isFocused(inst); // not in the editor: its stored document is written / 에디터에 없음 → 저장 문서에 씀
+      // `write` runs with this instance's document in the editor slot, so a target is the same code either way
+      // 쓰는 동안 이 인스턴스의 문서가 에디터 슬롯에 있으므로, 받는 쪽 코드는 어느 경우든 같음
+      const write = (fn) => {
+        if (away) { withInstanceInEditor(inst.id, fn); stored = true; } else fn();
+        done.push(key);
+      };
+      const edges = (plan.inbound.get(key) || []).filter((e) => e.status === 'ok');
+      const link = getInstanceTrajLink(to, node.inst);
+      const record = link && Array.isArray(link.sends) ? link : null;
+      const bind = () => { for (const e of edges) if (!e.send.bound[to] && node.inst) bindings.push({ id: e.sendId, to, inst: node.inst }); };
+      if (target.multi) {
+        // A studio that carries many lines is told WHICH lines (studio, instance, keys); it reads them live.
+        // 여러 선을 옮기는 스튜디오에는 어떤 선인지(스튜디오·인스턴스·키)만 알림 — 선은 그쪽이 실시간으로 읽음
+        if (!edges.length) {
+          if (record) write(() => target.applyLines([], { history: false, link: null }));
+          continue;
+        }
+        const spec = edges.map((e) => ({ studio: e.from, inst: e.send.from.inst || null, line: e.line, ...(e.send.from.keys ? { keys: e.send.from.keys } : {}), ...(e.send.from.heard ? { heard: true } : {}) }));
+        const sig = `multi2|${JSON.stringify(spec)}`; // "2": the receiver reads the instance named in the spec / 2 = 명시된 인스턴스에서 읽음
+        bind();
+        if (!force && link && link.sig === sig) continue;
+        write(() => target.applyLines(spec, { history: false, link: { ...(record || {}), sends: edges.map((e) => e.sendId), sig } }));
         continue;
       }
-      const traj = composeInbound(edges, missing);
-      if (!traj) continue;
+      if (!edges.length) {
+        if (record) write(() => writeLink(to, null));
+        continue;
+      }
       const ids = edges.map((e) => `${e.sendId}:${e.mode}`).join(',');
-      const sig = trajSig(traj, ids);
-      const legacy = adopted?.find((x) => x.to === to);
+      // the sources are read BEFORE the receiving document is put in the editor slot / 출처는 쓰기 전에 읽음
+      const set = target.applySet ? composeInboundSet(edges, missing) : null;
+      const traj = set ? set[0]?.traj : composeInbound(edges, missing);
+      if (!traj) continue;
+      const sig = set && set.length > 1 ? `${ids}#${set.length}:${hashText(set.map((x) => `${x.key}${trajSig(x.traj)}`).join('|'))}` : trajSig(traj, ids);
+      const legacy = away ? null : adopted?.find((x) => x.to === to);
       if (legacy) { // keep what an old project shows; follow from now on / 예전 프로젝트는 그대로 두고 이후부터 따라감
         const { voiceId, voiceName, locked, sig: _old, ...keep } = legacy.link;
         writeLink(to, { ...keep, sends: edges.map((e) => e.sendId), sig });
         continue;
       }
-      for (const e of edges) if (!e.send.bound[to]) bindings.push({ id: e.sendId, to, inst: receiverInst(to) });
+      bind();
       if (!force && link && link.sig === sig) continue;
-      const keep = link && Array.isArray(link.sends) ? link : {};
-      target.apply(traj, { history: false, link: { ...keep, sends: edges.map((e) => e.sendId), sig } });
-      done.push(to);
+      const next = { ...(record || {}), sends: edges.map((e) => e.sendId), sig };
+      write(() => (set ? target.applySet(set, { history: false, link: next }) : target.apply(traj, { history: false, link: next })));
     }
-    if (bindings.some((b) => b.inst)) { // first write binds the receiving instance / 처음 쓴 인스턴스에 묶음
+    if (bindings.length) { // first write binds the receiving instance / 처음 쓴 인스턴스에 묶음
       const list = getSends();
-      for (const b of bindings) { const s = list.find((x) => x.id === b.id); if (s && b.inst) s.bound[b.to] = b.inst; }
+      for (const b of bindings) { const s = list.find((x) => x.id === b.id); if (s && !s.bound[b.to]) s.bound[b.to] = b.inst; }
       setSendList(list);
     }
     lastMissing = missing;
@@ -539,6 +724,9 @@ export function evaluateSends({ force = false } = {}) {
   } finally {
     evaluating = false;
   }
+  // stored documents changed without an event of their own: tell the Manager (mixer, Master View)
+  // 저장 문서는 자체 이벤트 없이 바뀌었으므로 매니저에 알림
+  if (stored) dispatch({ type: 'sends/stored', scope: ['manager'] });
   return done;
 }
 
@@ -550,35 +738,42 @@ export const syncTrajectoryLinks = () => evaluateSends();
 // ==========================================================================
 
 /**
- * Add a send. Returns { ok, id, reason?, loops? }. A direct send that would close a loop is refused;
- * a Master send skips the receivers that would (they show as "loop").
- * 보내기 추가. 순환을 만드는 직접 보내기는 거부, 마스터 보내기는 해당 대상만 건너뜀.
+ * Add a send. `toInst` = the receiving instance (default: the one in the editor of `to`). Returns
+ * { ok, id, reason?, loops? }. A direct send that would close a loop is refused; a Master send skips the
+ * receivers that would (they show as "loop"). A studio may send to another instance of itself.
+ * 보내기 추가 (toInst = 받는 인스턴스, 기본은 에디터의 것). 순환을 만드는 직접 보내기는 거부, 마스터 보내기는 해당 대상만 건너뜀.
  */
-export function addSend({ from, to, mode = 'replace', locked } = {}) {
+export function addSend({ from, to, toInst = null, mode = 'replace', locked } = {}) {
   if (!from || !sources.has(from.studio)) return { ok: false, reason: 'source' };
   if (to !== MASTER && !targets.has(to)) return { ok: false, reason: 'target' };
-  if (to === from.studio) return { ok: false, reason: 'self' };
+  const bound = {};
+  if (to !== MASTER) {
+    const r = liveInst(to, toInst)?.id || receiverInst(to) || null;
+    if (r) bound[to] = r;
+  }
   const send = normalizeSend({
     from: { ...from, inst: from.inst || getFocusedId(from.studio) || null },
-    to, mode,
-    locked: from.studio === 'glissando' && from.line !== receivedVoiceId() ? (locked ?? true) : false,
+    to, mode, bound,
+    locked: from.studio === 'glissando' && !receivedVoiceIds().has(from.line) ? (locked ?? true) : false,
   });
   if (send.locked) send.sig = trajectorySignature(getVoiceById(send.from.line));
   const trial = buildSendPlan({ ...appState, studioParams: { ...appState.studioParams, [SENDS_KEY]: { list: [...getSends(), send] } } });
   const mine = trial.edges.filter((e) => e.sendId === send.id);
+  if (to !== MASTER && mine.some((e) => e.status === 'self')) return { ok: false, reason: 'self' };
   const loops = mine.filter((e) => e.status === 'loop');
   if (to !== MASTER && loops.length) return { ok: false, reason: 'loop', path: loops[0].path };
   editSends((list) => { list.push(send); }, { type: 'sends/add' });
-  return { ok: true, id: send.id, loops: loops.map((e) => e.to) };
+  return { ok: true, id: send.id, loops: loops.map((e) => e.toNode) };
 }
 
-/** Change mode / on / to / except of a send. / 보내기 설정 변경 */
+/** Change mode / on / except / heard (line as heard) of a send. / 보내기 설정 변경 */
 export function setSend(id, patch) {
   return editSends((list) => {
     const s = list.find((x) => x.id === id);
     if (!s) return false;
     if (patch.mode && SEND_MODES.includes(patch.mode)) s.mode = patch.mode;
     if (patch.on !== undefined) s.on = !!patch.on;
+    if (patch.heard !== undefined) { if (patch.heard) s.from.heard = true; else delete s.from.heard; }
     if (Array.isArray(patch.except)) s.except = patch.except;
     return true;
   }, { type: 'sends/set' });
@@ -593,8 +788,9 @@ export function removeSend(id) {
 }
 
 /**
- * Move a send one place up (dir −1) or down (+1) among the sends a studio receives: it is moved in the
- * list to just before / after its neighbour there. / 받는 스튜디오 안에서 한 칸 위·아래로
+ * Move a send one place up (dir −1) or down (+1) among the sends a node receives (`to` = node key; a studio
+ * id = its editor document): it is moved in the list to just before / after its neighbour there.
+ * 받는 노드 안에서 한 칸 위·아래로 (to = 노드 키, 스튜디오 id = 에디터 문서)
  */
 export function moveInbound(to, sendId, dir) {
   const plan = buildSendPlan();
@@ -633,11 +829,12 @@ export function importTrajectory(studioId, voice, { locked = true } = {}) {
   return addSend({ from: { studio: 'glissando', line: voice.id, name: voice.name }, to: studioId, mode: 'replace', locked });
 }
 
-/** Stop a studio from receiving: direct sends go, Master sends skip it. Its line stays. / 받기 해제 */
-export function unlinkTrajectory(studioId) {
+/** Stop a node (studio id = its editor document) from receiving: direct sends go, Master sends skip it. Its line stays. / 받기 해제 */
+export function unlinkTrajectory(node) {
   const plan = buildSendPlan();
-  const ids = new Set((plan.inbound.get(studioId) || []).map((e) => e.sendId));
-  if (!ids.size && !getTrajLink(studioId)) return false;
+  const studioId = nodeStudio(node);
+  const ids = new Set((plan.inbound.get(node) || []).map((e) => e.sendId));
+  if (!ids.size && !getInstanceTrajLink(studioId, nodeInst(node))) return false;
   editSends((list) => {
     for (let i = list.length - 1; i >= 0; i--) {
       const s = list[i];
@@ -651,33 +848,34 @@ export function unlinkTrajectory(studioId) {
 
 // --- Glissando voice locks / 글리산도 보이스 잠금 ---------------------------
 
-/** Every studio that receives this Glissando voice: [{ studio, link: send }]. / 이 보이스를 받는 스튜디오 */
+/** Every receiver of this voice of the Glissando in the editor: [{ studio, node, link: send }]. / 이 보이스를 받는 곳 */
 export function linksOfVoice(voiceId, state = appState) {
   const out = [];
   const seen = new Set();
   for (const e of buildSendPlan(state).edges) {
-    if (e.from !== 'glissando' || e.line !== voiceId || e.status === 'loop' || e.status === 'self' || seen.has(e.to)) continue;
-    seen.add(e.to);
-    out.push({ studio: e.to, link: e.send });
+    if (e.fromNode !== 'glissando' || e.line !== voiceId || e.status === 'loop' || e.status === 'self' || seen.has(e.toNode)) continue;
+    seen.add(e.toNode);
+    out.push({ studio: e.to, node: e.toNode, link: e.send });
   }
   return out;
 }
 
-/** Ids of the Glissando voices that are sent somewhere. / 보내지고 있는 보이스 id */
+/** Ids of the voices of the Glissando in the editor that are sent somewhere. / 보내지고 있는 보이스 id */
 export function linkedVoiceIds(state = appState) {
   const ids = new Set();
-  for (const s of getSends(state)) if (s.from.studio === 'glissando' && sendReceivers(s).length) ids.add(s.from.line);
+  // a duplicated instance has the same voice ids: only sends that read the editor's document count / 복제 인스턴스는 보이스 id가 같음
+  for (const s of getSends(state)) if (s.from.studio === 'glissando' && nodeKey('glissando', s.from.inst) === 'glissando' && sendReceivers(s).length) ids.add(s.from.line);
   return ids;
 }
 
 /** Lock (protect) or unlock (linked editing) every send of a voice. / 보이스의 모든 보내기 잠금·해제 */
 export function setVoiceLinksLocked(voiceId, locked) {
   const sig = trajectorySignature(getVoiceById(voiceId));
-  if (voiceId === receivedVoiceId()) return 0;
+  if (receivedVoiceIds().has(voiceId)) return 0;
   return editSends((list) => {
     let n = 0;
     for (const s of list) {
-      if (s.from.studio !== 'glissando' || s.from.line !== voiceId || !!s.locked === !!locked) continue;
+      if (s.from.studio !== 'glissando' || s.from.line !== voiceId || !!s.locked === !!locked || nodeKey('glissando', s.from.inst) !== 'glissando') continue;
       s.locked = !!locked;
       s.sig = sig || s.sig; // re-locking adopts the current shape / 다시 잠그면 현재 모양이 보호 대상
       n++;
@@ -689,9 +887,9 @@ export function setVoiceLinksLocked(voiceId, locked) {
 /** Locked sends whose voice no longer matches its protected shape: [{ studio, link, voice }]. */
 export function findLockedViolations(state = appState) {
   const out = [];
-  const managed = receivedVoiceId(state);
+  const managed = receivedVoiceIds(state);
   for (const s of getSends(state)) {
-    if (s.from.studio !== 'glissando' || !s.locked || s.from.line === managed) continue;
+    if (s.from.studio !== 'glissando' || !s.locked || managed.has(s.from.line)) continue;
     if (s.from.inst && getFocusedId('glissando') && s.from.inst !== getFocusedId('glissando')) continue; // another instance / 다른 인스턴스
     const voice = state.voices.find((v) => v.id === s.from.line);
     if (voice && trajectorySignature(voice) !== s.sig) out.push({ studio: sendReceivers(s)[0] || s.to, link: s, voice });
@@ -740,6 +938,16 @@ registerSelfCheck('Trajectory link: signature ignores sound fields, breakpoints 
   a.near(add.pts[128].midi, 76, 1e-6, 'add = base + contour (64 + 12)');
   a.near(add.duration, 2, 1e-9, 'add keeps the base timing');
   a.near(composeTrajectory(add, rise, 'replace').pts[0].midi, 50, 1e-6, 'replace discards what came before');
+  // ticked lines of an "all lines" send / "모든 선" 보내기의 체크한 선
+  const L = (key, m) => ({ key, pts: [{ t: 0, m }, { t: 1, m }] });
+  const all = [L('a', 60), L('b', 62), L('c', 70), { key: MEAN_LINE, pts: [{ t: 0, m: 64 }, { t: 1, m: 64 }] }];
+  a.equal(pickedLines(all, { line: ALL_LINES }).map((l) => l.key).join(), 'a,b,c', 'no keys = every real line');
+  a.equal(pickedLines(all, { line: ALL_LINES, keys: ['c', 'a'] }).map((l) => l.key).join(), 'a,c', 'keys = only the ticked lines');
+  const ns = normalizeSend({ from: { studio: 'glissando', line: ALL_LINES, keys: ['a', 'a', 'b'] }, to: 'cloud', locked: true });
+  a.equal(ns.from.keys.join(), 'a,b', 'keys kept (unique)');
+  a.ok(!ns.locked, 'a several-line send has no lock');
+  a.ok(!normalizeSend({ from: { studio: 'glissando', line: 'a', keys: ['b'] }, to: 'cloud' }).from.keys, 'keys only with all lines');
+  a.near(pickedMean(all, { line: ALL_LINES, keys: ['a', 'b'] }).pts[0].m, 61, 1e-9, 'one-line studio: mean of the ticked lines');
 }, { group: 'studio' });
 
 registerSelfCheck('Sends: master expands, loops are cut in list order, stages put A → B before B → C, inbound order is the list order', (a) => {

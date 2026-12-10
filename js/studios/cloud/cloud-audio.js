@@ -19,6 +19,7 @@
  * 실시간: 정렬된 t0 배열을 커서로 훑는 룩어헤드 창 (틱당 창 안의 이벤트만 처리).
  */
 
+import { focusedPitchHook, eachBranchVoice, vibratoFirst, vibThenDiscretize } from '../../modules/discretize.js';
 import { applyAdsrToCurve } from '../../core/adsr.js';
 import { timbreSpecAdsr } from '../../modules/timbre-spec.js';
 import { clamp } from '../../core/math-utils.js';
@@ -30,7 +31,7 @@ import { createVoiceModEvaluator, voiceModCentsCurve, voiceModGainCurve } from '
 import { getOutputBus, createOfflineOutput } from '../../audio/output-bus.js';
 import { encodeWav, triggerDownload, measurePeak, EXPORT_SAMPLE_RATE, createBrightShelf } from '../../audio/audio-engine.js';
 import { createLiveTransport } from '../../audio/live-transport.js';
-import { lowerBound, envelopeAt } from './cloud-engine.js';
+import { lowerBound, envelopeAt, eventMidiU, eventSpaceU, eventBent } from './cloud-engine.js';
 import { getCloudParams, getCloudEvents } from '../cloud-studio.js';
 import { createToneSource } from '../../audio/sample-voice.js'; // the shared voice-source seam (D-1) / 공용 음원 이식점
 
@@ -70,7 +71,11 @@ function takeStrip(pl, at) {
   const pan = pl.ctx.createStereoPanner ? pl.ctx.createStereoPanner() : null;
   if (pan) gain.connect(pan).connect(pl.master);
   else gain.connect(pl.master);
-  const s = { gain, pan, freeAt: -1 };
+  // Third axis 'timbre': a high shelf per strip, set per grain (only when some grain is off z = ½)
+  // 세 번째 축 '음색': 스트립마다 하이 셸프, 그레인마다 설정 (z = ½이 아닌 그레인이 있을 때만)
+  let shelf = null;
+  if (pl.ev.shelf) { shelf = pl.ctx.createBiquadFilter(); shelf.type = 'highshelf'; shelf.gain.value = 0; shelf.connect(gain); }
+  const s = { gain, pan, shelf, in: shelf || gain, freeAt: -1 };
   pl.strips.push(s);
   return s;
 }
@@ -79,7 +84,14 @@ function takeStrip(pl, at) {
  * Schedule event i at context time `at`, skipping its first `offset` seconds (cue inside an
  * event). Frequencies stay strictly positive for exponentialRamp. / 이벤트 하나 스케줄
  */
+/** One event once per branch of the Signal flow (each at 1 / N level: parallel patches are heard). / 가지마다 한 번 */
 function playEvent(pl, i, at, offset = 0) {
+  let any = false;
+  eachBranchVoice('cloud', pl.ctx, (w) => { if (playEventBranch(pl, i, at, offset, w)) any = true; });
+  return any;
+}
+
+function playEventBranch(pl, i, at, offset = 0, w = 1) {
   const { ev, ctx, ts } = pl;
   const dur = ev.dur[i];
   const docRem = dur - offset;
@@ -88,44 +100,73 @@ function playEvent(pl, i, at, offset = 0) {
   const strip = takeStrip(pl, at);
   if (!strip) { pl.stats.skipped++; return false; }
   const u0 = offset / dur;
-  const hzLin = (u) => midiToFreq(ev.p0[i] + (ev.p1[i] - ev.p0[i]) * u);
+  const hzLin = (u) => midiToFreq(eventMidiU(ev, i, u)); // glide + Doppler (physical cloud) / 글라이드 + 도플러
+  const bent = eventBent(ev, i); // the pitch line is a curve (Doppler, or a drawn grain path) / 음고 선이 곡선 (도플러 또는 그린 궤적)
   // Manager Warp: the grain glide follows the bent space (then it is a curve) / 매니저 곡률: 그레인 글리산도가 휜 공간을 따름
-  const hzAt = pl.pitchWarp ? (u) => clamp(pl.pitchWarp((ev.t0[i] + u * dur) / ts, hzLin(u)), 20, 18000) : (u) => clamp(hzLin(u), 20, 18000);
+  // Discretize time axis: the grain's glide is read at the held time (inside the grain) / 이산화 시간 축: 그레인 안에서 붙잡은 시각
+  // Per-voice (per-grain) tremolo / vibrato (core/voice-mod.js), on grain time; Signal flow vibrato → Discretize: the
+  // glide is built without the discretization and the vibrato goes into it (not on detune) / 비브라토 → 이산화
+  const vm = createVoiceModEvaluator(pl.params.voiceMod, i, ev.p0[i]);
+  const vf = vibratoFirst('cloud', pl.pitchWarp, vm);
+  const pw = vf ? vf.base : pl.pitchWarp;
+  const hold = pw?.time;
+  const uHeld = hold ? (u) => clamp((hold((ev.t0[i] + u * dur) / ts) * ts - ev.t0[i]) / dur, 0, 1) : (u) => u;
+  const hzAt = pw ? (u) => clamp(pw((ev.t0[i] + u * dur) / ts, hzLin(uHeld(u))), 20, 18000) : (u) => clamp(hzLin(u), 20, 18000);
   const n = clamp(Math.ceil(rem * 200), 16, 256);
   let curve = new Float32Array(n);
-  const amp = ev.gain[i];
-  for (let k = 0; k < n; k++) curve[k] = amp * envelopeAt(ev.envelope, u0 + ((1 - u0) * k) / (n - 1), dur, ev.attack);
+  const amp = ev.gain[i] * w; // branch share / 가지 몫
+  for (let k = 0; k < n; k++) curve[k] = amp * envelopeAt(ev.envelope, u0 + ((1 - u0) * k) / (n - 1), dur, ev.attack, ev.envTable);
+  // Third axis 'space' / 'physical': level 1/d and direction from the grain's place around the listener
+  // 세 번째 축 '공간'·'물리': 청취자 주위 위치에서 레벨(1/d)과 방향
+  let panCurve = null;
+  if (ev.spatial) {
+    const moving = ev.vx[i] !== 0 || ev.vy[i] !== 0;
+    const sp = { gain: 1, pan: 0 };
+    if (moving) panCurve = new Float32Array(n);
+    for (let k = 0; k < n; k++) {
+      eventSpaceU(ev, i, moving ? u0 + ((1 - u0) * k) / (n - 1) : 0, sp);
+      curve[k] *= sp.gain;
+      if (panCurve) panCurve[k] = sp.pan;
+    }
+    if (!panCurve) panCurve = sp.pan; // a number = it stays there / 숫자 = 제자리
+  }
   if (pl.ampMask) {
     // Manager shape mask (real sec, Hz) / 매니저 모양 마스크 (실제 시간)
     for (let k = 0; k < n; k++) { const u = u0 + ((1 - u0) * k) / (n - 1); curve[k] *= pl.ampMask((ev.t0[i] + u * dur) / ts, hzAt(u)); }
   }
-  // Per-voice (per-grain) tremolo / vibrato (core/voice-mod.js), on grain time / 그레인별 트레몰로·비브라토
-  const vm = createVoiceModEvaluator(pl.params.voiceMod, i, ev.p0[i]);
   applyAdsrToCurve(timbreSpecAdsr(pl.params.timbre), curve, offset, docRem, dur); // timbre ADSR per grain / 그레인별 음색 ADSR
   curve = voiceModGainCurve(vm, curve, offset, docRem); // grain time (document), like Fractal / 그레인 시간 (문서)
   curve[curve.length - 1] = 0;
   if (offset > 0) curve[0] = 0; // join mid-event without a click / 중간 진입도 0에서 시작
   const osc = createToneSource(ctx, { wave: pl.wave });
-  const vib = voiceModCentsCurve(vm, new Float32Array(2), offset, docRem);
-  if (vib.length > 2) osc.detune.setValueCurveAtTime(vib, at, rem);
-  if (pl.pitchWarp) {
+  const vib = vf ? null : voiceModCentsCurve(vm, new Float32Array(2), offset, docRem);
+  if (vib && vib.length > 2) osc.detune.setValueCurveAtTime(vib, at, rem);
+  if (pl.pitchWarp || bent) {
     const fc = new Float32Array(n);
     for (let k = 0; k < n; k++) fc[k] = hzAt(u0 + ((1 - u0) * k) / (n - 1));
-    osc.frequency.setValueCurveAtTime(fc, at, rem);
+    osc.frequency.setValueCurveAtTime(vf ? vibThenDiscretize(fc, vm, { vt0: offset, vdur: docRem, real0: (ev.t0[i] + u0 * dur) / ts, realDur: rem, disc: vf.disc }) : fc, at, rem);
   } else {
     osc.frequency.setValueAtTime(hzAt(u0), at);
     osc.frequency.exponentialRampToValueAtTime(hzAt(1), at + rem);
   }
   strip.gain.gain.setValueCurveAtTime(curve, at, rem);
-  if (strip.pan) strip.pan.pan.setValueAtTime(clamp(ev.pan[i] * (pl.params.timbre?.stereo ?? 0.6), -1, 1), at);
+  if (strip.pan) {
+    if (panCurve instanceof Float32Array) strip.pan.pan.setValueCurveAtTime(panCurve, at, rem);
+    else strip.pan.pan.setValueAtTime(panCurve !== null ? panCurve : clamp(ev.pan[i] * (pl.params.timbre?.stereo ?? 0.6), -1, 1), at);
+  }
+  if (strip.shelf) {
+    // brightness of the grain: ∓ brightDb above its 2nd harmonic (z = ½ → 0 dB) / 그레인 밝기
+    strip.shelf.frequency.setValueAtTime(clamp(2.5 * hzAt(0.5), 60, 18000), at);
+    strip.shelf.gain.setValueAtTime((ev.z[i] - 0.5) * 2 * ev.brightDb, at);
+  }
   strip.freeAt = at + rem;
   if (pl.brightWarp) { // Manager Warp brightness / 매니저 곡률 밝기
     const fq = new Float32Array(n);
     for (let k = 0; k < n; k++) fq[k] = hzAt(u0 + ((1 - u0) * k) / (n - 1));
     const sh = createBrightShelf(ctx, fq, (k) => (ev.t0[i] + (u0 + ((1 - u0) * k) / (n - 1)) * dur) / ts, pl.brightWarp, at, rem);
-    osc.connect(sh).connect(strip.gain);
+    osc.connect(sh).connect(strip.in);
     osc.onended = () => { try { sh.disconnect(); } catch { /* ignore */ } };
-  } else osc.connect(strip.gain);
+  } else osc.connect(strip.in);
   osc.start(at);
   osc.stop(at + rem + 0.005);
   pl.oscs.add(osc);
@@ -183,8 +224,8 @@ const transport = createLiveTransport({
   masterGain: ({ ev }) => LIVE_MASTER * ev.levelScale,
   output: (ctx) => studioLiveOutput(ctx, 'cloud', () => getCloudParams().tremolo, getOutputBus(ctx)), // → studio output tremolo → bus / 스튜디오 출력 트레몰로 경유
   schedule: (ctx, master, { params, ev }, { when, fromSec }) => {
-    const pl = createPlayer(ctx, master, { ev, params, maxStrips: Math.max(params.maxPolyphony, ev.polyCap || 0) + 8 });
-    return { pl, cursor: scheduleOngoing(pl, fromSec, when), horizonSec: fromSec, dynamicNodes: () => [...pl.oscs, ...pl.strips.flatMap((s) => [s.gain, s.pan])] };
+    const pl = createPlayer(ctx, master, { ev, params, maxStrips: Math.max(params.maxPolyphony, ev.polyCap || 0) + 8, pitchWarp: focusedPitchHook('cloud') });
+    return { pl, cursor: scheduleOngoing(pl, fromSec, when), horizonSec: fromSec, dynamicNodes: () => [...pl.oscs, ...pl.strips.flatMap((s) => [s.gain, s.pan, s.shelf].filter(Boolean))] };
   },
   onPass: (pass) => {
     perf.ticks = 0;

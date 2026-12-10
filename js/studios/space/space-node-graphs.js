@@ -118,7 +118,7 @@ export function createNodeGraphs(o) {
       const Y = (v) => H - PAD - ((v - lo) / (hi - lo)) * (H - 2 * PAD);
       g.toVal = (py) => lo + ((H - PAD - py) / (H - 2 * PAD)) * (hi - lo);
       g.toFrac = (px) => Math.min(1, Math.max(0, (px - PAD) / Math.max(1, w - 2 * PAD)));
-      ctx.strokeStyle = 'rgba(148,163,184,0.18)';
+      ctx.strokeStyle = 'rgba(147,155,168,0.18)';
       ctx.lineWidth = 1;
       if (lo < 0 && hi > 0) { ctx.beginPath(); ctx.moveTo(0, Y(0)); ctx.lineTo(w, Y(0)); ctx.stroke(); }
       for (const f of m.fr) { ctx.beginPath(); ctx.moveTo(X(f), 0); ctx.lineTo(X(f), H); ctx.stroke(); }
@@ -135,7 +135,7 @@ export function createNodeGraphs(o) {
         const py = Y(n[k]);
         g.pts.push({ id: n.id, px, py });
         const on = sel.has(n.id);
-        ctx.fillStyle = on ? '#f8fafc' : '#0f172a';
+        ctx.fillStyle = on ? '#f5f6f8' : '#12151b';
         ctx.strokeStyle = COLORS[k];
         ctx.lineWidth = on ? 2 : 1.5;
         ctx.beginPath();

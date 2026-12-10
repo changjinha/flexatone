@@ -32,6 +32,7 @@ import { getSpaceParams, getSpaceDocTarget } from '../studios/space/space-doc.js
 import { HELP_DB } from './option-inspector.js';
 import { showVideoProgress, hideVideoProgress } from './studio-video.js';
 import { getProjectFileName } from './file-name-chip.js';
+import { restoreOpts, persistOpts } from './persist-opts.js';
 
 Object.assign(I18N.en, {
   'trx.button': '🎚 Tracks',
@@ -115,6 +116,8 @@ HELP_DB['app.trackExport'] = {
 };
 
 const opts = { outputStage: false, bits: 24, mix: false, pack: 'zip' };
+restoreOpts('trackExport', opts); // kept across reloads / 새로고침 후에도 유지
+const saveOpts = persistOpts('trackExport', () => opts);
 let dlg = null;
 let state = null; // { scope, tracks, sel:Set, folder }
 let job = null;
@@ -145,7 +148,7 @@ function managerTracks() {
     tracks: list.map((inst) => ({
       key: inst.id,
       name: inst.name || inst.id,
-      color: inst.color || '#94a3b8',
+      color: inst.color || '#939ba8',
       sub: `${studioName(inst.studio)} · ${(Number(inst.start) || 0).toFixed(1)}–${((Number(inst.start) || 0) + mixer.clipLength(inst)).toFixed(1)} s`,
       render: async (o) => { const r = await mixer.exportCycleWav({ download: false, only: [inst.id], outputStage: o.outputStage }); return r.ok ? r.buffer : null; },
     })),
@@ -162,7 +165,7 @@ function spaceTracks() {
     tracks: params.sources.filter((s) => (anySolo ? s.solo : !s.muted)).map((s) => ({
       key: s.id,
       name: s.name || s.id,
-      color: s.color || '#94a3b8',
+      color: s.color || '#939ba8',
       sub: s.input?.kind === 'import' || s.input?.kind === 'track' ? String(s.input.target || '') : '',
       render: (o) => renderSpaceBuffer({ params: solo(s.id), outputStage: o.outputStage }),
     })),
@@ -181,7 +184,7 @@ function studioTracks(studio) {
       tracks: st.list.map((l) => ({
         key: l.key,
         name: l.name,
-        color: '#94a3b8',
+        color: '#939ba8',
         sub: '',
         render: async (o) => { const r = await awaitInstanceBuffer({ target: stemTarget(base, l.key), content: 'doc', sampleRate: EXPORT_SAMPLE_RATE }); return o.outputStage ? withOutputStage(r.buffer) : r.buffer; },
       })),
@@ -189,7 +192,7 @@ function studioTracks(studio) {
       empty: t('trx.empty.studio'),
     };
   }
-  return { tracks: [{ key: base, name: studioName(studio), color: '#94a3b8', sub: '', render: whole }], mix: null, empty: t('trx.empty.studio'), note: t('trx.single') };
+  return { tracks: [{ key: base, name: studioName(studio), color: '#939ba8', sub: '', render: whole }], mix: null, empty: t('trx.empty.studio'), note: t('trx.single') };
 }
 
 function loadScope(scope) {
@@ -241,6 +244,7 @@ export function openTrackExportDialog({ hooks, scope = null } = {}) {
 
 function close() {
   if (job) return;
+  saveOpts();
   dlg?.remove();
   dlg = null;
 }
