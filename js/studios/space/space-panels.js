@@ -425,6 +425,7 @@ export function mountSpaceWorkspace(root, hooks) {
       // 3-D view: X / Y / Z scroll sliders under it (ui/view-scroll.js) / 3D 뷰: 아래에 X / Y / Z 스크롤 슬라이더
       const bar = createViewScrollBar({
         studio: 'space', unit: 'm',
+        open: false, // closed at first: the quad grid has a fixed height, so the bar took it from the view / 처음엔 닫힘 (고정 높이 격자에서 뷰를 잘라먹음)
         read: () => { const p = getSpaceParams(); return perspScrollState(p, listenerStateAt(p, sceneTime())); },
         // live while held, one write on release (ui/live-view.js) / 잡고 있는 동안 라이브, 놓을 때 한 번 기록
         set: (axis, v) => liveView.set((d) => setPerspScroll(d, listenerStateAt(d, sceneTime()), axis, v), { settle: true }),
@@ -435,7 +436,7 @@ export function mountSpaceWorkspace(root, hooks) {
         },
       });
       syncers.push(bar.sync);
-      return el('div', { class: 'min-h-0 min-w-0 flex flex-col gap-1' }, [el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [keyBar.btn, keyBar.bar]), el('div', { class: 'relative flex-1 min-h-0' }, [canvas, cb]), bar]);
+      return el('div', { class: 'min-h-0 min-w-0 flex flex-col gap-1' }, [el('div', { class: 'flex flex-wrap items-center gap-1.5' }, [keyBar.btn, bar.toggle, keyBar.bar]), el('div', { class: 'relative flex-1 min-h-0' }, [canvas, cb]), bar]);
     };
     // 🔒 Listener view next to Fit All: the perspective view locked to the listener (view settings lock, per document —
     // 'space' / 'space@master'), so the video export follows it too. / 전체 맞춤 옆 청취자 시점 고정 (문서별 설정, 렌더도 따름)

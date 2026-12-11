@@ -19,8 +19,10 @@
  *     A monitor with views (registerVideoVariants — Chaos: the portrait in x–z / x–y / y–z / 3D) gives each range a
  *     view; overlapping ranges fade (the later one over the overlap) or the earlier / later one wins (layout.overlap).
  *     "Take turns" (layout.cycle): listed monitors (and views) show one after another every N s, in order, repeating,
- *     with an optional cross-fade — in the whole frame, in the first one's tile, or each in its own tile. Only the
- *     monitors checked there take turns; the others keep their own ranges.
+ *     with an optional cross-fade — "Same size" on: in one shared box (the whole frame at first, moved / resized in the
+ *     preview) or in the first one's tile; off: each in its own tile (its own size). Only the monitors checked there
+ *     take turns; the others keep their own ranges. In the preview, tiles that show nothing at the "Preview at" time
+ *     keep a dashed outline and their corner, so they can still be moved and resized.
  *   - Shift-click in the preview selects several tiles (moved, resized by fields, fitted and rotated together);
  *     ↶ / ↷ (⌘/Ctrl+Z, ⌘/Ctrl+Shift+Z) undo / redo the dialog's options and this studio's layout, ranges and turns.
  *   - States: view-only settings of the studio a studio registers here (registerVideoStates) — e.g. the Space
@@ -192,8 +194,12 @@ Object.assign(I18N.en, {
   'svid.cycFade': 'Fade',
   'svid.cycFadeTip': 'Cross-fade at each change (seconds; 0 = cut). It takes the last part of each turn.',
   'svid.cycPlace': 'Where',
-  'svid.cycPlaceTip': 'Whole frame: each one in turn fills the frame (the other tiles stay on top of it). First one\'s tile: each one in turn shows in the tile of the first one in the list (move / resize that tile). Own tile: each shows in its own tile and the others wait (empty).',
-  'svid.cycPlace.frame': 'Whole frame',
+  'svid.cycPlaceTip': 'Shared box: each one in turn shows in one box of its own — the whole frame at first; drag it in the preview to move it, its corner to resize it (the other tiles stay on top of it). First one\'s tile: each one in turn shows in the tile of the first one in the list (move / resize that tile).',
+  'svid.cycPlace.frame': 'Shared box',
+  'svid.cycSame': 'Same size',
+  'svid.cycSameTip': 'On: every monitor that takes turns shows in the same box (one size for all; choose which box under "Where"). Off: each shows in its own tile, with its own size and place, and the others wait (empty) — resize each tile in the preview (the ones not showing now are drawn dashed).',
+  'svid.cycBoxFull': 'Whole frame',
+  'svid.cycBoxFullTip': 'Put the shared box back over the whole frame.',
   'svid.cycPlace.first': 'First one\'s tile',
   'svid.cycPlace.own': 'Own tile',
   'svid.cycFrom': 'From (s)',
@@ -226,6 +232,8 @@ Object.assign(I18N.en, {
   'svid.lp.delAsk': (n) => `Delete the layout preset "${n}"? This cannot be undone.`,
   'svid.lp.saved': (n) => `Layout preset "${n}" saved.`,
   'svid.lp.replaced': (n) => `Layout preset "${n}" replaced.`,
+  'svid.lp.over': (n) => `Overwrite the preset "${n}" with the layout on the frame now`,
+  'svid.lp.overAsk': (n) => `Overwrite the layout preset "${n}" with the layout on the frame now? Its old layout is lost.`,
   'svid.lp.other': 'Other studios',
   'svid.lp.auto': (n) => `Layout ${n}`,
   'svid.tileMore': (n) => `+ ${n} more (moved and edited together)`,
@@ -363,8 +371,12 @@ Object.assign(I18N.ko, {
   'svid.cycFade': '페이드',
   'svid.cycFadeTip': '바뀔 때마다 겹쳐 바뀌는 시간 (초; 0 = 바로 전환). 각 차례의 끝부분을 씁니다.',
   'svid.cycPlace': '자리',
-  'svid.cycPlaceTip': '프레임 전체: 차례가 된 모니터가 프레임을 채움 (다른 타일은 그 위에 그대로). 첫 모니터 타일: 목록 첫 모니터의 타일 자리에 차례로 나옴 (그 타일을 옮기고 크기 조절). 각자 타일: 자기 타일에 나오고 나머지는 기다림 (빈 자리).',
-  'svid.cycPlace.frame': '프레임 전체',
+  'svid.cycPlaceTip': '공유 상자: 차례가 된 모니터가 하나의 상자에 나옴 — 처음엔 프레임 전체; 미리보기에서 끌어 옮기고 모서리로 크기 조절 (다른 타일은 그 위에 그대로). 첫 모니터 타일: 목록 첫 모니터의 타일 자리에 차례로 나옴 (그 타일을 옮기고 크기 조절).',
+  'svid.cycPlace.frame': '공유 상자',
+  'svid.cycSame': '크기 맞춤',
+  'svid.cycSameTip': '켜면: 번갈아 나오는 모니터가 모두 같은 상자에 나옴 (크기 하나; 어느 상자인지는 "자리"에서). 끄면: 각자 자기 타일에 자기 크기·위치로 나오고 나머지는 기다림 (빈 자리) — 미리보기에서 타일마다 크기 조절 (지금 안 보이는 타일은 점선).',
+  'svid.cycBoxFull': '프레임 전체',
+  'svid.cycBoxFullTip': '공유 상자를 다시 프레임 전체로.',
   'svid.cycPlace.first': '첫 모니터 타일',
   'svid.cycPlace.own': '각자 타일',
   'svid.cycFrom': '시작 (초)',
@@ -397,6 +409,8 @@ Object.assign(I18N.ko, {
   'svid.lp.delAsk': (n) => `레이아웃 프리셋 "${n}"을(를) 삭제할까요? 되돌릴 수 없습니다.`,
   'svid.lp.saved': (n) => `레이아웃 프리셋 "${n}" 저장됨.`,
   'svid.lp.replaced': (n) => `레이아웃 프리셋 "${n}" 덮어씀.`,
+  'svid.lp.over': (n) => `프리셋 "${n}"을(를) 지금 프레임의 레이아웃으로 덮어쓰기`,
+  'svid.lp.overAsk': (n) => `레이아웃 프리셋 "${n}"을(를) 지금 프레임의 레이아웃으로 덮어쓸까요? 이전 레이아웃은 사라집니다.`,
   'svid.lp.other': '다른 스튜디오',
   'svid.lp.auto': (n) => `레이아웃 ${n}`,
   'svid.tileMore': (n) => `+ ${n}개 더 (함께 이동·편집)`,
@@ -555,10 +569,22 @@ function cleanSpans(raw) {
  * "Take turns": the listed monitors show one after another, `sec` each, in order, repeating; `fade` s cross-fade at
  * each change; place = 'frame' (each fills the frame) | 'first' (in the first one's tile) | 'own' (each in its own
  * tile); from = time code of the first turn (null = the video's start). items = [[key, view|null], …]; a monitor may
- * be listed more than once (1, 3, 1, 2, 4), each entry is one turn.
- * 번갈아 보이기: 목록의 모니터가 sec초씩 순서대로 반복; fade = 전환 페이드; place = 자리; from = 첫 차례 타임코드
+ * be listed more than once (1, 3, 1, 2, 4), each entry is one turn. 'frame' is the shared box: box = {x, y, w, h} in
+ * fractions of the frame (default the whole frame), moved / resized in the preview. "Same size" off = place 'own';
+ * shared = the box place to go back to when it is turned on again ('frame' | 'first').
+ * 번갈아 보이기: 목록의 모니터가 sec초씩 순서대로 반복; fade = 전환 페이드; place = 자리; from = 첫 차례 타임코드;
+ * 'frame' = 공유 상자 (box, 미리보기에서 옮기고 크기 조절); "크기 맞춤" 끔 = 'own', shared = 다시 켤 때의 자리
  */
 const CYCLE_PLACES = ['frame', 'first', 'own'];
+const CYCLE_SHARED = ['frame', 'first'];
+const FULL_BOX = { x: 0, y: 0, w: 1, h: 1 };
+/** The shared box, clamped into the frame (at least 4 % a side). / 공유 상자 (프레임 안으로) */
+function cleanBox(b) {
+  if (!b || typeof b !== 'object' || !['x', 'y', 'w', 'h'].every((k) => Number.isFinite(b[k]))) return { ...FULL_BOX };
+  const w = clamp(b.w, 0.04, 1); const h = clamp(b.h, 0.04, 1);
+  return { x: clamp(b.x, 0, 1 - w), y: clamp(b.y, 0, 1 - h), w, h };
+}
+const isFullBox = (b) => b.x <= 0.001 && b.y <= 0.001 && b.w >= 0.999 && b.h >= 0.999;
 function cleanCycle(raw) {
   const c = raw && typeof raw === 'object' ? raw : {};
   const num = (v, d, lo, hi) => (Number.isFinite(v) ? clamp(v, lo, hi) : d);
@@ -568,6 +594,8 @@ function cleanCycle(raw) {
     fade: num(c.fade, 0.5, 0, 600),
     place: CYCLE_PLACES.includes(c.place) ? c.place : 'frame',
     from: Number.isFinite(c.from) ? Math.max(0, c.from) : null,
+    box: cleanBox(c.box),
+    shared: CYCLE_SHARED.includes(c.shared) ? c.shared : 'frame',
     items: Array.isArray(c.items) ? c.items.filter((x) => Array.isArray(x) && typeof x[0] === 'string').map((x) => [x[0], typeof x[1] === 'string' ? x[1] : null]) : [],
   };
 }
@@ -907,7 +935,7 @@ const lpTilesJson = (list) => JSON.stringify((list || []).map((x) => ({ key: x.k
 const lpIsCurrent = (p) => p.studio === studio && p.gap === opts.gap && lpTilesJson(p.L.tiles) === lpTilesJson(layoutOf().tiles);
 
 /** Save the layout on the frame under `name` (the same name in this studio is replaced). / 지금 레이아웃을 이름으로 저장 */
-function lpSaveCurrent(name, hooks) {
+function lpSaveCurrent(name, hooks, opts2) {
   const L = layoutOf();
   if (!tiles().length) { hooks?.showToast?.(t('svid.noMonitor'), 'error'); return; }
   const mine = layoutPresets.filter((p) => p.studio === studio);
@@ -915,6 +943,7 @@ function lpSaveCurrent(name, hooks) {
   if (!nm) { let n = mine.length + 1; while (mine.some((p) => p.name === t('svid.lp.auto', n))) n++; nm = t('svid.lp.auto', n); }
   const data = JSON.parse(JSON.stringify({ tiles: L.tiles, preset: L.preset || 'custom', spans: L.spans || {}, overlap: L.overlap || {}, cycle: L.cycle || cleanCycle(null) }));
   const old = mine.find((p) => p.name === nm);
+  if (old && !opts2?.noAsk && !globalThis.confirm?.(t('svid.lp.overAsk', nm))) return;
   if (old) { old.L = data; old.gap = opts.gap; } else layoutPresets.push({ id: `lp${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`, name: nm, studio, gap: opts.gap, L: data });
   lpStore();
   hooks?.showToast?.(t(old ? 'svid.lp.replaced' : 'svid.lp.saved', nm));
@@ -942,6 +971,14 @@ function lpApply(id) {
   drag = null;
 }
 
+/** Overwrite a preset of this studio with the layout on the frame now (name kept). / 프리셋 덮어쓰기 (이름 유지) */
+function lpOverwrite(id, hooks) {
+  const p = layoutPresets.find((x) => x.id === id);
+  if (!p || p.studio !== studio || job) return;
+  if (!globalThis.confirm?.(t('svid.lp.overAsk', p.name))) return;
+  lpSaveCurrent(p.name, hooks, { noAsk: true });
+}
+
 function lpDelete(id) {
   const p = layoutPresets.find((x) => x.id === id);
   if (!p || !globalThis.confirm?.(t('svid.lp.delAsk', p.name))) return;
@@ -960,7 +997,7 @@ function renderLpBar() {
   const typed = bar.querySelector('[data-lpname]');
   const keep = typed ? typed.value : '';
   const hadFocus = typed && document.activeElement === typed;
-  const chip = (p, other) => `<span class="fx-svid-lp-chip"><button class="mgr-btn tiny ${!other && lpIsCurrent(p) ? 'on' : ''}" data-lp="${esc(p.id)}" title="${esc(other ? t('svid.lp.applyOther', p.name, studioName(p.studio)) : t('svid.lp.apply', p.name))}">${esc(p.name)}${other ? ` <span class="mgr-muted">· ${esc(studioName(p.studio))}</span>` : ''}</button><button class="mgr-btn tiny" data-lpdel="${esc(p.id)}" title="${esc(t('svid.lp.del', p.name))}" aria-label="${esc(t('svid.lp.del', p.name))}">×</button></span>`;
+  const chip = (p, other) => `<span class="fx-svid-lp-chip"><button class="mgr-btn tiny ${!other && lpIsCurrent(p) ? 'on' : ''}" data-lp="${esc(p.id)}" title="${esc(other ? t('svid.lp.applyOther', p.name, studioName(p.studio)) : t('svid.lp.apply', p.name))}">${esc(p.name)}${other ? ` <span class="mgr-muted">· ${esc(studioName(p.studio))}</span>` : ''}</button>${other ? '' : `<button class="mgr-btn tiny" data-lpover="${esc(p.id)}" title="${esc(t('svid.lp.over', p.name))}" aria-label="${esc(t('svid.lp.over', p.name))}">⤓</button>`}<button class="mgr-btn tiny" data-lpdel="${esc(p.id)}" title="${esc(t('svid.lp.del', p.name))}" aria-label="${esc(t('svid.lp.del', p.name))}">×</button></span>`;
   const mine = layoutPresets.filter((p) => p.studio === studio);
   const rest = layoutPresets.filter((p) => p.studio !== studio);
   bar.innerHTML = `<b>${esc(t('svid.lp.title'))}</b>
@@ -1148,6 +1185,24 @@ function zoomToArea(tl, ax0, ay0, ax1, ay1) {
   return true;
 }
 
+/** Marker of the shared box of "Take turns" (a unit's mk; not a tile). / 번갈아 보이기 공유 상자 표시 */
+const CYC_BOX = { key: '@cycleBox' };
+/** True when a tile is not drawn at its own place because "Take turns" shows it in a shared box. / 공유 상자로 가려진 타일 */
+const hiddenByCycle = (cyc, key) => !!cyc && cyc.keys.has(key) && cyc.c.place !== 'own' && !(cyc.c.place === 'first' && key === cyc.items[0][0]);
+/** Preview outline + resize corner of a box (solid = shared box, dashed = a tile showing nothing now). / 미리보기 테두리 + 모서리 */
+function markBox(ctx, b, k, color, solid) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2 * k;
+  ctx.setLineDash(solid ? [] : [6 * k, 5 * k]);
+  ctx.strokeRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+  ctx.setLineDash([]);
+  const hs = 14 * k;
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.moveTo(b.x + b.w, b.y + b.h - hs); ctx.lineTo(b.x + b.w, b.y + b.h); ctx.lineTo(b.x + b.w - hs, b.y + b.h); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
 /** One frame: tiles of live monitors + overlays. preview = editing marks. / 프레임 한 장 */
 function drawFrame(ctx, W, H, { preview = false, timeSec = null } = {}) {
   const th = themeOf();
@@ -1168,7 +1223,7 @@ function drawFrame(ctx, W, H, { preview = false, timeSec = null } = {}) {
     const lead = cyc.act.length > 1 && cyc.act[1].alpha >= 0.5 ? 1 : 0;
     return cyc.act.map((a, j) => ({ tl: list.find((x) => x.key === a.key), box, layers: [{ opt: a.opt, alpha: a.alpha }], bg: j === 0, mk: j === 0 ? mk : null, cyc: true, named: j === lead }));
   };
-  if (cyc && cyc.c.place === 'frame') units.push(...shared({ x: gap / 2, y: top + gap / 2, w: Math.max(4, W - gap), h: Math.max(4, Hh - gap) }, null));
+  if (cyc && cyc.c.place === 'frame') units.push(...shared(ownBox(cyc.c.box), CYC_BOX));
   for (const tl of list) {
     if (cyc?.keys.has(tl.key)) {
       if (cyc.c.place === 'own') {
@@ -1184,6 +1239,7 @@ function drawFrame(ctx, W, H, { preview = false, timeSec = null } = {}) {
   for (const u of units) {
     const { tl, layers } = u;
     const b = u.box;
+    if (!tl) continue;
     const vdef = u.cyc || layers.some((x) => x.opt !== null) ? variantOf(tl.key) : null;
     if (u.bg) { ctx.fillStyle = th.tile; ctx.fillRect(b.x, b.y, b.w, b.h); }
     const cv = tl.key === NOWF_KEY ? nowCanvasFor(b.w, b.h, k) : canvasOf(tl.key);
@@ -1217,6 +1273,7 @@ function drawFrame(ctx, W, H, { preview = false, timeSec = null } = {}) {
       ctx.fillStyle = '#d6dae1';
       ctx.fillText(name, b.x + 9 * k, b.y + 16.5 * k);
     }
+    if (preview && u.mk === CYC_BOX) { markBox(ctx, b, k, '#fbbf24', true); continue; }
     if (preview && u.mk) {
       const tl = u.mk;
       const on = isSel(tl.key);
@@ -1246,6 +1303,15 @@ function drawFrame(ctx, W, H, { preview = false, timeSec = null } = {}) {
         ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2 * k; ctx.setLineDash([8 * k, 5 * k]); ctx.strokeRect(ax, ay, aw, ah);
         ctx.restore();
       }
+    }
+  }
+  // preview: tiles that show nothing now keep a dashed outline and their corner, so they can still be moved and
+  // resized (not the ones hidden behind a shared box of "Take turns") / 미리보기: 지금 비어 있는 타일도 점선 + 모서리
+  if (preview) {
+    const marked = new Set(units.map((u) => u.mk).filter(Boolean));
+    for (const tl of list) {
+      if (marked.has(tl) || hiddenByCycle(cyc, tl.key)) continue;
+      markBox(ctx, ownBox(tl), k, isSel(tl.key) ? '#38bdf8' : 'rgba(56,189,248,.45)', false);
     }
   }
   if (!tiles().length) {
@@ -1557,7 +1623,8 @@ function cycleBox() {
   }).join('');
   return `<div class="fx-svid-cycle">${head}
     <div class="fx-svid-span"><label title="${esc(t('svid.cycSecTip'))}">${esc(t('svid.cycSec'))} <input type="number" min="0.1" step="0.5" value="${fmtSpanSec(c.sec)}" data-cyc="sec"></label><span class="mgr-muted">s</span><label title="${esc(t('svid.cycFadeTip'))}">${esc(t('svid.cycFade'))} <input type="number" min="0" step="0.1" value="${fmtSpanSec(c.fade)}" data-cyc="fade"></label><span class="mgr-muted">s</span></div>
-    <div class="fx-svid-span"><label title="${esc(t('svid.cycPlaceTip'))}">${esc(t('svid.cycPlace'))} <select data-cyc="place">${CYCLE_PLACES.map((m) => `<option value="${m}" ${c.place === m ? 'selected' : ''}>${esc(t(`svid.cycPlace.${m}`))}</option>`).join('')}</select></label><label title="${esc(t('svid.cycFromTip'))}">${esc(t('svid.cycFrom'))} <input type="number" min="0" step="0.1" value="${fmtSpanSec(c.from)}" placeholder="${esc(t('svid.cycFromAuto'))}" data-cyc="from"></label></div>
+    <div class="fx-svid-span"><label title="${esc(t('svid.cycSameTip'))}"><input type="checkbox" data-cyc="same" ${c.place !== 'own' ? 'checked' : ''}> ${esc(t('svid.cycSame'))}</label>${c.place !== 'own' ? `<label title="${esc(t('svid.cycPlaceTip'))}">${esc(t('svid.cycPlace'))} <select data-cyc="place">${CYCLE_SHARED.map((m) => `<option value="${m}" ${c.place === m ? 'selected' : ''}>${esc(t(`svid.cycPlace.${m}`))}</option>`).join('')}</select></label>` : ''}${c.place === 'frame' ? `<button class="mgr-btn tiny" data-cycboxfull="1" title="${esc(t('svid.cycBoxFullTip'))}" ${isFullBox(c.box) ? 'disabled data-off="1"' : ''}>${esc(t('svid.cycBoxFull'))}</button>` : ''}</div>
+    <div class="fx-svid-span"><label title="${esc(t('svid.cycFromTip'))}">${esc(t('svid.cycFrom'))} <input type="number" min="0" step="0.1" value="${fmtSpanSec(c.from)}" placeholder="${esc(t('svid.cycFromAuto'))}" data-cyc="from"></label></div>
     <div class="mgr-muted">${esc(t('svid.cycMons'))}</div>
     ${mons}
     <div class="fx-svid-span"><button class="mgr-btn tiny" data-cycfill="1" ${list.length ? '' : 'disabled data-off="1"'}>${esc(t('svid.cycFill'))}</button><button class="mgr-btn tiny" data-cycnone="1" ${c.items.length ? '' : 'disabled data-off="1"'}>${esc(t('svid.cycNone'))}</button></div>
@@ -1577,7 +1644,8 @@ function editCycle(el) {
     const vi = v ? v.options.findIndex((x) => x[0] === c.items[at]?.[1]) : -1;
     const opt = v?.options.length ? v.options[(vi + 1) % v.options.length][0] : null;
     c.items.splice(at < 0 ? c.items.length : at + 1, 0, [key, opt]);
-  } else if (el.dataset.cycfill) { const have = new Set(c.items.map((x) => x[0])); for (const tl of tiles()) if (!have.has(tl.key)) c.items.push([tl.key, null]); }
+  } else if (el.dataset.cycboxfull) c.box = { ...FULL_BOX };
+  else if (el.dataset.cycfill) { const have = new Set(c.items.map((x) => x[0])); for (const tl of tiles()) if (!have.has(tl.key)) c.items.push([tl.key, null]); }
   else if (el.dataset.cycnone) c.items = [];
   else if (el.dataset.cycdel !== undefined) c.items.splice(Number(el.dataset.cycdel), 1);
   else if (el.dataset.cycdup !== undefined) { const i = Number(el.dataset.cycdup); if (c.items[i]) c.items.splice(i + 1, 0, [...c.items[i]]); }
@@ -1626,7 +1694,10 @@ function changeCycle(el) {
     if (k === 'on') {
       c.on = el.checked;
       if (c.on && previewSec === null) setPreviewSec(c.from ?? videoStartSec()); // show the turns at once / 바로 차례를 보여 줌
-    } else if (k === 'place') c.place = CYCLE_PLACES.includes(el.value) ? el.value : 'frame';
+    } else if (k === 'same') { // one box for all ↔ each in its own tile / 크기 맞춤 ↔ 각자 타일
+      if (el.checked) c.place = CYCLE_SHARED.includes(c.shared) ? c.shared : 'frame';
+      else { if (CYCLE_SHARED.includes(c.place)) c.shared = c.place; c.place = 'own'; }
+    } else if (k === 'place') { c.place = CYCLE_SHARED.includes(el.value) ? el.value : 'frame'; c.shared = c.place; }
     else if (k === 'seq') c.items = cycleFromSeq(c.items, el.value, tiles().map((x) => x.key));
     else if (k === 'from') { const v = Number(el.value); c.from = el.value.trim() === '' || !Number.isFinite(v) ? null : Math.max(0, v); }
     else if (k === 'sec') { const v = Number(el.value); if (Number.isFinite(v) && v > 0) c.sec = clamp(v, 0.1, 3600); }
@@ -1890,14 +1961,15 @@ function syncTempoNote() {
 }
 
 async function onClick(e, hooks) {
-  const el = e.target.closest('[data-v], [data-preset], [data-fill], [data-rot], [data-spanadd], [data-spandel], [data-spanclear], [data-pvoff], [data-cycview], [data-cycfill], [data-cycnone], [data-cycdel], [data-cycdup], [data-cycmove], [data-lp], [data-lpdel]');
+  const el = e.target.closest('[data-v], [data-preset], [data-fill], [data-rot], [data-spanadd], [data-spandel], [data-spanclear], [data-pvoff], [data-cycview], [data-cycboxfull], [data-cycfill], [data-cycnone], [data-cycdel], [data-cycdup], [data-cycmove], [data-lp], [data-lpover], [data-lpdel]');
   if (!el && e.target === dlg && !job) { close(); return; }
   if (!el) return;
   if (el.dataset.lp) { lpApply(el.dataset.lp); applyMonitorBg(dlgHooks); renderOpts(); return; }
+  if (el.dataset.lpover) { lpOverwrite(el.dataset.lpover, hooks); renderLpBar(); return; }
   if (el.dataset.lpdel) { lpDelete(el.dataset.lpdel); renderLpBar(); return; }
   if (el.dataset.spanadd !== undefined || el.dataset.spandel !== undefined || el.dataset.spanclear !== undefined) { editSpans(el); return; }
   if (el.dataset.pvoff) { setPreviewSec(null); return; }
-  if (el.dataset.cycview || el.dataset.cycfill || el.dataset.cycnone || el.dataset.cycdel !== undefined || el.dataset.cycdup !== undefined || el.dataset.cycmove !== undefined) { editCycle(el); return; }
+  if (el.dataset.cycview || el.dataset.cycboxfull || el.dataset.cycfill || el.dataset.cycnone || el.dataset.cycdel !== undefined || el.dataset.cycdup !== undefined || el.dataset.cycmove !== undefined) { editCycle(el); return; }
   if (el.dataset.preset) { applyPreset(el.dataset.preset); renderOpts(); return; }
   if (el.dataset.rot !== undefined) {
     const sel = selTiles();
@@ -1981,14 +2053,24 @@ function fracAt(e) {
   return { fx, fy, ar: (r.width / r.height) };
 }
 
+/**
+ * The tile under the pointer: { tl, corner, geo } (geo = what a move / resize changes: the tile, or the shared box of
+ * "Take turns", whose tl is the monitor showing in it now). Tiles hidden behind a shared box are skipped.
+ * 포인터 아래 타일 (geo = 옮기기·크기 대상: 타일 또는 공유 상자; 공유 상자에 가려진 타일은 건너뜀)
+ */
 function hitTile(fx, fy) {
   const list = tiles();
+  const cyc = cycleAt(previewSec);
+  const inBox = (g) => fx >= g.x && fx <= g.x + g.w && fy >= g.y && fy <= g.y + g.h;
+  const cornerOf = (g) => fx >= g.x + g.w - 0.035 && fy >= g.y + g.h - 0.035 * 1.6;
   for (let i = list.length - 1; i >= 0; i--) {
     const tl = list[i];
-    if (fx >= tl.x && fx <= tl.x + tl.w && fy >= tl.y && fy <= tl.y + tl.h) {
-      const corner = fx >= tl.x + tl.w - 0.035 && fy >= tl.y + tl.h - 0.035 * 1.6;
-      return { tl, corner };
-    }
+    if (hiddenByCycle(cyc, tl.key)) continue;
+    if (inBox(tl)) return { tl, corner: cornerOf(tl), geo: tl };
+  }
+  if (cyc && cyc.c.place === 'frame' && inBox(cyc.c.box)) {
+    const tl = list.find((x) => x.key === cyc.act[0].key);
+    if (tl) return { tl, corner: cornerOf(cyc.c.box), geo: cyc.c.box, shared: true };
   }
   return null;
 }
@@ -2003,7 +2085,7 @@ function onDown(e) {
   if (job) return;
   const { fx, fy } = fracAt(e);
   const hit = hitTile(fx, fy);
-  const zoomMode = !!hit && (e.altKey || zoomPick) && !hit.corner;
+  const zoomMode = !!hit && !hit.shared && (e.altKey || zoomPick) && !hit.corner;
   const shift = !!hit && e.shiftKey && !hit.corner && !zoomMode; // Shift: a click (no move) toggles the selection, a drag pans / Shift: 클릭 = 선택 토글, 끌기 = 이동
   if (!hit) { selKey = null; selMore.clear(); }
   else if (!shift && !isSel(hit.tl.key)) { selKey = hit.tl.key; selMore.clear(); }
@@ -2011,8 +2093,9 @@ function onDown(e) {
   if (hit) {
     const f = fitOf(hit.tl);
     const mode = zoomMode ? 'zoom' : shift ? 'pan' : hit.corner ? 'size' : 'move';
-    drag = { tl: hit.tl, mode, shift, moved: false, fx, fy, x: hit.tl.x, y: hit.tl.y, w: hit.tl.w, h: hit.tl.h, panX: f.panX, panY: f.panY, cx: e.clientX, cy: e.clientY };
-    if (mode === 'move') drag.group = selTiles().map((tl) => ({ tl, x: tl.x, y: tl.y }));
+    const g = hit.geo;
+    drag = { tl: hit.tl, geo: g, shared: !!hit.shared, mode, shift, moved: false, fx, fy, x: g.x, y: g.y, w: g.w, h: g.h, panX: f.panX, panY: f.panY, cx: e.clientX, cy: e.clientY };
+    if (mode === 'move' && !hit.shared) drag.group = selTiles().map((tl) => ({ tl, x: tl.x, y: tl.y }));
     e.currentTarget.setPointerCapture(e.pointerId);
   }
   renderOpts();
@@ -2027,7 +2110,7 @@ function onMove(e) {
   }
   const dx = fx - drag.fx;
   const dy = fy - drag.fy;
-  const tl = drag.tl;
+  const tl = drag.geo; // the tile, or the shared box of "Take turns" / 타일 또는 공유 상자
   if (drag.mode === 'pan') {
     if (!drag.moved && Math.hypot(e.clientX - drag.cx, e.clientY - drag.cy) < 4) return; // still a click / 아직 클릭
     drag.moved = true;
@@ -2064,7 +2147,7 @@ function panDrag(e) {
   const r = e.currentTarget.getBoundingClientRect();
   const { w: W, h: H } = sizeOf();
   const px = W / r.width; // screen px → frame px / 화면 → 프레임 픽셀
-  const b = { w: tl.w * W, h: tl.h * H };
+  const b = { w: drag.geo.w * W, h: drag.geo.h * H }; // the box it shows in (its tile, or the shared box) / 보이는 상자
   const m = fitRect(cv.width, cv.height, 0, 0, b.w, b.h, { ...tl, panX: 0, panY: 0 });
   // dx = (dw − w)(1 + pan)/2 → d(pan) = 2·d(x) / (dw − w); dragging moves the picture with the pointer
   const sx = b.w - m.bw;
@@ -2108,8 +2191,8 @@ function onUp() {
     renderOpts();
     return;
   }
+  if (!drag.shared) layoutOf().preset = 'custom';
   drag = null;
-  layoutOf().preset = 'custom';
   layoutOf().auto = false;
   renderOpts();
 }

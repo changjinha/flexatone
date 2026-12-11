@@ -245,6 +245,7 @@ export function mountChaosWorkspace(root, hooks) {
           projSeg,
           axisEditBtn,
           keyBar.btn,
+          scrollBar.toggle,
           portraitZoom,
           el('div', { class: 'w-40' }, [trail]),
         ]),

@@ -83,7 +83,9 @@ body { font-family: var(--fx-font); }
    Top bar / 상단 바
    -------------------------------------------------------------------------- */
 #appHeader.fx-top {
-  position: sticky; top: 0; z-index: 30;
+  /* above the Manager (z 45) so the header menus (File, Export, ⋯) open over it; dialogs stay higher (60+)
+     매니저(45) 위 — 헤더 메뉴가 매니저에 가려지지 않게. 대화상자는 60 이상으로 더 위 */
+  position: sticky; top: 0; z-index: 46;
   background: rgb(var(--n-900)); border-bottom: 1px solid rgb(var(--n-800));
 }
 .fx-top-row { display: flex; align-items: center; gap: 12px; min-height: var(--fx-top-h); padding: 0 12px; }

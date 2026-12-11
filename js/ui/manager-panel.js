@@ -50,8 +50,8 @@ import { stopAllAudio, remountWorkspace } from './studio-host.js';
 import { HELP_DB } from './option-inspector.js';
 import { toggleHelpOverlay } from './help-overlay.js';
 // Space Master (the Manager's spatial master track) / 스페이스 마스터 (매니저의 공간 마스터 트랙)
-import { getSpaceMaster, editSpaceMaster, syncMasterSources } from '../studios/space/space-master-doc.js';
-import { setSpaceDocTarget } from '../studios/space/space-doc.js';
+import { getSpaceMaster, editSpaceMaster, syncMasterSources, SPACE_MASTER_KEY } from '../studios/space/space-master-doc.js';
+import { setSpaceDocTarget, getSpaceDocTarget, onSpaceDocTarget } from '../studios/space/space-doc.js';
 import { refreshSpaceMaster } from '../audio/space-master.js';
 
 let hooks = { requestRender: () => {}, showToast: () => {}, fitAll: () => {} };
@@ -100,6 +100,17 @@ export function initManagerPanel(h) {
   panel.setAttribute('role', 'dialog');
   document.body.appendChild(panel);
   document.getElementById('btnManager')?.addEventListener('click', () => toggleManagerPanel());
+  // Stage → Space Master: under Manager while the project has one; the Space tab itself opens the studio document
+  // 무대 → 스페이스 마스터 (있을 때 매니저 아래). 스페이스 탭 자체는 스튜디오 문서를 연다
+  document.getElementById('btnSpaceMaster')?.addEventListener('click', () => openSpaceMaster());
+  document.getElementById('studioTabs')?.addEventListener('click', (e) => {
+    if (e.isTrusted && e.target instanceof Element && e.target.closest('[data-studio="space"]')) setSpaceDocTarget('studio');
+  });
+  onSpaceDocTarget(() => hooks.requestRender(['manager']));
+  // A reload while the Space Master is on screen comes back to it (this tab only) / 스페이스 마스터를 보던 중 새로고침하면 다시 그 화면
+  globalThis.addEventListener?.('pagehide', () => {
+    try { globalThis.sessionStorage?.setItem(SM_VIEW_KEY, isSpaceMasterShown() ? '1' : '0'); } catch { /* storage off */ }
+  });
   panel.addEventListener('click', onClick);
   panel.addEventListener('change', onChange);
   panel.addEventListener('input', onInput);
@@ -318,6 +329,40 @@ function registerManagerHelp() {
 }
 registerManagerHelp();
 
+const SM_VIEW_KEY = 'flexatone.spaceMasterView';
+
+/** Does the project have a Space Master (set up once from the Manager)? / 프로젝트에 스페이스 마스터가 있는가 */
+export function hasSpaceMaster() {
+  const raw = appState.studioParams?.[SPACE_MASTER_KEY];
+  return !!raw && typeof raw === 'object';
+}
+
+/** Is the Space Master the screen in front (Space studio on its master document, Manager closed)? / 스페이스 마스터 화면인가 */
+export function isSpaceMasterShown() {
+  return !isManagerOpen() && StudioRegistry.resolveStudioId() === 'space' && getSpaceDocTarget() === 'master';
+}
+
+/** Show the Space Master: the Space studio on the master document. / 스페이스 마스터 열기 */
+export function openSpaceMaster() {
+  syncSpaceMaster();
+  toggleManagerPanel(false);
+  document.querySelector('#studioTabs [data-studio="space"]')?.click();
+  setSpaceDocTarget('master');
+  hooks.requestRender(['all']);
+}
+
+/**
+ * After a reload: back to the Space Master if it was on screen when the page went away. Returns true if it was.
+ * 새로고침 뒤: 떠날 때 스페이스 마스터 화면이었으면 다시 연다 (true 반환).
+ */
+export function restoreSpaceMasterView() {
+  let was = false;
+  try { was = globalThis.sessionStorage?.getItem(SM_VIEW_KEY) === '1'; globalThis.sessionStorage?.removeItem(SM_VIEW_KEY); } catch { /* storage off */ }
+  if (!was || !hasSpaceMaster() || !StudioRegistry.get('space')) return false;
+  openSpaceMaster();
+  return true;
+}
+
 export function isManagerOpen() {
   return !!appState.manager?.open;
 }
@@ -369,6 +414,11 @@ export function renderManagerPanel(scopes) {
 function renderHeaderBits() {
   const btn = document.getElementById('btnManager');
   btn?.setAttribute('aria-pressed', isManagerOpen() ? 'true' : 'false');
+  const sm = document.getElementById('btnSpaceMaster');
+  if (sm) {
+    sm.hidden = !hasSpaceMaster();
+    sm.setAttribute('aria-pressed', isSpaceMasterShown() ? 'true' : 'false');
+  }
   const badge = document.getElementById('mgrBadge');
   if (badge) {
     const n = mixer.activeTrackCount();
@@ -1219,7 +1269,7 @@ async function onClick(e) {
       case 'cycleLoop': setManagerPref({ cycleLoop: !appState.manager.cycleLoop }); break;
       case 'stopAll': mixer.stopAllManager(); break;
       case 'smPower': syncSpaceMaster(); editSpaceMaster((d) => { d.on = !d.on; }); refreshSpaceMaster(); break;
-      case 'smEdit': syncSpaceMaster(); setSpaceDocTarget('master'); toggleManagerPanel(false); document.querySelector('#studioTabs [data-studio="space"]')?.click(); hooks.requestRender(['all']); break;
+      case 'smEdit': openSpaceMaster(); break;
       case 'serial': arrangeCycle('serial', mixer.ownClipLength); break;
       case 'parallel': arrangeCycle('parallel', mixer.ownClipLength); break;
       case 'lenMode': {

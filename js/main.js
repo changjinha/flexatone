@@ -88,7 +88,7 @@ import { initHelpOverlay } from './ui/help-overlay.js';
 import { initIconTooltip } from './ui/icon-tooltip.js';
 import { initOutputPanel, renderOutputPanel } from './ui/output-panel.js';
 import { initSliderReset } from './ui/slider-reset.js';
-import { initManagerPanel, renderManagerPanel, toggleManagerPanel, isManagerOpen, toggleManagerCycle } from './ui/manager-panel.js';
+import { initManagerPanel, renderManagerPanel, toggleManagerPanel, isManagerOpen, toggleManagerCycle, restoreSpaceMasterView, isSpaceMasterShown } from './ui/manager-panel.js';
 import { stopAllManager } from './audio/manager-mixer.js';
 import { ensureManager, distinctTrackColor } from './core/manager-state.js';
 import './core/studio-stack.js'; // Studio Stacks: actions + self-checks / 스튜디오 스택
@@ -246,7 +246,8 @@ function renderHeader() {
 
   const activeStudio = StudioRegistry.resolveStudioId();
   for (const tab of document.querySelectorAll('#studioTabs [data-studio]')) {
-    const on = tab.dataset.studio === activeStudio;
+    // the Space Master has its own entry under Stage / 스페이스 마스터는 무대 아래 자기 항목에 표시
+    const on = tab.dataset.studio === activeStudio && !(activeStudio === 'space' && isSpaceMasterShown());
     tab.classList.toggle('is-active', on);
     tab.classList.toggle('font-semibold', on);
     tab.setAttribute('aria-selected', on ? 'true' : 'false');
@@ -320,6 +321,15 @@ async function onExportWav() {
   }
 }
 
+/**
+ * Whatever is loaded (a file, an autosave, a reset, "Previous", the page itself), the Manager is the first screen shown
+ * (except a reload while the Space Master was on screen: restoreSpaceMasterView).
+ * 무엇을 불러오든 (파일·자동 저장본·초기화·이전 작업·페이지 시작) 매니저가 먼저 보인다.
+ */
+function showManagerFirst() {
+  if (!isManagerOpen()) toggleManagerPanel(true);
+}
+
 /** Reload into the default document (autosave skips the restore on `?new`). / 새 프로젝트 */
 /** Every studio id the app has (rail order). / 앱의 모든 스튜디오 id */
 const ALL_STUDIO_IDS = () => StudioRegistry.list().map((s) => s.id);
@@ -346,6 +356,7 @@ async function onNewProject() {
     ensureManager();
     StudioRegistry.activate(StudioRegistry.resolveStudioId());
     fitAllViewport();
+    showManagerFirst();
     const name = (id) => { const s = t(`studio.${id}`); return s === `studio.${id}` ? id : s; };
     showToast(t('toast.resetStudios', picked.map(name).join(', ')));
     return;
@@ -435,6 +446,7 @@ async function loadProjectFile(file, handle) {
     ensureManager();
     StudioRegistry.activate(StudioRegistry.resolveStudioId());
     fitAllViewport();
+    showManagerFirst();
     if (adding) {
       // still the current project (with changes not in its file) / 여전히 현재 프로젝트 (파일에 없는 변경)
       const name = (id) => { const s = t(`studio.${id}`); return s === `studio.${id}` ? id : s.replace(/ Studio$| 스튜디오$/, ''); };
@@ -486,6 +498,7 @@ async function onPrevWork() {
   ensureManager();
   StudioRegistry.activate(StudioRegistry.resolveStudioId());
   fitAllViewport();
+  showManagerFirst();
   showToast(t('prevWork.done'));
 }
 
@@ -738,10 +751,11 @@ async function restoreSession() {
   initFileNameChip(); // loaded file name at the right of the header / 헤더 오른쪽의 파일 이름
   initProjectFileHandle(); // Overwrite target after a reload / 새로고침 후 덮어쓰기 대상
   adoptLegacyFlows(); // Signal flow patches stored in this browser before 0.105.0 move into the project / 옛 패치를 프로젝트로
-  if (!res.restored) { setProjectFileName(''); return; }
+  if (!res.restored) { setProjectFileName(''); showManagerFirst(); return; }
   ensureManager();
   StudioRegistry.activate(StudioRegistry.resolveStudioId());
   fitAllViewport();
+  if (!restoreSpaceMasterView()) showManagerFirst(); // a reload on the Space Master stays there / 스페이스 마스터에서 새로고침하면 그대로
   showToast(t('toast.restored'));
 }
 

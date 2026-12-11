@@ -7,7 +7,9 @@
  * How: each <input type="range"> stays in the DOM, transparent, on top of the knob drawing. Everything that
  * works with sliders keeps working unchanged: its `input` / `change` listeners, double-click → default
  * (slider-reset.js), MIDI learn, automation, help hover, keyboard arrows. Only the pointer gesture differs:
- * drag up / right = more, Shift = fine (×10 slower). Nothing in the studios knows about knobs: rack-layout
+ * drag up / right = more, Shift = fine (×10 slower). Beside every knob a small ▲▼ steps it (held = repeats,
+ * Shift = fine), and double-clicking a knob's value text opens a box to type the number (Enter / Esc).
+ * Nothing in the studios knows about knobs: rack-layout
  * calls syncKnobs(workspace, on) after every render, and the conversion is undone the same way (off).
  *
  *   syncKnobs(root, on, skip)  every range under root → knob (on), or back to a slider (off); idempotent.
@@ -26,6 +28,7 @@
  * 계층 4 (ui): 슬라이더를 노브(기본)로 그리고 라벨·노브·숫자 타일을 촘촘한 격자로 배치. 설정 → 화면 → 컨트롤에서
  * 슬라이더로 바꿀 수 있음. 모든 스튜디오에 적용되는 브라우저 설정 (매니저 페이더는 슬라이더 유지).
  * range 입력은 투명하게 노브 위에 남아 기존 기능이 그대로 동작. 끄면 원래 슬라이더로 되돌림.
+ * 모든 노브 옆에 작은 ▲▼ (누르고 있으면 반복, Shift = 미세), 값 글자를 더블클릭하면 숫자를 직접 입력.
  */
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -68,6 +71,8 @@ function knobState(range) {
   if (st) return st;
   const wrap = document.createElement('span');
   wrap.className = 'fx-knob';
+  const dial = document.createElement('span'); // the round part; the range lies on it / 둥근 부분 (range가 위에 놓임)
+  dial.className = 'fx-knob-dial';
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('viewBox', '-16 -16 32 32');
   svg.setAttribute('aria-hidden', 'true');
@@ -76,7 +81,20 @@ function knobState(range) {
   const val = mk('path', { class: 'fx-knob-val' });
   mk('circle', { r: 9, class: 'fx-knob-cap' });
   const tick = mk('line', { class: 'fx-knob-tick' });
-  wrap.append(svg);
+  dial.append(svg);
+  // ▲▼ beside the knob: one step per click, held = repeats, Shift = fine / 노브 옆 ▲▼: 한 칸씩, 누르고 있으면 반복, Shift = 미세
+  const stepper = document.createElement('span');
+  stepper.className = 'fx-knob-step';
+  const arrow = (dir) => {
+    const b = document.createElement('span');
+    b.className = dir > 0 ? 'fx-knob-up' : 'fx-knob-down';
+    b.setAttribute('role', 'button');
+    b.setAttribute('aria-label', dir > 0 ? 'Increase' : 'Decrease');
+    b.dataset.dir = String(dir);
+    stepper.append(b);
+  };
+  arrow(1); arrow(-1);
+  wrap.append(dial, stepper);
 
   const lo = () => Number(range.min || 0);
   const hi = () => Number(range.max || 100);
@@ -98,9 +116,35 @@ function knobState(range) {
     wrap.classList.toggle('is-disabled', range.disabled);
     wrap.title = roundStr(v);
   };
-  st = { on: false, wrap, draw, undo: null };
+  st = { on: false, wrap, dial, draw, undo: null };
   states.set(range, st);
   range.addEventListener('input', draw);
+
+  let hold = null;
+  const stopHold = () => {
+    if (!hold) return;
+    clearTimeout(hold.t);
+    const moved = hold.moved;
+    hold = null;
+    if (moved) range.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  stepper.addEventListener('pointerdown', (e) => {
+    const b = e.target.closest('[data-dir]');
+    if (!b || !st.on || e.button !== 0 || range.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopHold();
+    const dir = Number(b.dataset.dir);
+    hold = { moved: false, t: 0 };
+    const tick1 = (first) => {
+      if (!hold) return;
+      if (nudge(range, dir, e.shiftKey)) hold.moved = true;
+      hold.t = setTimeout(() => tick1(false), first ? 380 : 55);
+    };
+    tick1(true);
+  });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) stepper.addEventListener(ev, stopHold);
+  stepper.addEventListener('dblclick', (e) => e.stopPropagation()); // fast clicks are steps, not a reset / 빠른 클릭은 리셋이 아님
 
   let drag = null;
   range.addEventListener('pointerdown', (e) => {
@@ -135,6 +179,140 @@ function knobState(range) {
   range.addEventListener('pointerup', end);
   range.addEventListener('pointercancel', end);
   return st;
+}
+
+/** One stepper click: the range's step, at least 1/100 of the range (fine: 1/1000). / ▲▼ 한 번의 크기 */
+function stepOf(range, fine) {
+  const a = Number(range.min || 0); const b = Number(range.max || 100);
+  const step = Number(range.step) || 0; // "any" → 0
+  const want = (b - a) / (fine ? 1000 : 100);
+  if (step <= 0) return want;
+  return Math.max(step, Math.round(want / step) * step);
+}
+/** Move a range by one stepper click; true if it changed (an input event was sent). / 한 칸 움직임 */
+function nudge(range, dir, fine) {
+  const a = Number(range.min || 0); const b = Number(range.max || 100);
+  const step = Number(range.step) || 0;
+  const cur = Number(range.value);
+  let v = Math.min(b, Math.max(a, cur + dir * stepOf(range, fine)));
+  if (step > 0) v = a + Math.round((v - a) / step) * step;
+  v = Number(v.toPrecision(12)); // no 0.30000000000000004 / 부동소수 꼬리 제거
+  const before = range.value;
+  range.value = String(v);
+  if (range.value === before) return false;
+  range.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+}
+
+/**
+ * Double-click a knob's value text → type a number. When the text shows the range's own value it is set
+ * directly; when it shows a mapped value (Hz, %, dB …) the range position giving that text is searched
+ * (the display only has to rise or fall with the knob). / 값 글자 더블클릭 → 숫자 입력. 표시가 range 값과
+ * 다르면(Hz·%·dB 등) 그 표시가 나오는 위치를 찾음.
+ */
+const parseNum = (t) => {
+  const m = String(t).replace(/[−–]/g, '-').replace(/,/g, '').match(/-?\d*\.?\d+(e-?\d+)?/i);
+  return m ? Number(m[0]) : NaN;
+};
+/** The knob a value text belongs to (its tile, or the one knob beside it). / 값 글자의 노브 */
+function rangeOfText(el) {
+  if (!el || el.matches(CONTROL) || el.querySelector(CONTROL) || el.closest('.fx-knob, .fx-knob-label')) return null;
+  const t = el.textContent.trim();
+  if (!t || t.length > 24 || !/\d/.test(t)) return null;
+  const cell = el.closest('.fx-knob-cell');
+  const box = cell || el.parentElement;
+  if (!box) return null;
+  const rs = box.querySelectorAll(':scope > .fx-knob input.fx-knob-input, :scope > .fx-knob-flat > .fx-knob input.fx-knob-input');
+  return rs.length === 1 ? rs[0] : null;
+}
+function typeValue(el, range) {
+  const shown = parseNum(el.textContent);
+  const r = el.getBoundingClientRect();
+  const box = document.createElement('input');
+  box.type = 'text';
+  box.inputMode = 'decimal';
+  box.className = 'fx-knob-type';
+  box.value = Number.isFinite(shown) ? String(shown) : range.value;
+  Object.assign(box.style, { left: `${r.left}px`, top: `${r.top + r.height / 2 - 9}px`, width: `${Math.max(56, r.width + 12)}px` });
+  document.body.append(box);
+  box.focus();
+  box.select();
+  let done = false;
+  const finish = (ok) => {
+    if (done) return;
+    done = true;
+    const want = parseNum(box.value);
+    box.remove();
+    if (ok && Number.isFinite(want)) setShown(el, range, want, shown);
+  };
+  box.addEventListener('keydown', (e) => {
+    e.stopPropagation(); // no studio shortcuts while typing / 입력 중 단축키 없음
+    if (e.key === 'Enter') finish(true);
+    else if (e.key === 'Escape') finish(false);
+  });
+  box.addEventListener('blur', () => finish(true));
+}
+/** Wait until the studio has redrawn (its value text may follow a frame later). / 스튜디오가 다시 그릴 때까지 */
+const settle = () => new Promise((res) => {
+  const t = setTimeout(res, 60); // a hidden page has no frames / 숨은 페이지는 프레임이 없음
+  requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); res(); }));
+});
+async function setShown(el, range, want, shown) {
+  const a = Number(range.min || 0); const b = Number(range.max || 100);
+  const step = Number(range.step) || 0;
+  const cell = el.closest('.fx-knob-cell');
+  const idx = cell ? [...cell.querySelectorAll('.fx-knob-v')].indexOf(el) : -1;
+  const put = (v) => {
+    if (step > 0) v = a + Math.round((v - a) / step) * step;
+    range.value = String(Number(Math.min(b, Math.max(a, v)).toPrecision(12)));
+    range.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  // the text may be redrawn as a new element: find it again by its place in the tile / 다시 그려지면 같은 자리에서 다시 찾음
+  const read = () => {
+    let e = el;
+    if (!e.isConnected && cell?.isConnected && idx >= 0) e = cell.querySelectorAll('.fx-knob-v')[idx];
+    return e?.isConnected ? parseNum(e.textContent) : NaN;
+  };
+  const cur = Number(range.value);
+  const same = Number.isFinite(shown) && Math.abs(shown - cur) <= Math.max(1e-9, Math.abs(cur) * 0.02, (step || 0) + 1e-9);
+  if (!same && Number.isFinite(shown)) {
+    // mapped display (Hz, %, dB …): bisect the knob position that shows the typed number
+    // 변환된 표시: 입력한 숫자가 보이는 노브 위치를 이분 탐색
+    put(a); await settle(); const da = read();
+    put(b); await settle(); const db = read();
+    if (Number.isFinite(da) && Number.isFinite(db) && da !== db) {
+      const up = db > da;
+      let lo = a; let hi = b;
+      for (let i = 0; i < 32 && hi - lo > Math.max(step, (b - a) * 1e-6); i++) {
+        const m = (lo + hi) / 2;
+        put(m); await settle();
+        const d = read();
+        if (!Number.isFinite(d)) break;
+        if (d === want) { lo = m; hi = m; break; }
+        if ((d < want) === up) lo = m; else hi = m;
+      }
+      put((lo + hi) / 2);
+      range.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+    put(cur); // the text does not follow the knob: take the number as the knob's own value / 표시가 안 따라오면 range 값으로
+  }
+  put(want);
+  range.dispatchEvent(new Event('change', { bubbles: true }));
+}
+let typing = false;
+function installTyping() {
+  if (typing) return;
+  typing = true;
+  document.addEventListener('dblclick', (e) => {
+    if (!knobsOn()) return;
+    const el = e.target instanceof Element ? e.target : null;
+    const range = rangeOfText(el);
+    if (!range || range.disabled) return;
+    e.preventDefault();
+    getSelection()?.removeAllRanges();
+    typeValue(el, range);
+  });
 }
 
 const CONTROL = 'input, select, button, textarea';
@@ -194,7 +372,8 @@ function adopt(range) {
   Object.defineProperty(range, 'value', { configurable: true, get() { return valueDesc.get.call(this); }, set(v) { valueDesc.set.call(this, v); st.draw(); } });
   range.className = `${oldClass.split(/\s+/).filter((c) => c.startsWith('accent-')).join(' ')} fx-knob-input`;
   parent.insertBefore(st.wrap, range);
-  st.wrap.append(range);
+  st.dial.append(range);
+  installTyping();
   let undoTile = null;
   if (plan) {
     const { cell, head, label, num, flat, tail } = plan;

@@ -5,6 +5,8 @@
  * a fixed angle added to the Timeline ⟳ view rotation, core/view-rotation.js). View only, never the sound.
  * Shared by every studio with a 3-D view (Space: the perspective view; Chaos: the portrait); a new one should use it.
  *   drag a slider = scroll / turn · double-click = back to its home value (ui/slider-reset.js)
+ *   bar.toggle: a ▸ / ▾ button that hides / shows the bar (remembered per studio in this browser); the caller puts
+ *   it in a row it already has, so a closed bar takes no height. / bar.toggle: 바 접기·펼치기 버튼 (스튜디오별 기억)
  *   An axis that cannot be scrolled now stays in place, switched off, with the reason as its tooltip.
  * 계층 4 (ui): 3D 모니터의 축 바 — 모니터 아래에서 세계 축(X / Y / Z)마다 뷰가 바라보는 점을 축을 따라 옮기는
  * 슬라이더(↔ 스크롤)와 축을 중심으로 뷰를 돌리는 슬라이더(⟳ 회전, 타임라인 ⟳ 시점 회전에 더해지는 고정 각도). 보기 전용. 3D 뷰가 있는 모든 스튜디오가 공유. 드래그 = 그 축을 따라 스크롤, 더블클릭 = 기준값으로.
@@ -23,6 +25,8 @@ Object.assign(I18N.en, {
   'vs.turnTip': (a) => `Turn the view about the ${a} axis, in degrees (double-click: 0°). Added to the Timeline ⟳ view rotation.`,
   'vs.turnOff': 'Only the 3D projection can be turned — choose 3D.',
   'vs.off': 'This axis points into the screen in this view — scrolling along it changes nothing.',
+  'vs.toggle': 'Scroll · turn',
+  'vs.toggleTip': 'Show or hide the X / Y / Z scroll and turn controls under the view (hidden = more room for the view)',
 });
 Object.assign(I18N.ko, {
   'vs.title': '스크롤',
@@ -31,6 +35,8 @@ Object.assign(I18N.ko, {
   'vs.turnTip': (a) => `${a}축을 중심으로 뷰를 회전, 단위 도 (더블클릭: 0°). 타임라인 ⟳ 시점 회전에 더해집니다.`,
   'vs.turnOff': '3D 투영에서만 회전할 수 있습니다 — 3D를 고르세요.',
   'vs.off': '이 보기에서는 이 축이 화면 안쪽을 향하므로 스크롤해도 달라지지 않습니다.',
+  'vs.toggle': '스크롤 · 회전',
+  'vs.toggleTip': '뷰 아래의 X / Y / Z 스크롤·회전 컨트롤 보이기 / 숨기기 (숨기면 뷰가 넓어짐)',
 });
 HELP_DB['app.viewScroll'] = {
   en: { title: 'Axis scroll and turn', summary: 'The sliders under a 3-D monitor move the view along the X, Y and Z axes (↔) and turn it about them (⟳). View only — the sound does not change.', detail: '⟳ row: each slider turns the scene about one world axis by a fixed angle (−180…180°), X first, then Y, then Z, about the middle of the view; it is added to the Timeline ⟳ view rotation, so a rotation over time starts from this angle. Double-click = 0°. Chaos Studio: every projection (xz / xy / yz / 3D) has its own turn. ↔ row: Each slider sets where the middle of the view is along one world axis, so the scene slides the other way on screen; the view angle (drag) and the view rotation (Timeline ⟳) stay as they are, and the scene turns about the new middle. Double-click a slider to put that axis back. Fit All puts all three back. Space Studio: the perspective view of the quad layout, in metres — with every view checked the four views share one centre, so the top / front / side views follow; otherwise the perspective view moves alone. Chaos Studio: the portrait, in units of the normalised state space (−1…1 = the reference range); each projection keeps its own size, scroll and turn, and Reset next to Fit All puts back the selected projection only; in a flat projection the axis that points into the screen shows once the view is turned. The position is used in the video export too.' },
@@ -47,11 +53,12 @@ const AXES = ['x', 'y', 'z'];
  *   set: (axis: 'x' | 'y' | 'z', value: number) => void,
  *   unit?: string, digits?: number, offTip?: () => string, studio?: string,
  *   turn?: { read: () => object | null, set: (axis, degrees) => void, offTip?: () => string },   ⟳ turn row, degrees
+ *   open?: boolean   shown at first, until the user toggles it (then remembered per studio)
  * }} o
- * @returns {HTMLElement & { sync: () => void }}
+ * @returns {HTMLElement & { sync: () => void, toggle: HTMLButtonElement }}
  * 축별 { value, min, max, step, home, off }를 읽고 set(axis, value)로 씀. turn = 회전 줄(도). sync()는 렌더마다 호출.
  */
-export function createViewScrollBar({ read, set, done = null, unit = '', digits = 1, offTip = () => t('vs.off'), studio = '', turn = null }) {
+export function createViewScrollBar({ read, set, done = null, unit = '', digits = 1, offTip = () => t('vs.off'), studio = '', turn = null, open = true }) {
   const bar = document.createElement('div');
   bar.className = 'flex flex-col gap-0.5 select-none';
   bar.dataset.help = 'app.viewScroll';
@@ -117,6 +124,28 @@ export function createViewScrollBar({ read, set, done = null, unit = '', digits 
   };
   addLine('scroll', '↔', 'vs.title', 'vs.axisTip', { read, set, done, offTip, digits, unit: unit ? ` ${unit}` : '' });
   if (turn) addLine('turn', '⟳', 'vs.turn', 'vs.turnTip', { read: turn.read, set: turn.set, done, offTip: turn.offTip || (() => t('vs.turnOff')), digits: 0, unit: '°' });
+  // ▸ / ▾ open / close, a browser preference per studio (not in the project) / 접기·펼치기, 스튜디오별 브라우저 설정
+  const KEY = `flexatone.viewScroll.open.${studio || 'any'}`;
+  let shown = open;
+  try { const v = globalThis.localStorage?.getItem(KEY); if (v === '1' || v === '0') shown = v === '1'; } catch { /* default */ }
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[11px] text-slate-300 whitespace-nowrap';
+  toggle.title = t('vs.toggleTip');
+  toggle.dataset.help = 'app.viewScroll';
+  toggle.dataset.viewScrollToggle = studio || '1';
+  const apply = () => {
+    bar.classList.toggle('hidden', !shown);
+    toggle.textContent = `${shown ? '▾' : '▸'} ↔⟳ ${t('vs.toggle')}`;
+    toggle.setAttribute('aria-expanded', String(shown));
+  };
+  toggle.addEventListener('click', () => {
+    shown = !shown;
+    try { globalThis.localStorage?.setItem(KEY, shown ? '1' : '0'); } catch { /* session only */ }
+    apply();
+  });
+  apply();
+  bar.toggle = toggle;
   bar.sync = () => { for (const fn of syncs) fn(); };
   bar.sync();
   return bar;
