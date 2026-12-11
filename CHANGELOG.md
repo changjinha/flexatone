@@ -30,6 +30,12 @@ Leave out the lines that do not apply. Write what is true now, including failing
 
 ---
 
+## [0.171.1] — 2026-12-11 — Start screen: two new examples / 시작 화면: 예제 두 개로 교체
+- **Changed / 변경:** the start screen's example list (Risset trio, serial suite, convergence canon, warped chorale, Islands 1) is replaced by `Example_261209A.json` and `Example_261209B.json` (every studio + three stacks each). / 시작 화면 예제 다섯 개를 예제 A·B 두 개로 교체.
+- **Files / 파일:** `js/ui/start-screen.js`, `example/Example_261209A.json`, `example/Example_261209B.json` (copied from `Flexatone Files/JSON`)
+- **Data / 데이터:** none
+- **Checks / 점검:** in the page (port 8000): start screen shows the two buttons (KO), both files fetch 200, example A opens the Load dialog (cancelled, not loaded). Selfcheck not run; example B not clicked; the files' playback not checked.
+
 ## [0.171.0] — 2026-12-10 — Video export: overwrite a layout preset / 동영상: 레이아웃 프리셋 덮어쓰기
 - **Added / 추가:** In the Layout presets bar of the video export dialog (▤ Presets), each preset of this studio has a ⤓ button between its name and ×: it overwrites that preset with the layout on the frame now (tiles, spans, overlap, turns, gap), keeping its name and place, after a confirmation. Saving under a name that already exists in this studio now asks the same question (before, it replaced silently). Presets of other studios have no ⤓ (their monitors are other ones).
   동영상 내보내기 창의 레이아웃 프리셋 줄(▤ 프리셋)에서 이 스튜디오의 프리셋마다 이름과 × 사이에 ⤓ 버튼: 확인 후 그 프리셋을 지금 프레임의 레이아웃(타일·구간·겹침·번갈아·간격)으로 덮어씀 (이름·순서 유지). 이 스튜디오에 이미 있는 이름으로 저장할 때도 같은 확인을 물음 (전에는 말없이 바꿨음). 다른 스튜디오의 프리셋에는 ⤓ 없음.

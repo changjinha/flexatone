@@ -15,11 +15,8 @@ import { HELP_DB } from './option-inspector.js';
 
 const SEEN_KEY = 'flexatone.startSeen.v1';
 const EXAMPLES = [
-  ['manager_01_parallel_risset_trio.json', 'ex1'],
-  ['manager_02_serial_suite.json', 'ex2'],
-  ['manager_06_convergence_canon.json', 'ex3'],
-  ['manager_07_warped_chorale.json', 'ex4'],
-  ['islands_1.json', 'ex5'],
+  ['Example_261209A.json', 'ex1'],
+  ['Example_261209B.json', 'ex2'],
 ];
 
 Object.assign(I18N.en, {
@@ -33,8 +30,7 @@ Object.assign(I18N.en, {
   'start.open': 'Open a file…',
   'start.openSub': 'A project you saved (.json).',
   'start.examples': 'Open an example',
-  'start.ex1': 'Three Risset fields in parallel', 'start.ex2': 'A suite of studios in series', 'start.ex3': 'Convergence canon', 'start.ex4': 'Warped chorale',
-  'start.ex5': 'Islands 1 (a whole piece, 6 MB)',
+  'start.ex1': 'Example A — every studio + three stacks', 'start.ex2': 'Example B — every studio + three stacks',
   'start.level': 'The app opens at the Basic view level: only what is needed to make a line and hear it. Extended and All (top right) show more.',
   'start.loading': (name) => `Loading ${name}…`,
   'start.failed': (name) => `Could not load ${name} (examples need the app's example folder).`,
@@ -52,8 +48,7 @@ Object.assign(I18N.ko, {
   'start.open': '파일 열기…',
   'start.openSub': '저장해 둔 프로젝트(.json).',
   'start.examples': '예제 열기',
-  'start.ex1': '나란히 놓인 리세 장 셋', 'start.ex2': '스튜디오를 이어 붙인 모음', 'start.ex3': '수렴 캐논', 'start.ex4': '휘어진 코랄',
-  'start.ex5': 'Islands 1 (곡 전체, 6 MB)',
+  'start.ex1': '예제 A — 모든 스튜디오 + 스택 셋', 'start.ex2': '예제 B — 모든 스튜디오 + 스택 셋',
   'start.level': '앱은 기본 표시 단계로 열립니다: 선을 만들고 듣는 데 필요한 것만 보입니다. 오른쪽 위의 확장·전체에서 더 볼 수 있습니다.',
   'start.loading': (name) => `${name} 불러오는 중…`,
   'start.failed': (name) => `${name}을(를) 불러오지 못했습니다(예제는 앱의 example 폴더가 있어야 합니다).`,
